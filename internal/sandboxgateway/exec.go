@@ -33,7 +33,7 @@ func (s *Server) Exec(req *gwpb.ExecRequest, stream gwpb.SandboxGateway_ExecServ
 	}
 
 	var execResp *sandboxpb.ExecResponse
-	err = withGuestConn(socket, func(ctx context.Context, c sandboxpb.SandboxControlClient) error {
+	err = withGuestConn(stream.Context(), socket, func(ctx context.Context, c sandboxpb.SandboxControlClient) error {
 		gCtx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
 		session, err := openGuestSession(gCtx, c, guestToken)

@@ -31,7 +31,7 @@ func (s *Server) withSession(ctx context.Context, socket string, fn func(ctx con
 	if err != nil {
 		return err
 	}
-	return withGuestConn(socket, func(ctx context.Context, c sandboxpb.SandboxControlClient) error {
+	return withGuestConn(ctx, socket, func(ctx context.Context, c sandboxpb.SandboxControlClient) error {
 		session, err := openGuestSession(ctx, c, guestToken)
 		if err != nil {
 			return err

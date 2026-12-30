@@ -6,11 +6,10 @@ import (
 	"os"
 	"time"
 
-	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 
+	"github.com/syscode-labs/imp/internal/agent/vsock"
 	sandboxpb "github.com/syscode-labs/imp/internal/proto/sandbox"
 )
 
@@ -22,25 +21,18 @@ const execTimeout = 60 * time.Second
 // withGuestConn dials the sandbox's VSOCK unix socket and invokes fn with a
 // client bound to the guest SandboxControl service, guaranteeing Close.
 // A missing socket means the VM is not on this node: callers get
-// Unavailable so SDKs can re-route. The connection lifetime is NOT bounded
-// here — handlers own call timeouts; grpc.NewClient dials lazily on first
-// RPC under the handler's context.
-func withGuestConn(socketPath string, fn func(ctx context.Context, c sandboxpb.SandboxControlClient) error) error {
+// Unavailable so clients can resolve placement again. The original RPC
+// controls cancellation while the Firecracker dialer negotiates guest port 10000.
+func withGuestConn(ctx context.Context, socketPath string, fn func(ctx context.Context, c sandboxpb.SandboxControlClient) error) error {
 	if _, err := os.Stat(socketPath); err != nil {
 		return status.Errorf(codes.Unavailable, "guest socket %s not present on this node", socketPath)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	conn, err := grpc.NewClient(
-		"unix:"+socketPath,
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-	)
+	conn, err := vsock.Dial(ctx, socketPath, 10000)
 	if err != nil {
-		cancel()
 		return status.Errorf(codes.Unavailable, "dial guest %s: %v", socketPath, err)
 	}
 	client := sandboxpb.NewSandboxControlClient(conn)
 	err = fn(ctx, client)
-	cancel()
 	if cerr := conn.Close(); cerr != nil && err == nil {
 		err = fmt.Errorf("close guest conn: %w", cerr)
 	}
