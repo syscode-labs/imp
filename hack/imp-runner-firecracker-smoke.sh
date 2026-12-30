@@ -146,7 +146,23 @@ test -r /etc/ssl/certs/ca-certificates.crt
 printf 'IMP_FIRECRACKER_SMOKE=ca\n'
 getent hosts github.com
 printf 'IMP_FIRECRACKER_SMOKE=dns\n'
-git ls-remote https://github.com/actions/runner.git HEAD >/dev/null
+git ls-remote https://github.com/actions/runner.git HEAD >/dev/null &
+git_pid=$!
+# If TLS stalls during early boot, record where Git is waiting. Never dump
+# command lines, request headers or the contents of the random pool.
+(
+  sleep 8
+  printf 'Guest entropy bits: %s\n' "$(cat /proc/sys/kernel/random/entropy_avail)"
+  for proc in /proc/[0-9]*; do
+    [ -r "$proc/comm" ] || continue
+    case "$(cat "$proc/comm")" in
+      git*) printf '%s waiting in %s, syscall %s\n' "$(cat "$proc/comm")" "$(cat "$proc/wchan")" "$(cut -d' ' -f1 "$proc/syscall")" ;;
+    esac
+  done
+) &
+watch_pid=$!
+wait "$git_pid"
+kill "$watch_pid" 2>/dev/null || true
 printf 'IMP_FIRECRACKER_SMOKE=git-https\n'
 # Keep PID 1 alive while the host observes all markers, then let the host stop FC.
 while :; do sleep 1; done
