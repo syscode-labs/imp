@@ -73,9 +73,28 @@ func resolve(ctx context.Context, reader client.Reader, key client.ObjectKey) (d
 	if !owned(&vm) || vm.Status.Phase != imp.VMPhaseRunning || vm.Spec.NodeName == "" || vm.Spec.NodeName != vm.Status.NodeName {
 		return destination{}, fmt.Errorf("backing VM ownership or placement is not current")
 	}
+	if !meta.IsStatusConditionTrue(vm.Status.Conditions, imp.ConditionReady) ||
+		!meta.IsStatusConditionTrue(vm.Status.Conditions, imp.ConditionNodeHealthy) {
+		return destination{}, fmt.Errorf("backing VM readiness or node health is unconfirmed")
+	}
 	var node corev1.Node
 	if err := reader.Get(ctx, client.ObjectKey{Name: vm.Spec.NodeName}, &node); err != nil {
 		return destination{}, fmt.Errorf("read assigned node: %w", err)
+	}
+	// The Node can become unreachable before the VM controller observes it.
+	ready := false
+	for _, condition := range node.Status.Conditions {
+		switch condition.Type {
+		case corev1.NodeReady:
+			ready = condition.Status == corev1.ConditionTrue
+		case corev1.NodeNetworkUnavailable:
+			if condition.Status == corev1.ConditionTrue {
+				return destination{}, fmt.Errorf("assigned node network is unavailable")
+			}
+		}
+	}
+	if !ready || node.DeletionTimestamp != nil {
+		return destination{}, fmt.Errorf("assigned node is not ready")
 	}
 	var ip string
 	for _, addr := range node.Status.Addresses {
@@ -88,7 +107,7 @@ func resolve(ctx context.Context, reader client.Reader, key client.ObjectKey) (d
 			break
 		}
 	}
-	if ip == "" || node.DeletionTimestamp != nil {
+	if ip == "" {
 		return destination{}, fmt.Errorf("no usable internal address for assigned node")
 	}
 	var secret corev1.Secret

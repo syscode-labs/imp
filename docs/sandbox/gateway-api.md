@@ -55,9 +55,14 @@ The chart targets nodes labeled `imp/enabled=true` by default. The
 [internal client](../../internal/sandboxclient/client.go) reads a Ready
 sandbox and the VM named by `status.vmName`. It checks the VM and session
 Secret controller references against the sandbox UID, name and kind. A
-running VM must have matching desired and observed node names. The client
-selects an InternalIP on that Node and uses the configured gateway DNS
-authority for the TLS handshake. It accepts no external address fallback.
+running VM must have matching desired and observed node names and report
+both `Ready=True` and `NodeHealthy=True`. The assigned Node must itself
+report `Ready=True` and must not report `NetworkUnavailable=True`. These
+checks apply when resolving the endpoint. Without an application probe,
+VM readiness alone cannot prove that the guest service is accepting calls.
+The client selects an InternalIP on that Node and uses the configured
+gateway DNS authority for the TLS handshake. It accepts no external address
+fallback.
 
 The returned connection is lazy. Set RPC deadlines. Close the connection and
 resolve again if placement changes. Do not replay an operation with unknown
