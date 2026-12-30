@@ -49,7 +49,9 @@ var metricsInterval = 30 * time.Second
 
 // fcProc holds the runtime state of a running Firecracker microVM process.
 type fcProc struct {
+	uid         types.UID
 	machine     *firecracker.Machine
+	rootfsPath  string
 	pid         int64
 	socket      string
 	vsockPath   string               // path to the VSOCK Unix socket proxy; empty when guest agent is disabled
@@ -58,8 +60,8 @@ type fcProc struct {
 }
 
 type rootfsBuilder interface {
-	Build(ctx context.Context, imageRef string, opts ...rootfs.BuildOption) (string, error)
-	BuildComposite(ctx context.Context, baseImage string, extraLayers []string, opts ...rootfs.BuildOption) (string, error)
+	BuildVM(ctx context.Context, uid, image string, layers []string, restore bool, opts ...rootfs.BuildOption) (string, error)
+	RemoveVM(uid string) error
 }
 
 // FirecrackerDriver is a VMDriver that launches real Firecracker microVMs.
@@ -166,7 +168,7 @@ func (d *FirecrackerDriver) Start(ctx context.Context, vm *impdevv1alpha1.ImpVM)
 
 	gaEnabled := d.guestAgentEnabled(vm, &class)
 
-	// 2. Build ext4 rootfs from OCI image (cached by digest).
+	// 2. Select the private writable root disk for this VM UID.
 	buildOpts := d.rootfsBuildOptions(vm, &class, gaEnabled)
 	var rootfsPath string
 	{
@@ -243,6 +245,12 @@ func (d *FirecrackerDriver) Start(ctx context.Context, vm *impdevv1alpha1.ImpVM)
 		}
 	}
 
+	if vm.Status.SuspendSnapshotPath != "" || vm.Spec.SnapshotRef != "" {
+		if err := checkSnapshotDisk(cfg.Snapshot.SnapshotPath, rootfsPath); err != nil {
+			return 0, err
+		}
+	}
+
 	// 6. Build the VMM command. The reconcile context ends when Start returns,
 	// but the VMM must live until Stop explicitly terminates it.
 	vmmCtx := context.WithoutCancel(ctx)
@@ -287,7 +295,7 @@ func (d *FirecrackerDriver) Start(ctx context.Context, vm *impdevv1alpha1.ImpVM)
 		return 0, fmt.Errorf("get pid: %w", err)
 	}
 
-	proc := &fcProc{machine: m, pid: int64(pid), socket: sockPath, netInfo: netInfo}
+	proc := &fcProc{uid: vm.UID, machine: m, rootfsPath: rootfsPath, pid: int64(pid), socket: sockPath, netInfo: netInfo}
 
 	// Capture goroutine args before launch to avoid data race on vm.
 	var probeCtx context.Context
@@ -366,16 +374,30 @@ func (d *FirecrackerDriver) buildRootfs(
 	if vm.Spec.CiliumLayer != "" {
 		extraLayers = append(extraLayers, vm.Spec.CiliumLayer)
 	}
-	if len(extraLayers) == 0 {
-		return d.Cache.Build(ctx, vm.Spec.Image, opts...)
+	if vm.UID == "" {
+		return "", fmt.Errorf("writable disk requires a VM UID")
 	}
-	return d.Cache.BuildComposite(ctx, vm.Spec.Image, extraLayers, opts...)
+	restore := vm.Status.SuspendSnapshotPath != "" || vm.Spec.SnapshotRef != ""
+	return d.Cache.BuildVM(ctx, string(vm.UID), vm.Spec.Image, extraLayers, restore, opts...)
 }
 
 // Stop implements VMDriver. Sends a graceful ACPI shutdown signal, waits up to
 // shuttingDownTimeout, then force-terminates the Firecracker process and cleans up
 // the Unix socket. Safe to call on a VM that was never started or already stopped.
 func (d *FirecrackerDriver) Stop(ctx context.Context, vm *impdevv1alpha1.ImpVM) error {
+	if err := d.stopProcess(ctx, vm); err != nil {
+		return err
+	}
+	if vm.Status.Phase != impdevv1alpha1.VMPhaseTerminating || d.Cache == nil {
+		return nil
+	}
+	if pid := vm.Status.RuntimePID; pid > 0 && d.IsAlive(pid) {
+		return fmt.Errorf("waiting for VM process %d to exit before disk cleanup", pid)
+	}
+	return d.Cache.RemoveVM(string(vm.UID))
+}
+
+func (d *FirecrackerDriver) stopProcess(ctx context.Context, vm *impdevv1alpha1.ImpVM) error {
 	key := vmKey(vm)
 
 	d.mu.Lock()
@@ -386,6 +408,9 @@ func (d *FirecrackerDriver) Stop(ctx context.Context, vm *impdevv1alpha1.ImpVM) 
 		return nil // already stopped or never started
 	}
 
+	if proc.uid != "" && proc.uid != vm.UID {
+		return fmt.Errorf("refusing to stop another VM generation")
+	}
 	if proc.probeCancel != nil {
 		proc.probeCancel()
 	}
@@ -928,6 +953,9 @@ func (d *FirecrackerDriver) Snapshot(ctx context.Context, vm *impdevv1alpha1.Imp
 		return SnapshotResult{}, fmt.Errorf("CreateSnapshot: %w", err)
 	}
 
+	if err := saveSnapshotDisk(statePath, proc.rootfsPath); err != nil {
+		return SnapshotResult{}, err
+	}
 	log.Info("snapshot captured", "statePath", statePath, "memPath", memPath)
 	return SnapshotResult{StatePath: statePath, MemPath: memPath}, nil
 }
@@ -998,6 +1026,7 @@ func (d *FirecrackerDriver) Reattach(_ context.Context, vm *impdevv1alpha1.ImpVM
 	// reserved until the agent restarts again and the VM is definitively
 	// dead (PID gone and socket absent).
 	d.procs[vmKey(vm)] = &fcProc{
+		uid:    vm.UID,
 		pid:    vm.Status.RuntimePID,
 		socket: sock,
 	}

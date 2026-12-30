@@ -17,7 +17,7 @@ import (
 )
 
 // Builder builds ext4 rootfs disk images from OCI images.
-// Results are cached by manifest digest — repeated calls with the same image are instant.
+// Use BuildVM for any image that a guest can write to.
 type Builder struct {
 	// CacheDir is the directory where ext4 images are stored.
 	// Example: /var/lib/imp/images
@@ -25,12 +25,14 @@ type Builder struct {
 
 	// Insecure allows connecting to registries over plain HTTP.
 	// Set true only in tests that use httptest servers.
-	Insecure bool
+	Insecure     bool
+	privateDisk  bool
+	existingOnly bool
 }
 
 // Build returns the path to a ready-to-use ext4 image for imageRef.
 // opts are applied to the extracted layer directory before building the ext4.
-// When opts are provided, the cache key includes a "-ga" suffix.
+// Options and composite layers are part of the cache key.
 // Blocks until the image is built. Subsequent calls with the same manifest digest return immediately.
 func (b *Builder) Build(ctx context.Context, imageRef string, opts ...BuildOption) (string, error) {
 	img, err := b.pullImage(ctx, imageRef)
@@ -114,9 +116,18 @@ func (b *Builder) buildFromImageWithIdentity(ctx context.Context, img v1.Image, 
 	if suffix := optionsCacheKey(opts); suffix != "" {
 		cacheKey += "-" + suffix
 	}
+	if b.privateDisk {
+		// Composite, agent and environment digests together can exceed NAME_MAX.
+		cacheKey = fmt.Sprintf("%x", sha256.Sum256([]byte(cacheKey)))
+	}
 	dest := b.cachePath(cacheKey)
-	if _, err := os.Stat(dest); err == nil {
+	if info, err := os.Lstat(dest); err == nil {
+		if !info.Mode().IsRegular() {
+			return "", fmt.Errorf("root disk is not a regular file")
+		}
 		return dest, nil
+	} else if b.existingOnly || !os.IsNotExist(err) {
+		return "", fmt.Errorf("open existing root disk: %w", err)
 	}
 
 	// Ensure cache directory exists.
