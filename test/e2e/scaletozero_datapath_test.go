@@ -237,7 +237,8 @@ func execInVM(vmName string, command ...string) (int32, string, error) {
 	if err != nil {
 		return 0, "", err
 	}
-	resp, err := http.Post( //nolint:noctx
+	client := &http.Client{Timeout: 20 * time.Second}
+	resp, err := client.Post( //nolint:noctx
 		fmt.Sprintf("http://localhost:19091/v1/exec/default/%s", vmName),
 		"application/json", strings.NewReader(string(body)))
 	if err != nil {
@@ -249,7 +250,7 @@ func execInVM(vmName string, command ...string) (int32, string, error) {
 	}
 
 	var out strings.Builder
-	var exitCode int32
+	var exitCode *int32
 	dec := json.NewDecoder(resp.Body)
 	for dec.More() {
 		var line struct {
@@ -263,14 +264,17 @@ func execInVM(vmName string, command ...string) (int32, string, error) {
 		switch line.Stream {
 		case "exit":
 			if line.Code != nil {
-				exitCode = *line.Code
+				exitCode = line.Code
 			}
 		default:
 			out.WriteString(line.Line)
 			out.WriteString("\n")
 		}
 	}
-	return exitCode, out.String(), nil
+	if exitCode == nil {
+		return 0, out.String(), fmt.Errorf("guest exec %s ended without an exit status", vmName)
+	}
+	return *exitCode, out.String(), nil
 }
 
 func vmPhaseAndIP(g Gomega, name string) (string, string) {
