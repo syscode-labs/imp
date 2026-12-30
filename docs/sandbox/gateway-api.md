@@ -37,8 +37,13 @@ surface today. Those are design proposals, not current behavior.
 ## Data Path
 
 ```
-client -> node-local gRPC gateway -> /run/imp/<namespace>-<vm>.vsock -> guest agent
+client -> node-local gRPC gateway -> /run/imp/sockets/<namespace>-<vm>.vsock -> guest agent
 ```
+
+The gateway and runtime must agree on the socket directory. The chart
+mounts `gateway.socketDir` read-only. Match it to the runtime setting
+`FC_SOCK_DIR` if you override the default. The gateway negotiates a
+Firecracker connection to guest port 10000 before starting gRPC.
 
 The chart targets nodes labeled `imp/enabled=true` by default. The
 [internal client](../../internal/sandboxclient/client.go) reads a Ready

@@ -64,7 +64,7 @@ func TestGuestToken_isDistinctFromSessionToken(t *testing.T) {
 
 func TestVSOCKPath(t *testing.T) {
 	assert.Equal(t,
-		"/run/imp/team-a-sb1.vsock",
+		"/run/imp/sockets/team-a-sb1.vsock",
 		VSOCKPath(SocketDirDefault, "team-a", "sb1"))
 	assert.Equal(t,
 		"/data/ns-vm.vsock",

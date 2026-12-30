@@ -70,7 +70,7 @@ spec:
       - name: sockets
         hostPath:
           path: {{ .Values.gateway.socketDir }}
-          type: Directory
+          type: DirectoryOrCreate
       - name: hmac
         secret:
           secretName: {{ include "impsandbox.fullname" . }}-gateway-hmac
