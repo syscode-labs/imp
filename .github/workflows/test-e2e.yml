@@ -2,6 +2,11 @@ name: E2E Tests
 
 on:
   workflow_dispatch:
+    inputs:
+      gateway_guest:
+        description: Verify the sandbox gateway with a Firecracker guest on the hosted Kind node
+        type: boolean
+        default: false
 
 jobs:
   test-e2e:
@@ -26,6 +31,44 @@ jobs:
         run: kind version
 
       - name: Running Test e2e
+        if: ${{ !inputs.gateway_guest }}
         run: |
           go mod tidy
           make test-e2e
+
+      - name: Install Helm for the gateway guest test
+        if: inputs.gateway_guest
+        uses: azure/setup-helm@v5
+
+      - name: Prepare the isolated gateway guest node
+        if: inputs.gateway_guest
+        env:
+          FIRECRACKER_VERSION: v1.15.0
+        run: |
+          set -euo pipefail
+          docker info >/dev/null
+          test -c /dev/kvm
+          kind create cluster --name imp-e2e --config test/e2e/kind-datapath.yaml
+          node=imp-e2e-control-plane
+          docker exec "$node" test -c /dev/kvm
+          curl -fsSL --retry 3 "https://github.com/firecracker-microvm/firecracker/releases/download/${FIRECRACKER_VERSION}/firecracker-${FIRECRACKER_VERSION}-x86_64.tgz" -o /tmp/firecracker.tgz
+          echo '00cadf7f21e709e939dc0c8d16e2d2ce7b975a62bec6c50f74b421cc8ab3cab4  /tmp/firecracker.tgz' | sha256sum -c -
+          tar -xzf /tmp/firecracker.tgz -C /tmp
+          docker cp "/tmp/release-${FIRECRACKER_VERSION}-x86_64/firecracker-${FIRECRACKER_VERSION}-x86_64" "$node:/usr/local/bin/firecracker"
+          docker exec "$node" /usr/local/bin/firecracker --version
+          curl -fsSL --retry 3 https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/x86_64/vmlinux-6.1.155 -o /tmp/vmlinux
+          echo 'e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2  /tmp/vmlinux' | sha256sum -c -
+          docker exec "$node" mkdir -p /var/lib/imp /run/imp
+          docker cp /tmp/vmlinux "$node:/var/lib/imp/vmlinux"
+
+      - name: Verify gateway placement and Firecracker guest execution
+        if: inputs.gateway_guest
+        timeout-minutes: 35
+        run: |
+          set -euo pipefail
+          make load-test-images KIND_CLUSTER=imp-e2e
+          IMP_E2E_REAL_AGENT=true go test -count=1 -tags e2e ./test/e2e/... -v -timeout 25m -ginkgo.label-filter="gateway-guest" -ginkgo.fail-on-empty
+
+      - name: Remove the gateway guest cluster
+        if: always() && inputs.gateway_guest
+        run: kind delete cluster --name imp-e2e
