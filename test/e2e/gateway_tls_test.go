@@ -23,6 +23,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	_ "embed"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -55,6 +56,23 @@ import (
 )
 
 const gatewayAuthority = "imp-sandbox-gateway." + namespace + ".svc"
+
+//go:embed gateway_guest_inspect.sh
+var gatewayGuestInspect string
+
+// Collect only the fixture's VMM and socket metadata before deleting the VM.
+// A missing process must not obscure the original guest startup failure.
+func inspectGatewayGuest(ctx SpecContext) {
+	probe, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(probe, "docker", "exec", "-i", "imp-e2e-control-plane", "sh", "-s")
+	cmd.Stdin = strings.NewReader(gatewayGuestInspect)
+	out, err := cmd.Output()
+	fmt.Printf("Gateway guest runtime snapshot\n%s", out)
+	if err != nil {
+		fmt.Printf("Runtime snapshot unavailable (%v)\n", err)
+	}
+}
 
 func gatewayFixtureValue(resource, object, path string) string {
 	// Never send fixture credentials through the command logger.
@@ -171,6 +189,9 @@ var _ = Describe("Sandbox gateway on Firecracker", Label("gateway-guest"), func(
 		}
 		Eventually(func() error { return k8s.Create(ctx, sb) }, time.Minute, 2*time.Second).Should(Succeed())
 		DeferCleanup(func(ctx SpecContext) { Expect(client.IgnoreNotFound(k8s.Delete(ctx, sb))).To(Succeed()) })
+		if os.Getenv("IMP_E2E_INSPECT_KIND_GUEST") == "true" {
+			DeferCleanup(inspectGatewayGuest)
+		}
 		opts := sandboxclient.Options{Authority: gatewayAuthority, CA: gatewayFixtureCA()}
 		key := client.ObjectKeyFromObject(sb)
 		By("waiting for a ready VM and a guest-confirmed response")

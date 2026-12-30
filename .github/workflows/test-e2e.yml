@@ -64,6 +64,8 @@ jobs:
       - name: Verify gateway placement and Firecracker guest execution
         if: inputs.gateway_guest
         timeout-minutes: 35
+        env:
+          IMP_E2E_INSPECT_KIND_GUEST: "true"
         run: |
           set -euo pipefail
           make load-test-images KIND_CLUSTER=imp-e2e
