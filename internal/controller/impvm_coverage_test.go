@@ -1032,11 +1032,11 @@ var _ = Describe("sumUsedResources", func() {
 		// Running VM: resident + reserved.
 		// Suspended VM: reserved only (memory freed to disk).
 		// Terminating VM: excluded from both.
-		Expect(got.residentVCPU).To(Equal(int32(2)),
+		Expect(got.residentVCPU).To(Equal(int64(2)),
 			"only the Running VM contributes to resident (1 × 2 VCPU)")
 		Expect(got.residentMem).To(Equal(int64(1024)),
 			"only the Running VM contributes to resident (1 × 1024 MiB)")
-		Expect(got.reservedVCPU).To(Equal(int32(4)),
+		Expect(got.reservedVCPU).To(Equal(int64(4)),
 			"Running + Suspended contribute to reserved (2 × 2 VCPU)")
 		Expect(got.reservedMem).To(Equal(int64(2048)),
 			"Running + Suspended contribute to reserved (2 × 1024 MiB)")

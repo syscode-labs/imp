@@ -58,10 +58,11 @@ func applyMemoryReserve(baseMiB, reserveMiB int64) int64 {
 // nodeResourceUsage holds per-node resident and reserved usage. Resident is the
 // scheduling constraint; reserved is tracked for over-subscription visibility.
 type nodeResourceUsage struct {
-	residentVCPU int32
-	residentMem  int64
-	reservedVCPU int32
-	reservedMem  int64
+	unknownResident bool
+	residentVCPU    int64
+	residentMem     int64
+	reservedVCPU    int64
+	reservedMem     int64
 }
 
 // sumUsedResources returns per-node resident and reserved usage. VMs in Failed,
@@ -70,7 +71,7 @@ type nodeResourceUsage struct {
 // node-local disk, so they free schedulable capacity) but counted in RESERVED
 // (they retain a logical claim on the node). The scheduler gates on resident to
 // overcommit suspended capacity; reserved surfaces how oversubscribed a node is.
-// VMs whose class cannot be resolved are skipped (best-effort).
+// An unresolved resident prevents a reliable fit decision on that node.
 func sumUsedResources(ctx context.Context, c client.Client, vms []impdevv1alpha1.ImpVM) map[string]nodeResourceUsage {
 	result := make(map[string]nodeResourceUsage)
 	for _, vm := range vms {
@@ -83,20 +84,49 @@ func sumUsedResources(ctx context.Context, c client.Client, vms []impdevv1alpha1
 		if vm.Spec.NodeName == "" {
 			continue
 		}
+		cur := result[vm.Spec.NodeName]
 		spec, err := resolveClassSpec(ctx, c, &vm)
 		if err != nil {
-			continue // best-effort
+			if vm.Status.Phase != impdevv1alpha1.VMPhaseSuspended {
+				cur.unknownResident = true
+				result[vm.Spec.NodeName] = cur
+			}
+			continue
 		}
-		cur := result[vm.Spec.NodeName]
-		cur.reservedVCPU += spec.VCPU
+		cur.reservedVCPU += int64(spec.VCPU)
 		cur.reservedMem += int64(spec.MemoryMiB)
 		if vm.Status.Phase != impdevv1alpha1.VMPhaseSuspended {
-			cur.residentVCPU += spec.VCPU
+			cur.residentVCPU += int64(spec.VCPU)
 			cur.residentMem += int64(spec.MemoryMiB)
 		}
 		result[vm.Spec.NodeName] = cur
 	}
 	return result
+}
+
+func capacityForNode(node *corev1.Node, limits impdevv1alpha1.ClusterImpNodeProfileSpec,
+	used nodeResourceUsage, fraction float64, reserveMiB int64) NodeInfo {
+	if limits.CapacityFraction != "" {
+		fraction = parseFraction(limits.CapacityFraction)
+	}
+	alloc := node.Status.Allocatable
+	memBytes := applyMemoryReserve(alloc.Memory().Value(), reserveMiB*1024*1024)
+	cpu, mem := fractionalCapacity(alloc.Cpu().MilliValue(), memBytes, fraction)
+	if limits.VCPUCapacity > 0 {
+		cpu = int64(limits.VCPUCapacity)
+	}
+	if limits.MemoryMiB > 0 {
+		mem = applyMemoryReserve(limits.MemoryMiB, reserveMiB)
+	}
+	return NodeInfo{
+		NodeName:          node.Name,
+		VCPUCapacity:      cpu,
+		MemoryMiB:         mem,
+		ResidentVCPU:      used.residentVCPU,
+		ResidentMemoryMiB: used.residentMem,
+		ReservedVCPU:      used.reservedVCPU,
+		ReservedMemoryMiB: used.reservedMem,
+	}
 }
 
 // schedule selects a node for vm using a capacity-aware least-loaded strategy.
@@ -170,66 +200,49 @@ func (r *ImpVMReconciler) schedule(ctx context.Context, vm *impdevv1alpha1.ImpVM
 		}
 	}
 
-	// 8a. Explicit-capacity scheduling
+	// 9. Evaluate each node once. Explicit limits override only their
+	// own dimension and still obey the VM count cap.
 	usedResources := sumUsedResources(ctx, r.Client, allVMs.Items)
-	var explicitNodes []NodeInfo
-	for _, node := range eligible {
-		profile := &impdevv1alpha1.ClusterImpNodeProfile{}
-		if err := r.Get(ctx, client.ObjectKey{Name: node.Name}, profile); err != nil || profile.Spec.VCPUCapacity == 0 {
-			continue
-		}
-		used := usedResources[node.Name]
-		explicitNodes = append(explicitNodes, NodeInfo{
-			NodeName:          node.Name,
-			VCPUCapacity:      profile.Spec.VCPUCapacity,
-			MemoryMiB:         applyMemoryReserve(int64(profile.Spec.MemoryMiB), memoryReserveMiB),
-			ResidentVCPU:      used.residentVCPU,
-			ResidentMemoryMiB: used.residentMem,
-			ReservedVCPU:      used.reservedVCPU,
-			ReservedMemoryMiB: used.reservedMem,
-		})
-	}
-	if len(explicitNodes) > 0 && vmVCPU > 0 {
-		chosen, err := Schedule(log, vmVCPU, int64(vmMemMiB), explicitNodes)
-		if err == nil {
-			return chosen, nil
-		}
-		// ErrUnschedulable from explicit-capacity nodes — fall through to fraction-based.
-	}
-
-	// 9. Apply capacity caps
 	type candidate struct {
 		name    string
 		running int
 	}
 	var candidates []candidate
+	var explicitNodes []NodeInfo
 	for _, node := range eligible {
 		running := runningPerNode[node.Name]
-
 		profile := &impdevv1alpha1.ClusterImpNodeProfile{}
-		err := r.Get(ctx, client.ObjectKey{Name: node.Name}, profile)
-		if err != nil && !apierrors.IsNotFound(err) {
+		if err := r.Get(ctx, client.ObjectKey{Name: node.Name}, profile); err != nil && !apierrors.IsNotFound(err) {
 			return "", err
 		}
-
-		if err == nil && profile.Spec.MaxImpVMs > 0 && int32(running) >= profile.Spec.MaxImpVMs { //nolint:gosec
+		limits := profile.Spec
+		if limits.MaxImpVMs > 0 && running >= int(limits.MaxImpVMs) {
 			continue
 		}
-
 		if vmVCPU > 0 {
-			fraction := globalFraction
-			if err == nil && profile.Spec.CapacityFraction != "" {
-				fraction = parseFraction(profile.Spec.CapacityFraction)
+			used := usedResources[node.Name]
+			if used.unknownResident {
+				log.V(1).Info("Skipping node with unresolved resident VM class", "node", node.Name)
+				continue
 			}
-			allocCPU := node.Status.Allocatable.Cpu().MilliValue()
-			allocMem := applyMemoryReserve(node.Status.Allocatable.Memory().Value(), memoryReserveMiB*1024*1024)
-			maxVMs := effectiveMaxVMs(allocCPU, allocMem, vmVCPU, vmMemMiB, fraction)
-			if int32(running) >= maxVMs { //nolint:gosec
+			info := capacityForNode(&node, limits, used, globalFraction, memoryReserveMiB)
+			if limits.VCPUCapacity > 0 || limits.MemoryMiB > 0 {
+				explicitNodes = append(explicitNodes, info)
+				continue
+			}
+			if !info.fits(vmVCPU, int64(vmMemMiB)) {
 				continue
 			}
 		}
-
 		candidates = append(candidates, candidate{name: node.Name, running: running})
+	}
+
+	// Prefer explicit profiles. A rejected profile must never be reconsidered
+	// against the host's potentially much larger allocatable resources.
+	if len(explicitNodes) > 0 {
+		if chosen, err := Schedule(log, vmVCPU, int64(vmMemMiB), explicitNodes); err == nil {
+			return chosen, nil
+		}
 	}
 
 	if len(candidates) == 0 {

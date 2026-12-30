@@ -48,7 +48,7 @@ func TestParseFraction(t *testing.T) {
 	}
 }
 
-func TestEffectiveMaxVMs(t *testing.T) {
+func TestFractionalCapacity(t *testing.T) {
 	cases := []struct {
 		name          string
 		allocCPUm     int64 // node allocatable CPU in millicores
@@ -102,9 +102,10 @@ func TestEffectiveMaxVMs(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := effectiveMaxVMs(tc.allocCPUm, tc.allocMemBytes, tc.vcpu, tc.memMiB, tc.fraction)
-			if got != tc.want {
-				t.Errorf("effectiveMaxVMs = %d, want %d", got, tc.want)
+			cpu, mem := fractionalCapacity(tc.allocCPUm, tc.allocMemBytes, tc.fraction)
+			got := min(cpu/int64(tc.vcpu), mem/int64(tc.memMiB))
+			if got != int64(tc.want) {
+				t.Errorf("VMs that fit = %d, want %d", got, tc.want)
 			}
 		})
 	}
