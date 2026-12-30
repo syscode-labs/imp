@@ -189,17 +189,21 @@ func NewLinuxScaleToZeroWithRuntime(client *runtimeapi.Client, bufSize int, inte
 type runtimeWakeSource struct{ client *runtimeapi.Client }
 
 func (r runtimeWakeSource) Run(ctx context.Context, onDstIP func(string)) error {
+	var ack uint64
 	for {
-		ips, err := r.client.WakeHits(ctx)
+		batch, err := r.client.NextWakeHits(ctx, ack)
 		if ctx.Err() != nil {
 			return nil
 		}
 		if err != nil {
 			return err
 		}
-		for _, ip := range ips {
+		for _, ip := range batch.IPs {
 			onDstIP(ip)
 		}
+		// The callbacks may block on the bounded wake queue. Only acknowledge
+		// after every hit was handed off, never when the RPC first returns.
+		ack = batch.Sequence
 		select {
 		case <-ctx.Done():
 			return nil

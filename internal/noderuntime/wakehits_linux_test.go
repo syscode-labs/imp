@@ -47,6 +47,14 @@ func TestWakeHitsWaitForTraffic(t *testing.T) {
 		if _, err := b.WakeHits(ctx); err != context.Canceled {
 			t.Fatalf("canceled wait returned %v", err)
 		}
+		hits.add("pending")
+		if _, err := b.WakeHits(ctx); err != context.Canceled {
+			t.Fatalf("canceled reader drained a pending batch: %v", err)
+		}
+		got, err = b.WakeHits(t.Context())
+		if err != nil || len(got) != 1 || got[0] != "pending" {
+			t.Fatalf("lost queued hit after cancellation: %v, %v", got, err)
+		}
 		start := time.Now()
 		got, err = b.WakeHits(t.Context())
 		if err != nil || len(got) != 0 || time.Since(start) <= 0 || time.Since(start) > 5*time.Second {

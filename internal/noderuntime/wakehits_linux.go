@@ -51,6 +51,9 @@ func (w *wakeHits) take(ctx context.Context) ([]string, error) {
 		w.mu.Lock()
 	}
 	defer w.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	ips := make([]string, 0, len(w.hits))
 	for ip := range w.hits {
 		ips = append(ips, ip)

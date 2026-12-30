@@ -261,7 +261,17 @@ type StateReply struct{ State VMState }
 type SnapshotReply struct{ Result SnapshotResult }
 type AliveReply struct{ Alive bool }
 type LinkStatsReply struct{ Bytes uint64 }
-type WakeHitsReply struct{ IPs []string }
+
+// Older peers use an empty request and only the IPs field in the reply.
+// Gob ignores extra fields, so only upgraded pairs opt into replay.
+type WakeHitsArgs struct {
+	Replay bool
+	Ack    uint64
+}
+type WakeHitsReply struct {
+	IPs      []string
+	Sequence uint64
+}
 type VSockReply struct {
 	Path  string
 	Found bool
@@ -297,7 +307,15 @@ type FDBArgs struct {
 	Entries       []network.FDBEntry
 }
 
-type rpcService struct{ backend Backend }
+type rpcService struct {
+	backend Backend
+
+	// One node agent consumes the stream. Keep at most one batch until the
+	// agent confirms delivery. A socket can close while the backend waits.
+	wakeMu       sync.Mutex
+	wakeSequence uint64
+	unacked      WakeHitsReply
+}
 
 func (s *rpcService) Start(args VMArgs, reply *StartReply) error {
 	pid, err := s.backend.Start(context.Background(), args.VM)
@@ -368,10 +386,30 @@ func (s *rpcService) LinkStats(args TAPArgs, reply *LinkStatsReply) error {
 	return err
 }
 
-func (s *rpcService) WakeHits(_ Empty, reply *WakeHitsReply) error {
+func (s *rpcService) WakeHits(args WakeHitsArgs, reply *WakeHitsReply) error {
+	// Serialize overlapping requests from a disconnect and a new reader.
+	// This lock is private to WakeHits, never shared with VM operations.
+	s.wakeMu.Lock()
+	defer s.wakeMu.Unlock()
+	if len(s.unacked.IPs) > 0 && args.Ack != s.unacked.Sequence {
+		*reply = s.unacked
+		if !args.Replay {
+			s.unacked = WakeHitsReply{} // Legacy agents drain on read.
+		}
+		return nil
+	}
+	s.unacked = WakeHitsReply{}
 	ips, err := s.backend.WakeHits(context.Background())
+	if err != nil {
+		return err
+	}
 	reply.IPs = ips
-	return err
+	if args.Replay && len(ips) > 0 {
+		s.wakeSequence++
+		reply.Sequence = s.wakeSequence
+		s.unacked = *reply
+	}
+	return nil
 }
 
 // Client invokes a node runtime through its Unix socket.
@@ -492,4 +530,12 @@ func (c *Client) WakeHits(ctx context.Context) ([]string, error) {
 		return nil, err
 	}
 	return reply.IPs, nil
+}
+
+// NextWakeHits acknowledges the last fully processed batch and waits for
+// traffic. Start with ack zero so a reconnect recovers an undelivered batch.
+func (c *Client) NextWakeHits(ctx context.Context, ack uint64) (WakeHitsReply, error) {
+	var reply WakeHitsReply
+	err := c.call(ctx, "WakeHits", WakeHitsArgs{Replay: true, Ack: ack}, &reply)
+	return reply, err
 }
