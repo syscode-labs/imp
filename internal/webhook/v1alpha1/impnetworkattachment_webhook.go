@@ -147,10 +147,10 @@ func (w *ImpNetworkAttachmentWebhook) validateSpec(ctx context.Context, att *imp
 		}, vm)
 		switch {
 		case err == nil:
-			if owner, owned := vm.Labels[sandboxOwnerLabel]; owned {
+			if sandboxv1alpha1.IsSandboxOwned(vm) {
 				allErrs = append(allErrs, field.Forbidden(specPath.Child("vmRef"),
-					fmt.Sprintf("ImpVM %q is sandbox-owned (label %q=%q): a privileged LAN interface would give the guest a second source IP outside its sandbox subnet, bypassing the sandbox egress-deny rules",
-						att.Spec.VMRef.Name, sandboxOwnerLabel, owner)))
+					fmt.Sprintf("ImpVM %q is sandbox-owned (label %q or ImpSandbox controller): a privileged LAN interface would give the guest a second source IP outside its sandbox subnet, bypassing the sandbox egress-deny rules",
+						att.Spec.VMRef.Name, sandboxOwnerLabel)))
 			}
 		case apierrors.IsNotFound(err):
 			// Target VM absent — definition resolution above already

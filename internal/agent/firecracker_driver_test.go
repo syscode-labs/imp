@@ -980,3 +980,50 @@ func (f *fakeGuestAgentClient) Metrics(_ context.Context, _ *pb.MetricsRequest, 
 	}
 	return f.metricsResp, nil
 }
+
+func TestAuthorizedAttachmentForVM_IgnoresStaleSandboxGrant(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := impdevv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	vm := &impdevv1alpha1.ImpVM{ObjectMeta: metav1.ObjectMeta{Name: "demo", Namespace: "default"}}
+	att := &impdevv1alpha1.ImpNetworkAttachment{
+		ObjectMeta: metav1.ObjectMeta{Name: "lan", Namespace: vm.Namespace},
+		Spec:       impdevv1alpha1.ImpNetworkAttachmentSpec{VMRef: impdevv1alpha1.LocalObjectRef{Name: vm.Name}},
+	}
+	att.Status.Conditions = []metav1.Condition{{Type: impdevv1alpha1.ConditionAttachmentAuthorized, Status: metav1.ConditionTrue}}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(att).Build()
+	if got := authorizedAttachmentForVM(context.Background(), c, vm); got == nil || got.Name != att.Name {
+		t.Fatal("expected ordinary VM to receive its authorized attachment")
+	}
+	vm.Labels = map[string]string{"sandbox.imp.dev/owner": ""}
+	if got := authorizedAttachmentForVM(context.Background(), c, vm); got != nil {
+		t.Fatal("stale authorization selected for a sandbox VM")
+	}
+}
+
+func TestFirecrackerDriver_Start_NoLANOnSetupFailure(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := impdevv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	class := &impdevv1alpha1.ImpVMClass{ObjectMeta: metav1.ObjectMeta{Name: "small"}}
+	vm := &impdevv1alpha1.ImpVM{ObjectMeta: metav1.ObjectMeta{Name: "demo", Namespace: "default"}}
+	vm.Spec.ClassRef = &impdevv1alpha1.ClusterObjectRef{Name: class.Name}
+	net := &network.StubNetManager{}
+	// A regular file forces the socket directory setup to fail before starting a VMM.
+	socketDir := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(socketDir, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d := &FirecrackerDriver{
+		Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(class).Build(),
+		Net:    net, Cache: &fakeRootfsBuilder{returnPath: "rootfs"}, SocketDir: socketDir,
+	}
+	if _, err := d.Start(context.Background(), vm); err == nil || !strings.Contains(err.Error(), "socket dir") {
+		t.Fatalf("expected socket setup failure, got %v", err)
+	}
+	if len(net.TeardownVMCalls) != 0 {
+		t.Fatal("unexpected teardown without a LAN attachment")
+	}
+}

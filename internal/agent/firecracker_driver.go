@@ -30,6 +30,7 @@ import (
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
+	sandboxv1alpha1 "github.com/syscode-labs/imp/api/sandbox/v1alpha1"
 	impdevv1alpha1 "github.com/syscode-labs/imp/api/v1alpha1"
 	"github.com/syscode-labs/imp/internal/agent/network"
 	"github.com/syscode-labs/imp/internal/agent/probe"
@@ -210,7 +211,7 @@ func (d *FirecrackerDriver) Start(ctx context.Context, vm *impdevv1alpha1.ImpVM)
 		}
 		netInfo = ni
 		defer func() {
-			if !networkStarted && d.Net != nil {
+			if !networkStarted && netInfo != nil {
 				if err := d.Net.TeardownVM(ctx, netInfo.TAPName); err != nil {
 					logf.FromContext(ctx).Error(err, "TeardownVM failed", "tap", netInfo.TAPName)
 				}
@@ -759,6 +760,10 @@ func (d *FirecrackerDriver) teardownLANAttachment(ctx context.Context, info *net
 // authorizedAttachmentForVM returns an Authorized ImpNetworkAttachment
 // referencing vm (deterministically the first by name), or nil.
 func authorizedAttachmentForVM(ctx context.Context, c ctrlclient.Client, vm *impdevv1alpha1.ImpVM) *impdevv1alpha1.ImpNetworkAttachment {
+	// The controller may not yet have revoked a previously valid grant.
+	if sandboxv1alpha1.IsSandboxOwned(vm) {
+		return nil
+	}
 	list := &impdevv1alpha1.ImpNetworkAttachmentList{}
 	if err := c.List(ctx, list, ctrlclient.InNamespace(vm.Namespace)); err != nil {
 		logf.FromContext(ctx).Error(err, "Failed to list ImpNetworkAttachments")
