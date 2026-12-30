@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -48,6 +49,7 @@ func TestWarmPoolReconciler_idleWhenNoBaseSnapshot(t *testing.T) {
 	pool := &impdevv1alpha1.ImpWarmPool{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "my-pool",
+			UID:       "pool-uid",
 			Namespace: "default",
 		},
 		Spec: impdevv1alpha1.ImpWarmPoolSpec{
@@ -57,6 +59,7 @@ func TestWarmPoolReconciler_idleWhenNoBaseSnapshot(t *testing.T) {
 		},
 	}
 
+	pool.Status.ReadyCount = 1
 	// Snapshot with no BaseSnapshot elected.
 	snap := &impdevv1alpha1.ImpVMSnapshot{
 		ObjectMeta: metav1.ObjectMeta{
@@ -101,6 +104,8 @@ func TestWarmPoolReconciler_idleWhenNoBaseSnapshot(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, result.RequeueAfter > 0, "should requeue when pool is idle")
 
+	require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKeyFromObject(pool), pool))
+	assert.Zero(t, pool.Status.ReadyCount)
 	// No VMs should have been created.
 	vmList := &impdevv1alpha1.ImpVMList{}
 	require.NoError(t, fakeClient.List(context.Background(), vmList, client.InNamespace("default")))
@@ -115,6 +120,7 @@ func TestWarmPoolReconciler_createsPoolVMs(t *testing.T) {
 	pool := &impdevv1alpha1.ImpWarmPool{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "my-pool",
+			UID:       "pool-uid",
 			Namespace: "default",
 		},
 		Spec: impdevv1alpha1.ImpWarmPoolSpec{
@@ -208,6 +214,7 @@ func TestWarmPoolReconciler_doesNotExceedSize(t *testing.T) {
 	pool := &impdevv1alpha1.ImpWarmPool{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "my-pool",
+			UID:       "pool-uid",
 			Namespace: "default",
 		},
 		Spec: impdevv1alpha1.ImpWarmPoolSpec{
@@ -243,7 +250,7 @@ func TestWarmPoolReconciler_doesNotExceedSize(t *testing.T) {
 		},
 	}
 
-	// Two existing active VMs labeled with this pool.
+	// Two current VMs owned by the pool, one still starting.
 	vm1 := &impdevv1alpha1.ImpVM{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "my-pool-vm-1",
@@ -252,6 +259,7 @@ func TestWarmPoolReconciler_doesNotExceedSize(t *testing.T) {
 		},
 		Spec: impdevv1alpha1.ImpVMSpec{
 			SnapshotRef: "my-snap-exec",
+			ClassRef:    &tpl.Spec.ClassRef, Image: tpl.Spec.Image,
 		},
 		Status: impdevv1alpha1.ImpVMStatus{
 			Phase: impdevv1alpha1.VMPhaseRunning,
@@ -265,12 +273,15 @@ func TestWarmPoolReconciler_doesNotExceedSize(t *testing.T) {
 		},
 		Spec: impdevv1alpha1.ImpVMSpec{
 			SnapshotRef: "my-snap-exec",
+			ClassRef:    &tpl.Spec.ClassRef, Image: tpl.Spec.Image,
 		},
 		Status: impdevv1alpha1.ImpVMStatus{
 			Phase: impdevv1alpha1.VMPhasePending,
 		},
 	}
 
+	require.NoError(t, ctrl.SetControllerReference(pool, vm1, scheme))
+	require.NoError(t, ctrl.SetControllerReference(pool, vm2, scheme))
 	fakeClient := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithStatusSubresource(&impdevv1alpha1.ImpWarmPool{}, &impdevv1alpha1.ImpVM{}).
@@ -294,4 +305,96 @@ func TestWarmPoolReconciler_doesNotExceedSize(t *testing.T) {
 		client.MatchingLabels{impdevv1alpha1.LabelWarmPool: "my-pool"},
 	))
 	assert.Len(t, vmList.Items, 2, "should not create additional VMs when pool is at capacity")
+}
+
+func TestWarmPoolReconciler_accounting(t *testing.T) {
+	type vmType = impdevv1alpha1.ImpVM
+	past := metav1.NewTime(time.Now().Add(-time.Minute))
+	for _, tc := range []struct {
+		name    string
+		alter   func(*vmType)
+		ready   int32
+		created int
+	}{
+		{"owned", func(*vmType) {}, 1, 0},
+		{"label only", func(vm *vmType) { vm.OwnerReferences = nil }, 0, 1},
+		{"previous pool", func(vm *vmType) { vm.OwnerReferences[0].UID = "old" }, 0, 1},
+		{"different snapshot", func(vm *vmType) { vm.Spec.SnapshotRef = "previous" }, 0, 0},
+		{"different image", func(vm *vmType) { vm.Spec.Image = "changed" }, 0, 0},
+		{"different network", func(vm *vmType) { vm.Spec.NetworkRef = &impdevv1alpha1.LocalObjectRef{Name: "other"} }, 0, 0},
+		{"different class", func(vm *vmType) { vm.Spec.ClassRef = nil }, 0, 0},
+		{"different group", func(vm *vmType) { vm.Spec.NetworkGroup = "other" }, 0, 0},
+		{"unexpired", func(vm *vmType) {
+			vm.Status.RunningAt = &past
+			vm.Spec.ExpireAfter = &metav1.Duration{Duration: time.Hour}
+		}, 1, 0},
+		{"expired", func(vm *vmType) { vm.Status.ExpiresAt = &past }, 0, 0},
+		{"expiry status pending", func(vm *vmType) {
+			vm.Status.RunningAt = &past
+			vm.Spec.ExpireAfter = &metav1.Duration{Duration: time.Minute}
+		}, 0, 0},
+		{"deleting", func(vm *vmType) { vm.DeletionTimestamp = &past; vm.Finalizers = []string{"test.imp.dev/pending"} }, 0, 0},
+		{"failed", func(vm *vmType) { vm.Status.Phase = impdevv1alpha1.VMPhaseFailed }, 0, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scheme := newWarmPoolTestScheme(t)
+			pool := &impdevv1alpha1.ImpWarmPool{ObjectMeta: metav1.ObjectMeta{Name: "pool", Namespace: "ns", UID: "owner"}}
+			pool.Spec = impdevv1alpha1.ImpWarmPoolSpec{TemplateName: "tpl", SnapshotRef: "snap", Size: 1}
+			pool.Status.ReadyCount = 2
+			tpl := &impdevv1alpha1.ImpVMTemplate{ObjectMeta: metav1.ObjectMeta{Name: "tpl", Namespace: "ns"}}
+			tpl.Spec.Image = "image"
+			tpl.Spec.ClassRef.Name = "class"
+			snap := &impdevv1alpha1.ImpVMSnapshot{ObjectMeta: metav1.ObjectMeta{Name: "snap", Namespace: "ns"}}
+			snap.Status.BaseSnapshot = "selected"
+			vm := &vmType{ObjectMeta: metav1.ObjectMeta{Name: "existing", Namespace: "ns", UID: "guest", Labels: map[string]string{impdevv1alpha1.LabelWarmPool: "pool"}}}
+			vm.Spec = impdevv1alpha1.ImpVMSpec{ClassRef: &tpl.Spec.ClassRef, Image: tpl.Spec.Image, SnapshotRef: snap.Status.BaseSnapshot}
+			vm.Status.Phase = impdevv1alpha1.VMPhaseRunning
+			require.NoError(t, ctrl.SetControllerReference(pool, vm, scheme))
+			tc.alter(vm)
+			c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(pool, vm).WithObjects(pool, tpl, snap, vm).Build()
+			r := &ImpWarmPoolReconciler{Client: c, Scheme: scheme}
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(pool)}
+			ctx := t.Context()
+			for range 2 {
+				_, err := r.Reconcile(ctx, req)
+				require.NoError(t, err)
+				require.NoError(t, c.Get(ctx, req.NamespacedName, pool))
+				assert.Equal(t, tc.ready, pool.Status.ReadyCount)
+				members := &impdevv1alpha1.ImpVMList{}
+				require.NoError(t, c.List(ctx, members))
+				require.Len(t, members.Items, 1+tc.created)
+				for i := range members.Items {
+					current := &members.Items[i]
+					if current.Name == vm.Name {
+						assert.Equal(t, vm.OwnerReferences, current.OwnerReferences)
+						continue
+					}
+					assert.True(t, metav1.IsControlledBy(current, pool))
+					assert.Equal(t, "selected", current.Spec.SnapshotRef)
+				}
+			}
+			// An expired VM remains charged until its deletion completes. The
+			// pool must then refill exactly one slot on repeated reconciliation.
+			if vm.Status.ExpiresAt != nil {
+				require.NoError(t, c.Delete(ctx, vm))
+				for range 2 {
+					_, err := r.Reconcile(ctx, req)
+					require.NoError(t, err)
+				}
+				remaining := &impdevv1alpha1.ImpVMList{}
+				require.NoError(t, c.List(ctx, remaining))
+				require.Len(t, remaining.Items, 1)
+				assert.NotEqual(t, vm.Name, remaining.Items[0].Name)
+				assert.True(t, metav1.IsControlledBy(&remaining.Items[0], pool))
+			}
+			if tc.ready > 0 {
+				require.NoError(t, c.Delete(ctx, tpl))
+				_, err := r.Reconcile(ctx, req)
+				require.NoError(t, err)
+				require.NoError(t, c.Get(ctx, req.NamespacedName, pool))
+				assert.Zero(t, pool.Status.ReadyCount)
+			}
+
+		})
+	}
 }

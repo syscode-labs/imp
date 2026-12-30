@@ -51,6 +51,10 @@ func (r *ImpWarmPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
+	if pool.UID == "" || !pool.DeletionTimestamp.IsZero() {
+		return ctrl.Result{}, nil
+	}
+
 	// Fetch the ImpVMSnapshot named by spec.snapshotRef.
 	snap := &impv1alpha1.ImpVMSnapshot{}
 	if err := r.Get(ctx, client.ObjectKey{
@@ -59,16 +63,16 @@ func (r *ImpWarmPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	}, snap); err != nil {
 		if apierrors.IsNotFound(err) {
 			log.Info("ImpVMSnapshot not found, requeueing", "snapshotRef", pool.Spec.SnapshotRef)
-			return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+			return r.reportReady(ctx, pool, 0)
 		}
 		return ctrl.Result{}, err
 	}
 
 	// Pool stays idle until a base snapshot has been elected.
 	baseSnapshot := snap.Status.BaseSnapshot
-	if baseSnapshot == "" {
+	if baseSnapshot == "" || !snap.DeletionTimestamp.IsZero() {
 		log.Info("No base snapshot elected yet, pool idle", "pool", pool.Name, "snapshotRef", pool.Spec.SnapshotRef)
-		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+		return r.reportReady(ctx, pool, 0)
 	}
 
 	// Fetch the ImpVMTemplate to build VM specs.
@@ -79,9 +83,13 @@ func (r *ImpWarmPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	}, tpl); err != nil {
 		if apierrors.IsNotFound(err) {
 			log.Info("ImpVMTemplate not found, requeueing", "templateName", pool.Spec.TemplateName)
-			return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+			return r.reportReady(ctx, pool, 0)
 		}
 		return ctrl.Result{}, err
+	}
+
+	if !tpl.DeletionTimestamp.IsZero() {
+		return r.reportReady(ctx, pool, 0)
 	}
 
 	// List pool members: ImpVMs labeled with this pool name.
@@ -93,13 +101,20 @@ func (r *ImpWarmPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, err
 	}
 
-	// Count ready (Running) and active (not Failed/RetryExhausted) members.
+	// A label locates candidates. Only this pool generation owns capacity.
+	// Keep stale or retiring members charged until they actually go away.
+	now := time.Now()
 	var readyCount, activeCount int32
 	for i := range vmList.Items {
-		phase := vmList.Items[i].Status.Phase
-		switch phase {
+		vm := &vmList.Items[i]
+		if !metav1.IsControlledBy(vm, pool) {
+			continue
+		}
+		switch vm.Status.Phase {
 		case impv1alpha1.VMPhaseRunning:
-			readyCount++
+			if currentPoolMember(vm, tpl, baseSnapshot, now) {
+				readyCount++
+			}
 			activeCount++
 		case impv1alpha1.VMPhaseFailed, impv1alpha1.VMPhaseRetryExhausted, impv1alpha1.VMPhaseSucceeded:
 			// terminal — do not count as active
@@ -123,14 +138,40 @@ func (r *ImpWarmPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		log.Info("Created pool members", "pool", pool.Name, "count", toCreate, "baseSnapshot", baseSnapshot)
 	}
 
-	// Patch status.readyCount.
-	base := pool.DeepCopy()
-	pool.Status.ReadyCount = readyCount
-	if err := r.Status().Patch(ctx, pool, client.MergeFrom(base)); err != nil {
-		return ctrl.Result{}, err
-	}
+	return r.reportReady(ctx, pool, readyCount)
+}
 
+func (r *ImpWarmPoolReconciler) reportReady(ctx context.Context, pool *impv1alpha1.ImpWarmPool, count int32) (ctrl.Result, error) {
+	if pool.Status.ReadyCount != count {
+		base := pool.DeepCopy()
+		pool.Status.ReadyCount = count
+		if err := r.Status().Patch(ctx, pool, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
 	return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+}
+
+// currentPoolMember checks observable inputs for the Running count. A
+// consumer must independently verify the live guest before any checkout.
+func currentPoolMember(vm *impv1alpha1.ImpVM, tpl *impv1alpha1.ImpVMTemplate, base string, now time.Time) bool {
+	if !vm.DeletionTimestamp.IsZero() || vm.Spec.SnapshotRef != base ||
+		vm.Spec.ClassRef == nil || *vm.Spec.ClassRef != tpl.Spec.ClassRef ||
+		vm.Spec.Image != tpl.Spec.Image || vm.Spec.NetworkGroup != tpl.Spec.NetworkGroup {
+		return false
+	}
+	actual, want := vm.Spec.NetworkRef, tpl.Spec.NetworkRef
+	if (actual == nil) != (want == nil) || (actual != nil && *actual != *want) {
+		return false
+	}
+	if expiry := vm.Status.ExpiresAt; expiry != nil {
+		return now.Before(expiry.Time)
+	}
+	// The expiry controller can still be writing the absolute deadline.
+	if ttl := vm.Spec.ExpireAfter; ttl != nil && ttl.Duration > 0 {
+		return vm.Status.RunningAt != nil && now.Before(vm.Status.RunningAt.Add(ttl.Duration))
+	}
+	return true
 }
 
 // createPoolMember creates a single ImpVM pool member.
