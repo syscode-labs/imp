@@ -1008,7 +1008,7 @@ func TestFirecrackerDriver_Start_NoLANOnSetupFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	class := &impdevv1alpha1.ImpVMClass{ObjectMeta: metav1.ObjectMeta{Name: "small"}}
-	vm := &impdevv1alpha1.ImpVM{ObjectMeta: metav1.ObjectMeta{Name: "demo", Namespace: "default"}}
+	vm := &impdevv1alpha1.ImpVM{ObjectMeta: metav1.ObjectMeta{Name: "demo", Namespace: "default", UID: "demo-uid"}}
 	vm.Spec.ClassRef = &impdevv1alpha1.ClusterObjectRef{Name: class.Name}
 	net := &network.StubNetManager{}
 	// A regular file forces the socket directory setup to fail before starting a VMM.
