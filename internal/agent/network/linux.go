@@ -257,9 +257,8 @@ func removeNATIptables(subnet, egressIface string) error {
 
 // EnsureEgressDeny reconciles host-level destination drops for subnet so the
 // installed deny set exactly equals denyCIDRs. An empty list removes filtering.
-// Rules live in a per-subnet chain reached via a jump from the forward path,
-// placed at negative priority (nft) or position 1 (iptables) so drops win over
-// later accept rules from CNI plugins. Traffic is dropped before MASQUERADE.
+// Check the original destination before Service DNAT, then check the translated
+// destination on the forward path before CNI accept rules and MASQUERADE.
 func (m *LinuxNetManager) EnsureEgressDeny(_ context.Context, subnet string, denyCIDRs []string) error {
 	if len(denyCIDRs) == 0 {
 		return m.RemoveEgressDeny(context.Background(), subnet)
@@ -270,7 +269,7 @@ func (m *LinuxNetManager) EnsureEgressDeny(_ context.Context, subnet string, den
 	return ensureEgressDenyIptables(subnet, dedupCIDRs(denyCIDRs))
 }
 
-// RemoveEgressDeny removes the per-subnet deny chain and its jump rule.
+// RemoveEgressDeny removes the per-subnet deny chain and both jump rules.
 // Idempotent — no error when nothing exists.
 func (m *LinuxNetManager) RemoveEgressDeny(_ context.Context, subnet string) error {
 	if m.natBackend == "nftables" {
@@ -297,6 +296,7 @@ func dedupCIDRs(cidrs []string) []string {
 const (
 	nftSandboxTable = "imp_sandbox_fw"
 	nftBaseChain    = "forward"
+	nftPreChain     = "prerouting"
 )
 
 // egressChainName derives the per-subnet chain name for backend.
@@ -310,33 +310,18 @@ func egressChainName(backend, subnet string) string {
 	return prefix + "_" + replacer.Replace(subnet)
 }
 
-// ensureEgressDenyNftables installs drops in table ip/imp_sandbox_fw:
-//
-//	forward (base, hook forward priority -10): ip saddr SUBNET jump sb_X
-//	sb_X: ip daddr CIDR drop   (reconciled to exactly denyCIDRs)
+// Both hooks jump to one per-subnet ruleset. Priority -150 precedes dstnat (-100).
 func ensureEgressDenyNftables(subnet string, denyCIDRs []string) error {
 	chain := egressChainName("nftables", subnet)
-
-	steps := [][]string{
-		{"nft", "add", "table", "ip", nftSandboxTable},
-		{"nft", "add", "chain", "ip", nftSandboxTable, nftBaseChain,
-			"{ type filter hook forward priority -10; }"},
-		{"nft", "add", "chain", "ip", nftSandboxTable, chain},
-	}
-	for _, cmd := range steps { // creation steps are idempotent; ignore exists-errors
-		_ = exec.Command(cmd[0], cmd[1:]...).Run() //nolint:gosec
-	}
-
-	// Jump rule: add once per subnet.
-	baseOut, err := exec.Command("nft", "-a", "list", "chain", "ip", nftSandboxTable, nftBaseChain).Output() //nolint:gosec
-	if err != nil {
-		return fmt.Errorf("nft list base chain: %w", err)
-	}
-	if !strings.Contains(string(baseOut), chain) {
-		jump := fmt.Sprintf("ip saddr %s jump %s", subnet, chain)
-		//nolint:gosec // G204: controlled inputs
-		if out, err := exec.Command("nft", "add", "rule", "ip", nftSandboxTable, nftBaseChain, jump).CombinedOutput(); err != nil {
-			return fmt.Errorf("nft add jump: %w: %s", err, out)
+	for _, args := range [][]string{
+		{"add", "table", "ip", nftSandboxTable},
+		{"add", "chain", "ip", nftSandboxTable, nftPreChain, "{ type filter hook prerouting priority -150; }"},
+		{"add", "chain", "ip", nftSandboxTable, nftBaseChain, "{ type filter hook forward priority -10; }"},
+		{"add", "chain", "ip", nftSandboxTable, chain},
+	} {
+		// nft add, unlike create, accepts a table or chain that already exists.
+		if out, err := exec.Command("nft", args...).CombinedOutput(); err != nil { //nolint:gosec
+			return fmt.Errorf("nft %v: %w: %s", args, err, out)
 		}
 	}
 
@@ -345,11 +330,11 @@ func ensureEgressDenyNftables(subnet string, denyCIDRs []string) error {
 	if err != nil {
 		return fmt.Errorf("nft list subnet chain: %w", err)
 	}
-	existing := existingNftDropTargets(string(chainOut))
+	existing := nftDropHandles(string(chainOut))
 	desired := map[string]bool{}
 	for _, cidr := range denyCIDRs {
 		desired[cidr] = true
-		if !existing[cidr] {
+		if existing[cidr] == "" {
 			rule := fmt.Sprintf("ip daddr %s drop", cidr)
 			//nolint:gosec // G204: controlled inputs
 			if out, err := exec.Command("nft", "add", "rule", "ip", nftSandboxTable, chain, rule).CombinedOutput(); err != nil {
@@ -357,7 +342,7 @@ func ensureEgressDenyNftables(subnet string, denyCIDRs []string) error {
 			}
 		}
 	}
-	for target, handle := range nftDropHandles(string(chainOut)) {
+	for target, handle := range existing {
 		if !desired[target] {
 			//nolint:gosec // G204: handle parsed from nft output
 			if out, err := exec.Command("nft", "delete", "rule", "ip", nftSandboxTable, chain, "handle", handle).CombinedOutput(); err != nil {
@@ -365,24 +350,29 @@ func ensureEgressDenyNftables(subnet string, denyCIDRs []string) error {
 			}
 		}
 	}
+	for _, hook := range []string{nftPreChain, nftBaseChain} {
+		baseOut, err := exec.Command("nft", "-a", "list", "chain", "ip", nftSandboxTable, hook).Output() //nolint:gosec
+		if err != nil {
+			return fmt.Errorf("nft list %s: %w", hook, err)
+		}
+		if findJumpHandle(string(baseOut), subnet) != "" {
+			continue
+		}
+		jump := fmt.Sprintf("ip saddr %s jump %s", subnet, chain)
+		if out, err := exec.Command("nft", "add", "rule", "ip", nftSandboxTable, hook, jump).CombinedOutput(); err != nil { //nolint:gosec
+			return fmt.Errorf("nft add jump in %s: %w: %s", hook, err, out)
+		}
+	}
 	return nil
 }
 
-// existingNftDropTargets extracts daddr values of drop rules from nft -a output.
-func existingNftDropTargets(output string) map[string]bool {
-	targets := map[string]bool{}
-	for _, line := range strings.Split(output, "\n") {
-		if !strings.Contains(line, "drop") {
-			continue
-		}
-		if idx := strings.Index(line, "daddr "); idx >= 0 {
-			rest := strings.Fields(line[idx+len("daddr "):])
-			if len(rest) > 0 {
-				targets[rest[0]] = true
-			}
-		}
+// nft prints an IPv4 /32 as a bare address. Compare it as a CIDR so a second
+// reconcile cannot remove a desired metadata or API Service drop as stale.
+func nftCIDR(target string) string {
+	if ip := net.ParseIP(target); ip != nil && ip.To4() != nil {
+		return target + "/32"
 	}
-	return targets
+	return target
 }
 
 // nftDropHandles maps each drop rule's daddr to its rule handle from nft -a output.
@@ -400,89 +390,100 @@ func nftDropHandles(output string) map[string]string {
 		rest := strings.Fields(line[fieldsIdx+len("daddr "):])
 		handleFields := strings.Fields(line[handleIdx+len("# handle "):])
 		if len(rest) > 0 && len(handleFields) > 0 {
-			handles[rest[0]] = handleFields[0]
+			handles[nftCIDR(rest[0])] = handleFields[0]
 		}
 	}
 	return handles
 }
 
-// removeEgressDenyNftables deletes the jump rule then the whole per-subnet chain.
+// A forward-only installation can exist during upgrades.
 func removeEgressDenyNftables(subnet string) error {
 	chain := egressChainName("nftables", subnet)
-
-	//nolint:gosec
-	if baseOut, err := exec.Command("nft", "-a", "list", "chain", "ip", nftSandboxTable, nftBaseChain).Output(); err == nil {
+	for _, hook := range []string{nftPreChain, nftBaseChain} {
+		baseOut, err := exec.Command("nft", "-a", "list", "chain", "ip", nftSandboxTable, hook).Output() //nolint:gosec
+		if err != nil {
+			continue
+		}
 		if handle := findJumpHandle(string(baseOut), subnet); handle != "" {
-			//nolint:gosec // G204: handle parsed from nft output
-			_ = exec.Command("nft", "delete", "rule", "ip", nftSandboxTable, nftBaseChain, "handle", handle).Run() //nolint:errcheck,gosec
+			if out, err := exec.Command("nft", "delete", "rule", "ip", nftSandboxTable, hook, "handle", handle).CombinedOutput(); err != nil { //nolint:gosec
+				return fmt.Errorf("nft remove jump in %s: %w: %s", hook, err, out)
+			}
 		}
 	}
-	//nolint:gosec
-	_ = exec.Command("nft", "delete", "chain", "ip", nftSandboxTable, chain).Run() //nolint:errcheck,gosec
+	//nolint:gosec // G204: use the same derived chain name as the install path.
+	if err := exec.Command("nft", "list", "chain", "ip", nftSandboxTable, chain).Run(); err != nil {
+		return nil
+	}
+	// Flush and delete in one transaction. A remaining reference must not
+	// leave another caller jumping to an empty chain.
+	//nolint:gosec // G204: derived subnet chain in the Imp table.
+	if out, err := exec.Command("nft", "flush", "chain", "ip", nftSandboxTable, chain,
+		";", "delete", "chain", "ip", nftSandboxTable, chain).CombinedOutput(); err != nil {
+		return fmt.Errorf("nft remove %s: %w: %s", chain, err, out)
+	}
 	return nil
 }
 
-// findJumpHandle returns the handle of the jump rule for subnet in base chain output.
 func findJumpHandle(output, subnet string) string {
+	chain := egressChainName("nftables", subnet)
 	for _, line := range strings.Split(output, "\n") {
-		if strings.Contains(line, subnet) && strings.Contains(line, "jump") {
-			if idx := strings.Index(line, "# handle "); idx >= 0 {
-				rest := strings.TrimSpace(line[idx+len("# handle "):])
-				if fields := strings.Fields(rest); len(fields) > 0 {
-					return fields[0]
-				}
-			}
+		f := strings.Fields(line)
+		if len(f) == 8 && f[0] == "ip" && f[1] == "saddr" && nftCIDR(f[2]) == subnet && f[3] == "jump" && f[4] == chain && f[5] == "#" && f[6] == "handle" {
+			return f[7]
 		}
 	}
 	return ""
 }
 
-// ensureEgressDenyIptables mirrors the nftables layout in the filter table:
-// IMP_SB_<subnet> chain with DROP rules, reached via FORWARD jump at slot 1.
+// iptables chains are table-local, so each hook needs its own copy.
+type denyHook struct{ table, chain string }
+
+var denyHooks = []denyHook{{"mangle", "PREROUTING"}, {"filter", "FORWARD"}}
+
+func (h denyHook) command(args ...string) *exec.Cmd {
+	return exec.Command("iptables", append([]string{"-t", h.table}, args...)...) //nolint:gosec
+}
+
 func ensureEgressDenyIptables(subnet string, denyCIDRs []string) error {
+	for _, hook := range denyHooks {
+		if err := hook.ensure(subnet, denyCIDRs); err != nil {
+			return fmt.Errorf("iptables %s %s: %w", hook.table, hook.chain, err)
+		}
+	}
+	return nil
+}
+
+func (h denyHook) ensure(subnet string, denyCIDRs []string) error {
 	chain := egressChainName("iptables", subnet)
-
-	// Create chain if absent.
-	//nolint:gosec
-	if err := exec.Command("iptables", "-L", chain, "-n").Run(); err != nil {
-		//nolint:gosec // G204: controlled inputs
-		if out, err := exec.Command("iptables", "-N", chain).CombinedOutput(); err != nil {
-			return fmt.Errorf("iptables -N %s: %w: %s", chain, err, out)
+	if err := h.command("-L", chain, "-n").Run(); err != nil {
+		if out, err := h.command("-N", chain).CombinedOutput(); err != nil {
+			return fmt.Errorf("create %s: %w: %s", chain, err, out)
 		}
 	}
-
-	// Jump from FORWARD at position 1 so drops precede CNI accept rules.
-	check := exec.Command("iptables", "-C", "FORWARD", "-s", subnet, "-j", chain) //nolint:gosec
-	if check.Run() != nil {
-		//nolint:gosec // G204: controlled inputs
-		if out, err := exec.Command("iptables", "-I", "FORWARD", "1", "-s", subnet, "-j", chain).CombinedOutput(); err != nil {
-			return fmt.Errorf("iptables -I FORWARD jump: %w: %s", err, out)
-		}
-	}
-
-	// Reconcile drops inside the chain.
-	//nolint:gosec
-	listOut, err := exec.Command("iptables", "-S", chain).Output()
+	listOut, err := h.command("-S", chain).Output()
 	if err != nil {
-		return fmt.Errorf("iptables -S %s: %w", chain, err)
+		return fmt.Errorf("list %s: %w", chain, err)
 	}
 	existing := existingIptDropTargets(string(listOut), chain)
 	desired := map[string]bool{}
 	for _, cidr := range denyCIDRs {
 		desired[cidr] = true
 		if !existing[cidr] {
-			//nolint:gosec // G204: controlled inputs
-			if out, err := exec.Command("iptables", "-A", chain, "-d", cidr, "-j", "DROP").CombinedOutput(); err != nil {
-				return fmt.Errorf("iptables -A drop %s: %w: %s", cidr, err, out)
+			if out, err := h.command("-A", chain, "-d", cidr, "-j", "DROP").CombinedOutput(); err != nil {
+				return fmt.Errorf("add drop %s: %w: %s", cidr, err, out)
 			}
 		}
 	}
 	for target := range existing {
 		if !desired[target] {
-			//nolint:gosec // G204: controlled inputs
-			if out, err := exec.Command("iptables", "-D", chain, "-d", target, "-j", "DROP").CombinedOutput(); err != nil {
-				return fmt.Errorf("iptables -D stale drop %s: %w: %s", target, err, out)
+			if out, err := h.command("-D", chain, "-d", target, "-j", "DROP").CombinedOutput(); err != nil {
+				return fmt.Errorf("remove drop %s: %w: %s", target, err, out)
 			}
+		}
+	}
+	if h.command("-C", h.chain, "-s", subnet, "-j", chain).Run() != nil {
+		if out, err := h.command("-I", h.chain, "1", "-s", subnet, "-j", chain).CombinedOutput(); err != nil {
+			return fmt.Errorf("install jump: %w: %s", err, out)
 		}
 	}
 	return nil
@@ -507,21 +508,31 @@ func existingIptDropTargets(output, chain string) map[string]bool {
 	return targets
 }
 
-// removeEgressDenyIptables flushes and removes the per-subnet chain plus its jump.
 func removeEgressDenyIptables(subnet string) error {
-	chain := egressChainName("iptables", subnet)
+	var errs []error
+	for _, hook := range denyHooks {
+		if err := hook.remove(subnet); err != nil {
+			errs = append(errs, fmt.Errorf("iptables %s %s: %w", hook.table, hook.chain, err))
+		}
+	}
+	return errors.Join(errs...)
+}
 
-	//nolint:gosec
-	if err := exec.Command("iptables", "-L", chain, "-n").Run(); err != nil {
-		return nil // chain absent — idempotent
+func (h denyHook) remove(subnet string) error {
+	chain := egressChainName("iptables", subnet)
+	if err := h.command("-L", chain, "-n").Run(); err != nil {
+		return nil
 	}
-	check := exec.Command("iptables", "-C", "FORWARD", "-s", subnet, "-j", chain) //nolint:gosec
-	if check.Run() == nil {
-		//nolint:gosec // G204: controlled inputs
-		_ = exec.Command("iptables", "-D", "FORWARD", "-s", subnet, "-j", chain).Run() //nolint:errcheck,gosec
+	if h.command("-C", h.chain, "-s", subnet, "-j", chain).Run() == nil {
+		if out, err := h.command("-D", h.chain, "-s", subnet, "-j", chain).CombinedOutput(); err != nil {
+			return fmt.Errorf("remove jump: %w: %s", err, out)
+		}
 	}
-	_ = exec.Command("iptables", "-F", chain).Run() //nolint:errcheck,gosec
-	_ = exec.Command("iptables", "-X", chain).Run() //nolint:errcheck,gosec
+	for _, action := range []string{"-F", "-X"} {
+		if out, err := h.command(action, chain).CombinedOutput(); err != nil {
+			return fmt.Errorf("%s %s: %w: %s", action, chain, err, out)
+		}
+	}
 	return nil
 }
 
