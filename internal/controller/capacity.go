@@ -48,7 +48,7 @@ func fractionalCapacity(cpuMillis, memoryBytes int64, fraction float64) (int64, 
 // resolveClassSpec returns the ImpVMClassSpec for vm by following either
 // vm.Spec.ClassRef (direct) or vm.Spec.TemplateRef → template.Spec.ClassRef.
 // Returns an error if neither ref is set or if the referenced objects are missing.
-func resolveClassSpec(ctx context.Context, c client.Client, vm *impdevv1alpha1.ImpVM) (*impdevv1alpha1.ImpVMClassSpec, error) {
+func resolveClassSpec(ctx context.Context, c client.Reader, vm *impdevv1alpha1.ImpVM) (*impdevv1alpha1.ImpVMClassSpec, error) {
 	if vm.Spec.ClassRef != nil {
 		var class impdevv1alpha1.ImpVMClass
 		if err := c.Get(ctx, client.ObjectKey{Name: vm.Spec.ClassRef.Name}, &class); err != nil {

@@ -109,6 +109,9 @@ var _ = Describe("ImpVM Agent: scale-to-zero", func() {
 
 		base := vm.DeepCopy()
 		vm.Status.Phase = impdevv1alpha1.VMPhaseSuspended
+		vm.Status.SuspendSnapshotPath = suspendDir
+		now := metav1.Now()
+		vm.Status.SuspendedAt = &now
 		vm.Status.IP = "192.168.100.62"
 		Expect(k8sClient.Status().Patch(ctx, vm, client.MergeFrom(base))).To(Succeed())
 
@@ -127,11 +130,11 @@ var _ = Describe("ImpVM Agent: scale-to-zero", func() {
 		sz.reg.onDstIP("192.168.100.62")
 		Expect(sz.reg.pending(key)).To(BeTrue())
 
-		// Suspended + pending wake → Resuming.
+		// Request and admit a packet wake.
 		_, err = r.Reconcile(ctx, req)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(k8sClient.Get(ctx, key, updated)).To(Succeed())
-		Expect(updated.Status.Phase).To(Equal(impdevv1alpha1.VMPhaseResuming))
+		admitTestResume(ctx, updated)
 
 		// Resuming → Running; wake state cleared.
 		_, err = r.Reconcile(ctx, req)

@@ -1,0 +1,187 @@
+package controller
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	core "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	imp "github.com/syscode-labs/imp/api/v1alpha1"
+)
+
+// Simulate an informer whose list still shows zero occupants after each write.
+type staleCapacityCache struct{ client.Client }
+
+func (c staleCapacityCache) List(ctx context.Context, out client.ObjectList, opts ...client.ListOption) error {
+	if vms, ok := out.(*imp.ImpVMList); ok {
+		vms.Items = nil
+		return nil
+	}
+	return c.Client.List(ctx, out, opts...)
+}
+
+func admissionFixture(t *testing.T, n int) (*ImpVMReconciler, client.Client, []*imp.ImpVM) {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	require.NoError(t, core.AddToScheme(scheme))
+	require.NoError(t, imp.AddToScheme(scheme))
+	node := &core.Node{ObjectMeta: meta.ObjectMeta{Name: "home", Labels: map[string]string{labelImpEnabled: "true"}}}
+	node.Status.Allocatable = core.ResourceList{core.ResourceCPU: resource.MustParse("8"), core.ResourceMemory: resource.MustParse("8Gi")}
+	node.Status.Conditions = []core.NodeCondition{{Type: core.NodeReady, Status: core.ConditionTrue}}
+	profile := &imp.ClusterImpNodeProfile{ObjectMeta: meta.ObjectMeta{Name: "home"}, Spec: imp.ClusterImpNodeProfileSpec{MaxImpVMs: 1}}
+	class := &imp.ImpVMClass{ObjectMeta: meta.ObjectMeta{Name: "guest"}, Spec: imp.ImpVMClassSpec{VCPU: 1, MemoryMiB: 512}}
+	objects := []client.Object{node, profile, class}
+	var vms []*imp.ImpVM
+	now := meta.NewTime(time.Now().Truncate(time.Second))
+	for i := range n {
+		name := fmt.Sprintf("vm-%d", i)
+		vm := &imp.ImpVM{ObjectMeta: meta.ObjectMeta{Name: name, Namespace: "default", UID: types.UID(name), Generation: 1, Finalizers: []string{finalizerImp}}}
+		vm.Spec.ClassRef = &imp.ClusterObjectRef{Name: "guest"}
+		vm.Spec.NodeName = "home"
+		vm.Spec.DesiredState = imp.VMDesiredStateScaleToZero
+		vm.Status.Phase = imp.VMPhaseSuspended
+		vm.Status.SuspendSnapshotPath = "/test/" + name
+		vm.Status.SuspendedAt = &now
+		vm.Status.ResumeRequest = &imp.ResumeRequest{Generation: 1, NodeName: "home", SuspendedAt: now}
+		objects = append(objects, vm)
+		vms = append(vms, vm)
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&imp.ImpVM{}).WithObjects(objects...).Build()
+	r := &ImpVMReconciler{Client: staleCapacityCache{c}, APIReader: c, Recorder: record.NewFakeRecorder(n + 1)}
+	return r, c, vms
+}
+
+func TestConcurrentAdmission(t *testing.T) {
+	for _, cold := range []bool{false, true} {
+		t.Run(fmt.Sprintf("with-placement-%t", cold), func(t *testing.T) {
+			r, c, vms := admissionFixture(t, 12)
+			if cold {
+				newVM := vms[0].DeepCopy()
+				newVM.Name = "new"
+				newVM.ResourceVersion = ""
+				newVM.UID = "new"
+				newVM.Spec.NodeName = ""
+				newVM.Spec.DesiredState = imp.VMDesiredStateRunning
+				newVM.Status = imp.ImpVMStatus{Phase: imp.VMPhasePending}
+				require.NoError(t, c.Create(t.Context(), newVM))
+				vms = append(vms, newVM)
+			}
+			begin := make(chan struct{})
+			errors := make(chan error, len(vms))
+			var group sync.WaitGroup
+			for _, vm := range vms {
+				group.Go(func() {
+					<-begin
+					_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(vm)})
+					errors <- err
+				})
+			}
+			close(begin)
+			group.Wait()
+			close(errors)
+			for err := range errors {
+				require.NoError(t, err)
+			}
+			all := &imp.ImpVMList{}
+			require.NoError(t, c.List(t.Context(), all))
+			occupied := 0
+			for _, vm := range all.Items {
+				switch vm.Status.Phase {
+				case imp.VMPhaseResuming, imp.VMPhaseScheduled:
+					occupied++
+				case imp.VMPhaseSuspended:
+					require.NotNil(t, vm.Status.ResumeRequest)
+				case imp.VMPhasePending:
+					require.Empty(t, vm.Spec.NodeName)
+				default:
+					t.Fatalf("unexpected phase %s", vm.Status.Phase)
+				}
+			}
+			require.Equal(t, 1, occupied)
+		})
+	}
+}
+
+func TestAdmissionGuards(t *testing.T) {
+	for name, alter := range map[string]func(*imp.ImpVM){
+		"generation": func(vm *imp.ImpVM) { vm.Status.ResumeRequest.Generation++ },
+		"source":     func(vm *imp.ImpVM) { vm.Status.ResumeRequest.NodeName = "elsewhere" },
+		"suspension": func(vm *imp.ImpVM) { vm.Status.ResumeRequest.SuspendedAt = meta.NewTime(time.Unix(1, 0)) },
+		"cancel":     func(vm *imp.ImpVM) { vm.Spec.DesiredState = imp.VMDesiredStateSuspended },
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, c, vms := admissionFixture(t, 1)
+			vm := vms[0]
+			key := client.ObjectKeyFromObject(vm)
+			require.NoError(t, c.Get(t.Context(), key, vm))
+			alter(vm)
+			if name == "cancel" {
+				require.NoError(t, c.Update(t.Context(), vm))
+			} else {
+				require.NoError(t, c.Status().Update(t.Context(), vm))
+			}
+			_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+			require.NoError(t, err)
+			current := &imp.ImpVM{}
+			require.NoError(t, c.Get(t.Context(), key, current))
+			require.Equal(t, imp.VMPhaseSuspended, current.Status.Phase)
+			require.Nil(t, current.Status.ResumeRequest)
+		})
+	}
+}
+
+func TestAdmissionStaleWriteAndRetry(t *testing.T) {
+	r, c, vms := admissionFixture(t, 1)
+	key := client.ObjectKeyFromObject(vms[0])
+	vm := &imp.ImpVM{}
+	require.NoError(t, c.Get(t.Context(), key, vm))
+	stale := vm.DeepCopy()
+	later := meta.NewTime(time.Now().Add(time.Hour).Truncate(time.Second))
+	vm.Status.ResumeRequest.RetryAfter = &later
+	require.NoError(t, c.Status().Update(t.Context(), vm))
+	_, err := r.admitResume(t.Context(), stale)
+	require.Error(t, err)
+	result, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+	require.NoError(t, err)
+	require.Positive(t, result.RequeueAfter)
+	require.NoError(t, c.Get(t.Context(), key, vm))
+	require.Equal(t, imp.VMPhaseSuspended, vm.Status.Phase)
+	r.Now = func() time.Time { return later.Time }
+	_, err = r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+	require.NoError(t, err)
+	require.NoError(t, c.Get(t.Context(), key, vm))
+	require.Equal(t, imp.VMPhaseResuming, vm.Status.Phase)
+	require.Nil(t, vm.Status.ResumeRequest.RetryAfter)
+}
+
+func TestAdmissionPinnedToOriginalNode(t *testing.T) {
+	r, c, vms := admissionFixture(t, 1)
+	node := &core.Node{}
+	require.NoError(t, c.Get(t.Context(), client.ObjectKey{Name: "home"}, node))
+	other := node.DeepCopy()
+	other.Name = "free"
+	other.ResourceVersion = ""
+	require.NoError(t, c.Create(t.Context(), other))
+	node.Spec.Unschedulable = true
+	require.NoError(t, c.Update(t.Context(), node))
+	key := client.ObjectKeyFromObject(vms[0])
+	_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+	require.NoError(t, err)
+	vm := &imp.ImpVM{}
+	require.NoError(t, c.Get(t.Context(), key, vm))
+	require.Equal(t, imp.VMPhaseSuspended, vm.Status.Phase)
+	require.Equal(t, "home", vm.Spec.NodeName)
+	require.NotNil(t, vm.Status.ResumeRequest)
+}

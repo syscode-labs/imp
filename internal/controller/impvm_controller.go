@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"go.opentelemetry.io/otel"
@@ -50,8 +51,12 @@ var terminationTimeout = 2 * time.Minute
 // ImpVMReconciler reconciles ImpVM objects.
 type ImpVMReconciler struct {
 	client.Client
-	Scheme   *runtime.Scheme
-	Recorder record.EventRecorder
+	// Capacity decisions must see the last committed assignment, including
+	// after an operator restart. The manager cache may still be catching up.
+	APIReader   client.Reader
+	admissionMu sync.Mutex
+	Scheme      *runtime.Scheme
+	Recorder    record.EventRecorder
 	// Now is an optional clock for deadline evaluation. Production uses time.Now.
 	Now func() time.Time
 }
@@ -124,6 +129,9 @@ func (r *ImpVMReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 
 	// 5. Schedule if not yet assigned
 	if vm.Spec.NodeName == "" {
+		// Hold the same leader-local lock as restores through the assignment write.
+		r.admissionMu.Lock()
+		defer r.admissionMu.Unlock()
 		nodeName, err := r.schedule(ctx, vm)
 		if err != nil {
 			return ctrl.Result{}, err
@@ -141,7 +149,7 @@ func (r *ImpVMReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 			return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 		}
 		// Assign to node
-		specPatch := client.MergeFrom(vm.DeepCopy())
+		specPatch := client.MergeFromWithOptions(vm.DeepCopy(), client.MergeFromWithOptimisticLock{})
 		vm.Spec.NodeName = nodeName
 		tracing.InjectToVM(ctx, vm, span)
 		if err := r.Patch(ctx, vm, specPatch); err != nil {
@@ -317,6 +325,10 @@ func (r *ImpVMReconciler) syncStatus(ctx context.Context, vm *impdevv1alpha1.Imp
 		r.Recorder.Event(vm, corev1.EventTypeWarning, EventReasonNodeLost,
 			"Assigned node lost; persistent VM marked Failed")
 		return ctrl.Result{}, nil
+	}
+
+	if vm.Status.Phase == impdevv1alpha1.VMPhaseSuspended && vm.Status.ResumeRequest != nil {
+		return r.admitResume(ctx, vm)
 	}
 
 	// Node healthy — take base before ALL mutations so diffs are non-empty.

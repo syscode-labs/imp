@@ -1,0 +1,35 @@
+# Capacity during a wake
+
+A suspended VM keeps its node and snapshot. It releases its CPU, memory
+and VM slot. A wake from traffic or a change to the running state records
+`status.resumeRequest` on that VM. A pending request still shows
+`Suspended`. It survives an agent restart.
+
+The elected operator checks the original node using the same capacity
+limits as a new placement. It serializes both decisions and reads current
+assignments directly from the API server. If the node is full it checks
+again after two seconds. A successful status update to `Resuming` reserves
+capacity before the agent can start the guest. A stale write conflicts
+and must be reconciled again. The agent checks the live VM identity, node,
+generation and suspension before asking the runtime to start it.
+
+A confirmed failed start with no remaining guest releases the reservation.
+The VM returns to `Suspended` with a retry time. An ambiguous result such
+as a lost RPC reply keeps the reservation. Investigate a stuck `Resuming`
+VM against the original node's runtime before attempting recovery. Changing
+the spec during a restore can invalidate admission and require recovery.
+Do not clear a reservation while the guest may still be alive.
+
+## Rollout and limits
+
+Finish active restores before upgrading. Install the updated ImpVM CRD
+before the operator and agents. Keep a single elected scheduler, upgrade
+the operator before the agents, and use the runtime with idempotent restore
+and confirmed-stop reporting. Older agents can bypass admission. An older
+runtime can leave an ambiguous failure reserved. A legacy `Resuming` VM
+without a matching request cannot start through this path.
+
+Serialization is local to the elected scheduler. This does not fence
+overlapping leaders or coordinate independent writers that assign nodes
+directly. Pending requests have no guaranteed ordering or upper bound on
+wait time. Clients can time out while a node remains full.

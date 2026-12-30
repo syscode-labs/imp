@@ -201,12 +201,12 @@ var _ = Describe("ImpVM Agent: suspend / resume", func() {
 
 		req := reconcile.Request{NamespacedName: types.NamespacedName{Name: "tc-resume", Namespace: "default"}}
 
-		// #1: Suspended(desired=Running) → Resuming.
+		// #1: Request and admit an explicit resume.
 		_, err := r.Reconcile(ctx, req)
 		Expect(err).NotTo(HaveOccurred())
 		updated := &impdevv1alpha1.ImpVM{}
 		Expect(k8sClient.Get(ctx, req.NamespacedName, updated)).To(Succeed())
-		Expect(updated.Status.Phase).To(Equal(impdevv1alpha1.VMPhaseResuming))
+		admitTestResume(ctx, updated)
 
 		// #2: Resuming → start (restore) → Running, snapshot ref cleared.
 		_, err = r.Reconcile(ctx, req)
@@ -283,12 +283,12 @@ var _ = Describe("ImpVM Agent: suspend / resume", func() {
 
 		req := reconcile.Request{NamespacedName: types.NamespacedName{Name: "tc-resume-vtep", Namespace: "default"}}
 
-		// #1: Suspended(desired=Running) → Resuming.
+		// #1: Request and admit an explicit resume.
 		_, err := r.Reconcile(ctx, req)
 		Expect(err).NotTo(HaveOccurred())
 		updated := &impdevv1alpha1.ImpVM{}
 		Expect(k8sClient.Get(ctx, req.NamespacedName, updated)).To(Succeed())
-		Expect(updated.Status.Phase).To(Equal(impdevv1alpha1.VMPhaseResuming))
+		admitTestResume(ctx, updated)
 
 		// #2: Resuming → Running; VTEP registered in ImpNetwork.
 		_, err = r.Reconcile(ctx, req)
@@ -991,3 +991,11 @@ var _ = Describe("ImpVM Agent: handleTerminating driver.Stop error", func() {
 		Expect(err.Error()).To(ContainSubstring("cannot stop: process gone"))
 	})
 })
+
+// admitTestResume emulates the operator status transition in the agent-only suite.
+func admitTestResume(ctx context.Context, vm *impdevv1alpha1.ImpVM) {
+	Expect(vm.Status.Phase).To(Equal(impdevv1alpha1.VMPhaseSuspended))
+	Expect(vm.Status.ResumeRequest.CurrentFor(vm)).To(BeTrue())
+	vm.Status.Phase = impdevv1alpha1.VMPhaseResuming
+	Expect(k8sClient.Status().Update(ctx, vm)).To(Succeed())
+}

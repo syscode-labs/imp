@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"strings"
 
@@ -72,7 +73,7 @@ type nodeResourceUsage struct {
 // (they retain a logical claim on the node). The scheduler gates on resident to
 // overcommit suspended capacity; reserved surfaces how oversubscribed a node is.
 // An unresolved resident prevents a reliable fit decision on that node.
-func sumUsedResources(ctx context.Context, c client.Client, vms []impdevv1alpha1.ImpVM) map[string]nodeResourceUsage {
+func sumUsedResources(ctx context.Context, c client.Reader, vms []impdevv1alpha1.ImpVM) map[string]nodeResourceUsage {
 	result := make(map[string]nodeResourceUsage)
 	for _, vm := range vms {
 		switch vm.Status.Phase {
@@ -141,14 +142,23 @@ func (r *ImpVMReconciler) schedule(ctx context.Context, vm *impdevv1alpha1.ImpVM
 
 	log := logf.FromContext(ctx)
 
+	reader := r.capacityReader()
 	// 1. List nodes with imp/enabled=true
 	nodeList := &corev1.NodeList{}
-	if err := r.List(ctx, nodeList, client.MatchingLabels{labelImpEnabled: "true"}); err != nil {
+	if err := reader.List(ctx, nodeList, client.MatchingLabels{labelImpEnabled: "true"}); err != nil {
 		return "", err
 	}
 
 	// 2. Filter by spec.nodeSelector
 	eligible := filterByNodeSelector(nodeList.Items, vm.Spec.NodeSelector)
+	// Resumes can use only the node holding the original guest.
+	if vm.Spec.NodeName != "" {
+		i := slices.IndexFunc(eligible, func(n corev1.Node) bool { return n.Name == vm.Spec.NodeName })
+		if i < 0 {
+			return "", nil
+		}
+		eligible = eligible[i : i+1]
+	}
 	if len(eligible) == 0 {
 		return "", nil
 	}
@@ -161,13 +171,19 @@ func (r *ImpVMReconciler) schedule(ctx context.Context, vm *impdevv1alpha1.ImpVM
 
 	// 4. Resolve VM class spec once (best-effort: tolerations + capacity)
 	var classSpec *impdevv1alpha1.ImpVMClassSpec
-	if cs, err := resolveClassSpec(ctx, r.Client, vm); err != nil {
+	if cs, err := resolveClassSpec(ctx, reader, vm); err != nil {
+		if vm.Spec.NodeName != "" {
+			return "", err
+		}
 		log.V(1).Info("could not resolve class spec; using VM-only tolerations and skipping capacity check",
 			"vm", vm.Name, "err", err)
 	} else {
 		classSpec = cs
 	}
 
+	if vm.Spec.NodeName != "" && (classSpec == nil || classSpec.VCPU <= 0 || classSpec.MemoryMiB <= 0) {
+		return "", nil
+	}
 	// 5. Filter by taint tolerations
 	tolerations := resolveTolerations(vm, classSpec)
 	eligible = filterByTolerations(eligible, tolerations)
@@ -177,7 +193,7 @@ func (r *ImpVMReconciler) schedule(ctx context.Context, vm *impdevv1alpha1.ImpVM
 
 	// 6. Count running VMs per node
 	allVMs := &impdevv1alpha1.ImpVMList{}
-	if err := r.List(ctx, allVMs); err != nil {
+	if err := reader.List(ctx, allVMs); err != nil {
 		return "", err
 	}
 	runningPerNode := countRunningVMs(allVMs.Items)
@@ -193,16 +209,18 @@ func (r *ImpVMReconciler) schedule(ctx context.Context, vm *impdevv1alpha1.ImpVM
 	globalFraction := 0.9
 	memoryReserveMiB := int64(defaultMemoryReserveMiB)
 	cfg := &impdevv1alpha1.ClusterImpConfig{}
-	if err := r.Get(ctx, client.ObjectKey{Name: "cluster"}, cfg); err == nil {
+	if err := reader.Get(ctx, client.ObjectKey{Name: "cluster"}, cfg); err == nil {
 		globalFraction = parseFraction(cfg.Spec.Capacity.DefaultFraction)
 		if cfg.Spec.Capacity.MemoryReserveMiB != nil && *cfg.Spec.Capacity.MemoryReserveMiB >= 0 {
 			memoryReserveMiB = int64(*cfg.Spec.Capacity.MemoryReserveMiB)
 		}
+	} else if !apierrors.IsNotFound(err) {
+		return "", err
 	}
 
 	// 9. Evaluate each node once. Explicit limits override only their
 	// own dimension and still obey the VM count cap.
-	usedResources := sumUsedResources(ctx, r.Client, allVMs.Items)
+	usedResources := sumUsedResources(ctx, reader, allVMs.Items)
 	type candidate struct {
 		name    string
 		running int
@@ -212,7 +230,7 @@ func (r *ImpVMReconciler) schedule(ctx context.Context, vm *impdevv1alpha1.ImpVM
 	for _, node := range eligible {
 		running := runningPerNode[node.Name]
 		profile := &impdevv1alpha1.ClusterImpNodeProfile{}
-		if err := r.Get(ctx, client.ObjectKey{Name: node.Name}, profile); err != nil && !apierrors.IsNotFound(err) {
+		if err := reader.Get(ctx, client.ObjectKey{Name: node.Name}, profile); err != nil && !apierrors.IsNotFound(err) {
 			return "", err
 		}
 		limits := profile.Spec
