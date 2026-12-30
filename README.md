@@ -227,6 +227,10 @@ Secret, the organization or repository scope, and the GitHub runner group. The
 operator mints a one-use registration configuration for each VM and hands it to
 the guest runner without putting it in the VM spec, root filesystem, or logs.
 
+The [GitHub runner example](examples/github-scaling-explicit/README.md) pairs a Debian base image with a runner layer. The template selects the base through `spec.image` and the runner binaries through `spec.runnerLayer`. A pool-level `runnerLayer` overrides the template. Keep the guest agent enabled so the node agent can launch the runner over VSOCK.
+
+The pool below uses polling. Set `templateName` to a template in the same namespace and choose a runner group that allows the intended repositories.
+
 ```yaml
 apiVersion: imp.dev/v1alpha1
 kind: ImpVMRunnerPool
@@ -274,7 +278,6 @@ This avoids hidden capacity assumptions and makes scaling intent explicit.
 
 Example:
 - [examples/github-scaling-explicit](examples/github-scaling-explicit/README.md)
-- [scaling.md](https://github.com/syscode-labs/syscode-ai-internal-plans/blob/main/projects/imp/docs/runner-pool/scaling.md)
 
 ## Development
 
