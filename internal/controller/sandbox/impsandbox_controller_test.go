@@ -258,6 +258,55 @@ func TestAllocateSubnet_ignoresOutOfRangeNetworks(t *testing.T) {
 	assert.Equal(t, "10.214.0.0/30", got.cidr)
 }
 
+func TestGeneratedServiceRanges(t *testing.T) {
+	sb := newTestSandbox()
+	sb.UID = "test-owner"
+	f := newFixture(t, sb)
+	ctx := t.Context()
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sb)}
+	getPolicy := func() []string {
+		_, err := f.r.Reconcile(ctx, req)
+		require.NoError(t, err)
+		net := &impv1alpha1.ImpNetwork{}
+		require.NoError(t, f.r.Get(ctx, client.ObjectKey{Namespace: sb.Namespace, Name: sb.Name + "-net"}, net))
+		require.NotNil(t, net.Spec.Firewall)
+		return net.Spec.Firewall.DenyCIDRs
+	}
+	require.NoError(t, f.r.ServiceCIDRs.Add("192.0.2.0/24"))
+	require.NoError(t, f.r.ServiceCIDRs.Add("192.0.2.0/24"))
+	require.NoError(t, f.r.ServiceCIDRs.Add("198.51.100.0/24"))
+	created := getPolicy()
+	require.ElementsMatch(t, []string{metadataCIDR, "192.0.2.0/24", "198.51.100.0/24"}, created)
+	require.Equal(t, created, getPolicy())
+	f.r.ServiceCIDRs = nil
+	require.NoError(t, f.r.ServiceCIDRs.Add("203.0.113.0/24"))
+	require.ElementsMatch(t, []string{metadataCIDR, "203.0.113.0/24"}, getPolicy())
+}
+
+func TestServiceRangesRejectInvalidInput(t *testing.T) {
+	var ranges ServiceCIDRs
+	for _, input := range []string{"", "bad", "192.0.2.1/24", "0.0.0.0/0", "2001:db8::/64", "::ffff:192.0.2.0/120"} {
+		require.Error(t, ranges.Add(input), input)
+	}
+	require.Empty(t, ranges)
+}
+
+func TestGeneratedPolicyDoesNotModifyForeignNetwork(t *testing.T) {
+	sb := newTestSandbox()
+	sb.UID = "current"
+	net := &impv1alpha1.ImpNetwork{ObjectMeta: metav1.ObjectMeta{Namespace: sb.Namespace, Name: sb.Name + "-net"}}
+	f := newFixture(t, sb, net)
+	ctx := t.Context()
+	err := f.r.ensureNetwork(ctx, sb, net.Name)
+	require.ErrorContains(t, err, "not owned")
+	require.NoError(t, f.r.Get(ctx, client.ObjectKeyFromObject(net), net))
+	require.Nil(t, net.Spec.Firewall)
+	sb.Spec.NetworkRef = &impv1alpha1.LocalObjectRef{Name: net.Name}
+	require.NoError(t, f.r.ensureNetwork(ctx, sb, net.Name))
+	require.NoError(t, f.r.Get(ctx, client.ObjectKeyFromObject(net), net))
+	require.Nil(t, net.Spec.Firewall)
+}
+
 func TestBaselineDenyCIDRs_discoversTopology(t *testing.T) {
 	node1 := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n1"}, Spec: corev1.NodeSpec{PodCIDRs: []string{"10.244.0.0/24"}}}
 	node2 := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n2"}, Spec: corev1.NodeSpec{PodCIDRs: []string{"10.244.1.0/24"}}}

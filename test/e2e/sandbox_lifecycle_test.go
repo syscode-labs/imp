@@ -143,6 +143,10 @@ spec:
 			Eventually(func(g Gomega) {
 				_, getErr := utils.Run(exec.Command("kubectl", "get", "impvm", sandboxName, "-n", namespace))
 				g.Expect(getErr).NotTo(HaveOccurred())
+				denied, err := utils.Run(exec.Command("kubectl", "get", "impnetwork", sandboxName+"-net",
+					"-n", namespace, "-o", "jsonpath={.spec.firewall.denyCidrs[*]}"))
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(strings.Fields(denied)).To(ContainElement(fixtureServiceCIDR))
 			}).Should(Succeed())
 
 			// Submit deletion without waiting for finalizers. The assertion below is

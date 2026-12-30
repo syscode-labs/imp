@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"strconv"
 	"time"
 
@@ -82,6 +83,9 @@ const generatedSubnetPrefixLen = 30
 type ImpSandboxReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
+
+	// ServiceCIDRs holds the cluster's configured IPv4 Service ranges.
+	ServiceCIDRs ServiceCIDRs
 
 	// Recorder emits Kubernetes events for sandbox lifecycle milestones.
 	Recorder record.EventRecorder //nolint:staticcheck
@@ -338,14 +342,20 @@ func (r *ImpSandboxReconciler) ensureNetwork(ctx context.Context, sb *sandboxv1a
 	existing := &impv1alpha1.ImpNetwork{}
 	err := r.Get(ctx, client.ObjectKey{Namespace: sb.Namespace, Name: name}, existing)
 	if err == nil {
+		if !metav1.IsControlledBy(existing, sb) {
+			return fmt.Errorf("generated network %s is not owned by this sandbox", name)
+		}
 		before := existing.DeepCopy()
 		desired := r.baselineDenyCIDRs(ctx)
+		if existing.Spec.Firewall != nil && slices.Equal(existing.Spec.Firewall.DenyCIDRs, desired) {
+			return nil
+		}
 		if existing.Spec.Firewall == nil {
 			existing.Spec.Firewall = &impv1alpha1.FirewallSpec{DenyCIDRs: desired}
 		} else {
 			existing.Spec.Firewall.DenyCIDRs = desired
 		}
-		return r.Patch(ctx, existing, client.MergeFrom(before))
+		return r.Patch(ctx, existing, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
 	}
 	if !apierrors.IsNotFound(err) {
 		return err
@@ -429,21 +439,35 @@ func (r *ImpSandboxReconciler) ensureVM(ctx context.Context, sb *sandboxv1alpha1
 	return r.Patch(ctx, existing, client.MergeFrom(before))
 }
 
+// ServiceCIDRs is the repeatable --service-cidr setting for generated networks.
+type ServiceCIDRs []netip.Prefix
+
+// Add rejects host bits instead of silently broadening the configured range.
+// The current host firewall only installs IPv4 destination rules.
+func (c *ServiceCIDRs) Add(value string) error {
+	prefix, err := netip.ParsePrefix(value)
+	if err != nil || !prefix.Addr().Is4() || prefix.Bits() == 0 || prefix != prefix.Masked() {
+		return fmt.Errorf("expected a canonical IPv4 Service CIDR with a nonzero prefix, got %q", value)
+	}
+	*c = append(*c, prefix)
+	return nil
+}
+
 // metadataCIDR is the cloud-metadata endpoint every sandbox must never reach,
 // regardless of tenancy tier.
 const metadataCIDR = "169.254.169.254/32"
 
-// baselineDenyCIDRs composes the unconditional deny list for generated
-// networks: the cloud-metadata endpoint, every node's pod CIDR (covers
-// sandbox-to-pod and cross-node VM-to-VM pivots), and the kube-apiserver
-// ClusterIP discovered from the default kubernetes Service.
-//
-// Known limitation: other ClusterIPs in the service range remain reachable
-// unless the cluster publishes a ServiceCIDR object; closing that gap is
-// tracked with Phase C egress work.
+// baselineDenyCIDRs combines configured Service ranges with metadata, node
+// Pod CIDRs and the API Service IP. Never infer a range from a single IP.
 func (r *ImpSandboxReconciler) baselineDenyCIDRs(ctx context.Context) []string {
 	deny := []string{metadataCIDR}
 	seen := map[string]bool{metadataCIDR: true}
+	for _, service := range r.ServiceCIDRs {
+		if cidr := service.String(); !seen[cidr] {
+			seen[cidr] = true
+			deny = append(deny, cidr)
+		}
+	}
 
 	nodes := &corev1.NodeList{}
 	if err := r.List(ctx, nodes); err == nil {
@@ -466,6 +490,7 @@ func (r *ImpSandboxReconciler) baselineDenyCIDRs(ctx context.Context) []string {
 			deny = append(deny, clusterIP)
 		}
 	}
+	slices.Sort(deny[1:])
 	return deny
 }
 
