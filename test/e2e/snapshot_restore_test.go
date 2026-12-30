@@ -78,21 +78,91 @@ cp /run/imp-restore /imp-restore
 sync`)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(code).To(BeZero(), out)
-		for _, state := range []string{"Suspended", "Running"} {
+		request := func(state string) {
 			By("requesting " + state)
 			patch := fmt.Sprintf(`{"spec":{"desiredState":%q}}`, state)
-			_, err = utils.Run(exec.Command("kubectl", "patch", "impvm", name, "-n", "default", "--type=merge", "-p", patch))
+			_, err := utils.Run(exec.Command("kubectl", "patch", "impvm", name, "-n", "default", "--type=merge", "-p", patch))
 			Expect(err).NotTo(HaveOccurred())
-			waitPhase(state)
-			Expect(vmNodeName(name)).To(Equal(node))
 		}
-		By("reading the boot ID, memory and disk through a fresh guest connection")
-		Eventually(func(g Gomega) {
-			code, out, err := execInVM(name, "/bin/cat", "/proc/sys/kernel/random/boot_id", "/run/imp-restore", "/imp-restore")
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(code).To(BeZero(), out)
-			g.Expect(strings.Fields(out)).To(Equal([]string{boot, boot, boot}))
-		}, "90s", "2s").Should(Succeed())
+		verify := func(marker string) {
+			waitPhase("Running")
+			Expect(vmNodeName(name)).To(Equal(node))
+			By("reading the boot ID, memory and disk through a fresh guest connection")
+			Eventually(func(g Gomega) {
+				code, out, err := execInVM(name, "/bin/cat", "/proc/sys/kernel/random/boot_id", "/run/imp-restore", "/imp-restore")
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(code).To(BeZero(), out)
+				g.Expect(strings.Fields(out)).To(Equal([]string{boot, marker, marker}))
+			}, "90s", "2s").Should(Succeed())
+		}
+		request("Suspended")
+		waitPhase("Suspended")
+		Expect(vmNodeName(name)).To(Equal(node))
+		request("Running")
+		verify(boot)
 		GinkgoWriter.Println("Same node, boot ID, tmpfs and synced ext4 markers verified")
+
+		// Fault injection is restricted to the dedicated disposable Kind job.
+		if os.Getenv("IMP_E2E_RESTORE_RECOVERY") != "true" {
+			return
+		}
+		contextName, err := utils.Run(exec.Command("kubectl", "config", "current-context"))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(strings.TrimSpace(contextName)).To(Equal("kind-imp-e2e"))
+		Expect(node).To(Equal("imp-e2e-control-plane"))
+		By("updating both markers to distinguish the second suspend image")
+		code, out, err = execInVM(name, "/bin/sh", "-ec", `echo "$(cat /proc/sys/kernel/random/boot_id)-second" > /run/imp-restore
+cp /run/imp-restore /imp-restore
+sync`)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(code).To(BeZero(), out)
+		request("Suspended")
+		waitPhase("Suspended")
+		Expect(vmNodeName(name)).To(Equal(node))
+		const dir = "/var/lib/imp/suspend/default_" + name
+		const memory = dir + "/vm.mem"
+		const held = memory + ".held"
+		expectSaved := func(phase string) {
+			current, err := utils.Run(exec.Command("kubectl", "get", "impvm", name, "-n", "default", "-o", "jsonpath={.status.phase} {.status.suspendSnapshotPath}"))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(strings.Fields(current)).To(Equal([]string{phase, dir}))
+		}
+		expectSaved("Suspended")
+		By("holding the second memory file outside its expected path")
+		move := func(src, dst string) {
+			_, err := utils.Run(exec.Command("docker", "exec", node, "mv", "-n", src, dst))
+			Expect(err).NotTo(HaveOccurred())
+			_, err = utils.Run(exec.Command("docker", "exec", node, "test", "-s", dst))
+			Expect(err).NotTo(HaveOccurred())
+			_, err = utils.Run(exec.Command("docker", "exec", node, "test", "!", "-e", src))
+			Expect(err).NotTo(HaveOccurred())
+		}
+		move(memory, held)
+		pending := true
+		DeferCleanup(func() {
+			if pending {
+				move(held, memory)
+			}
+		})
+		request("Running")
+		By("requiring an actual rejected restore before returning the artifact")
+		Eventually(func() bool {
+			lines, err := exec.Command("kubectl", "logs", pod, "-n", namespace, "--since=2m").Output()
+			if err != nil {
+				return false
+			}
+			for _, line := range strings.Split(string(lines), "\n") {
+				if strings.Contains(line, "check snapshot vm.mem") && strings.Contains(line, memory) {
+					return true
+				}
+			}
+			return false
+		}, "45s", "1s").Should(BeTrue(), "missing memory image did not trigger a restore failure")
+		expectSaved("Resuming")
+		move(held, memory)
+		pending = false
+		By("waiting for the agent to retry without another desired state change")
+		verify(boot + "-second")
+		GinkgoWriter.Println("Recovered the original guest and second-generation markers after a rejected restore")
 	})
 })

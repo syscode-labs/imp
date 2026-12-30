@@ -60,7 +60,7 @@ jobs:
         run: |
           set -euo pipefail
           make load-test-images KIND_CLUSTER=imp-e2e
-          IMP_E2E_REAL_AGENT=true go test -count=1 -tags e2e ./test/e2e/... -v -timeout 25m -ginkgo.label-filter="same-node-restore" -ginkgo.fail-on-empty
+          IMP_E2E_REAL_AGENT=true IMP_E2E_RESTORE_RECOVERY=true go test -count=1 -tags e2e ./test/e2e/... -v -timeout 25m -ginkgo.v -ginkgo.label-filter="same-node-restore" -ginkgo.fail-on-empty
 
       - name: Remove the restore cluster
         if: always()
