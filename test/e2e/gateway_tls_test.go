@@ -216,6 +216,9 @@ var _ = Describe("Sandbox gateway on Firecracker", Label("gateway-guest"), func(
 				if err == io.EOF {
 					break
 				}
+				if status.Code(err) == codes.FailedPrecondition {
+					StopTrying("gateway configuration prevents the guest command").Wrap(err).Now()
+				}
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(terminal).To(BeFalse())
 				output.WriteString(frame.GetStdout())

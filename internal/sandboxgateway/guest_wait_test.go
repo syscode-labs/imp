@@ -1,0 +1,151 @@
+package sandboxgateway
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"google.golang.org/protobuf/proto"
+
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+
+	sandboxpb "github.com/syscode-labs/imp/internal/proto/sandbox"
+	gwpb "github.com/syscode-labs/imp/internal/proto/sandboxgateway"
+)
+
+func waitFixture(t *testing.T) (*Server, context.Context, net.Listener, *gwpb.VMRef) {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "imp-wait")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	server, err := NewServer(Options{SocketDir: dir, HMACKey: []byte(testKey)})
+	require.NoError(t, err)
+	vm := &gwpb.VMRef{Namespace: "ns1", VmName: "vm1"}
+	md, ok := metadata.FromOutgoingContext(authed(t.Context(), "uid1", vm.Namespace, vm.VmName))
+	require.True(t, ok)
+	ctx, err := server.authorize(metadata.NewIncomingContext(t.Context(), md))
+	require.NoError(t, err)
+	lis, err := net.Listen("unix", VSOCKPath(dir, vm.Namespace, vm.VmName))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = lis.Close() })
+	return server, ctx, lis, vm
+}
+
+type writeGuest struct {
+	fakeGuest
+	calls atomic.Int32
+}
+
+func (g *writeGuest) WriteFile(ctx context.Context, req *sandboxpb.WriteFileRequest) (*sandboxpb.WriteFileResponse, error) {
+	g.calls.Add(1)
+	// An ambiguous failure after dispatch must never cause the append to be replayed.
+	return nil, status.Error(codes.Unavailable, "response lost")
+}
+
+func TestGatewayWaitsForBootButNeverReplaysWrite(t *testing.T) {
+	server, ctx, lis, vm := waitFixture(t)
+	guest := &writeGuest{fakeGuest: fakeGuest{token: GuestToken([]byte(testKey), "uid1", vm.Namespace, vm.VmName)}}
+	gs := grpc.NewServer()
+	sandboxpb.RegisterSandboxControlServer(gs, guest)
+	t.Cleanup(gs.Stop)
+	go func() {
+		// A booting guest may close the first VSOCK handshake before HTTP/2 is up.
+		first, err := lis.Accept()
+		if err != nil {
+			return
+		}
+		_, _ = io.ReadFull(first, make([]byte, len("CONNECT 10000\n")))
+		_ = first.Close()
+		_ = gs.Serve(proxyListener{lis})
+	}()
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	_, err := server.WriteFile(ctx, &gwpb.WriteFileRequest{Vm: vm, Path: "/file", Append: true, Content: []byte("x")})
+	require.Equal(t, codes.Unavailable, status.Code(err))
+	require.Equal(t, int32(1), guest.calls.Load())
+}
+
+func TestGatewayCanceledConnectionWait(t *testing.T) {
+	server, ctx, lis, vm := waitFixture(t)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := server.ReadFile(ctx, &gwpb.ReadFileRequest{Vm: vm, Path: "/file"})
+		done <- err
+	}()
+	require.NoError(t, lis.(*net.UnixListener).SetDeadline(time.Now().Add(3*time.Second)))
+	conn, err := lis.Accept()
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+	cancel()
+	select {
+	case err := <-done:
+		require.Equal(t, codes.Canceled, status.Code(err))
+	case <-time.After(2 * time.Second):
+		t.Fatal("canceled guest request remained parked")
+	}
+	require.True(t, server.waiting.reserve(maxWaitingBytes))
+	server.waiting.release(maxWaitingBytes)
+}
+
+func TestGatewaySetupBoundWithoutCallerDeadline(t *testing.T) {
+	server, ctx, _, vm := waitFixture(t)
+	// The socket accepts connections but never responds to CONNECT.
+	_, err := server.ReadFile(ctx, &gwpb.ReadFileRequest{Vm: vm, Path: "/file"})
+	require.Equal(t, codes.DeadlineExceeded, status.Code(err))
+	require.True(t, server.waiting.reserve(maxWaitingBytes))
+	server.waiting.release(maxWaitingBytes)
+}
+
+func TestGatewayGuestAccessFailure(t *testing.T) {
+	err := guestSetupError(fmt.Errorf("dial unix /private/vm.vsock: %w", os.ErrPermission))
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.Contains(t, status.Convert(err).Message(), "socket access denied")
+	require.NotContains(t, err.Error(), "/private/")
+	require.Equal(t, codes.Unavailable, status.Code(guestSetupError(os.ErrNotExist)))
+	require.Equal(t, codes.DeadlineExceeded, status.Code(guestSetupError(context.DeadlineExceeded)))
+}
+
+func TestGatewayParkingBoundsAndRecovery(t *testing.T) {
+	s, ctx, _, vm := waitFixture(t)
+	req := &gwpb.WriteFileRequest{Vm: vm, Content: make([]byte, 1<<20)}
+	for range maxWaitingRequests {
+		require.True(t, s.waiting.reserve(1))
+	}
+	require.False(t, s.waiting.reserve(1))
+	_, err := s.WriteFile(ctx, req)
+	require.Equal(t, codes.ResourceExhausted, status.Code(err))
+	_, err = s.Stat(ctx, &gwpb.StatRequest{Vm: &gwpb.VMRef{Namespace: "ns1", VmName: "other"}})
+	require.Equal(t, codes.PermissionDenied, status.Code(err), "request binding precedes parking")
+	for range maxWaitingRequests {
+		s.waiting.release(1)
+	}
+
+	rest := maxWaitingBytes - proto.Size(req) + 1
+	require.True(t, s.waiting.reserve(rest))
+	_, err = s.WriteFile(ctx, req)
+	require.Equal(t, codes.ResourceExhausted, status.Code(err))
+	s.waiting.release(rest)
+	require.True(t, s.waiting.reserve(maxWaitingBytes))
+	s.waiting.release(maxWaitingBytes)
+}
+
+func TestGatewayCallerDeadlineReleasesCapacity(t *testing.T) {
+	s, ctx, _, vm := waitFixture(t)
+	ctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	_, err := s.ReadFile(ctx, &gwpb.ReadFileRequest{Vm: vm, Path: "/test"})
+	require.Equal(t, codes.DeadlineExceeded, status.Code(err))
+	require.True(t, s.waiting.reserve(maxWaitingBytes))
+	s.waiting.release(maxWaitingBytes)
+}

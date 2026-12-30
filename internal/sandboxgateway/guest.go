@@ -2,9 +2,13 @@ package sandboxgateway
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"os"
+	"sync"
 	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -18,32 +22,94 @@ import (
 // own context deadlines from it.
 const execTimeout = 60 * time.Second
 
-// withGuestConn dials the sandbox's VSOCK unix socket and invokes fn with a
-// client bound to the guest SandboxControl service, guaranteeing Close.
-// A missing socket means the VM is not on this node: callers get
-// Unavailable so clients can resolve placement again. The original RPC
-// controls cancellation while the Firecracker dialer negotiates guest port 10000.
-func withGuestConn(ctx context.Context, socketPath string, fn func(ctx context.Context, c sandboxpb.SandboxControlClient) error) error {
-	if _, err := os.Stat(socketPath); err != nil {
-		return status.Errorf(codes.Unavailable, "guest socket %s not present on this node", socketPath)
+// Only the transport handshake is retried. Never replay a guest operation.
+const (
+	maxWaitingRequests = 32
+	maxWaitingBytes    = 8 << 20
+	guestSetupTimeout  = 5 * time.Second
+)
+
+type guestWaits struct {
+	mu           sync.Mutex
+	count, bytes int
+}
+
+func (w *guestWaits) reserve(size int) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.count >= maxWaitingRequests || size > maxWaitingBytes-w.bytes {
+		return false
 	}
-	conn, err := vsock.Dial(ctx, socketPath, 10000)
+	w.count++
+	w.bytes += size
+	return true
+}
+
+func (w *guestWaits) release(size int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.count--
+	w.bytes -= size
+}
+
+// Keep filesystem paths and raw transport errors off the public RPC.
+func guestSetupError(err error) error {
+	switch {
+	case errors.Is(err, context.Canceled), status.Code(err) == codes.Canceled:
+		return status.Error(codes.Canceled, "guest setup canceled")
+	case errors.Is(err, context.DeadlineExceeded), status.Code(err) == codes.DeadlineExceeded:
+		return status.Error(codes.DeadlineExceeded, "guest setup timed out")
+	case errors.Is(err, os.ErrPermission):
+		return status.Error(codes.FailedPrecondition, "gateway guest socket access denied")
+	default:
+		return status.Error(codes.Unavailable, "guest transport unavailable")
+	}
+}
+
+// connectGuest runs only after the caller's VMRef is authorized. The outer
+// operation owns the connection after a successful session handoff.
+func (s *Server) connectGuest(ctx context.Context, socket string, req proto.Message) (*grpc.ClientConn, string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, "", guestSetupError(err)
+	}
+	credential, err := s.guestToken(ctx)
 	if err != nil {
-		return status.Errorf(codes.Unavailable, "dial guest %s: %v", socketPath, err)
+		return nil, "", err
 	}
-	client := sandboxpb.NewSandboxControlClient(conn)
-	err = fn(ctx, client)
-	if cerr := conn.Close(); cerr != nil && err == nil {
-		err = fmt.Errorf("close guest conn: %w", cerr)
+	size := proto.Size(req)
+	if !s.waiting.reserve(size) {
+		return nil, "", status.Error(codes.ResourceExhausted, "gateway guest wait limit reached")
 	}
-	return err
+	defer s.waiting.release(size)
+	setup, cancel := context.WithTimeout(ctx, guestSetupTimeout)
+	defer cancel()
+	conn, err := vsock.DialReady(setup, socket, 10000)
+	if err != nil {
+		return nil, "", guestSetupError(err)
+	}
+	// A credential can expire while the guest boots.
+	if _, err = s.authorize(setup); err != nil {
+		_ = conn.Close()
+		return nil, "", err
+	}
+	session, err := openGuestSession(setup, sandboxpb.NewSandboxControlClient(conn), credential)
+	if err != nil {
+		_ = conn.Close()
+		return nil, "", err
+	}
+	return conn, session, nil
 }
 
 // openGuestSession exchanges the shared guest token for a session handle.
 func openGuestSession(ctx context.Context, c sandboxpb.SandboxControlClient, guestToken string) (string, error) {
 	resp, err := c.OpenSession(ctx, &sandboxpb.OpenSessionRequest{Token: guestToken})
 	if err != nil {
-		return "", status.Errorf(codes.FailedPrecondition, "guest session: %v", err)
+		switch status.Code(err) {
+		case codes.Unavailable, codes.Canceled, codes.DeadlineExceeded:
+			return "", guestSetupError(err)
+		default:
+			return "", status.Error(codes.FailedPrecondition, "guest control session rejected")
+		}
 	}
 	if resp.GetSessionId() == "" {
 		return "", status.Error(codes.FailedPrecondition, "guest returned empty session")
@@ -53,6 +119,8 @@ func openGuestSession(ctx context.Context, c sandboxpb.SandboxControlClient, gue
 
 // closeGuestSession is best-effort; the guest expires sessions anyway.
 func closeGuestSession(ctx context.Context, c sandboxpb.SandboxControlClient, sessionID string) {
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
 	_, _ = c.CloseSession(ctx, &sandboxpb.CloseSessionRequest{SessionId: sessionID}) //nolint:errcheck
 }
 

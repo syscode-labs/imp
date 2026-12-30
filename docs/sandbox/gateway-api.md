@@ -45,6 +45,12 @@ mounts `gateway.socketDir` read-only. Match it to the runtime setting
 `FC_SOCK_DIR` if you override the default. The gateway negotiates a
 Firecracker connection to guest port 10000 before starting gRPC.
 
+The gateway must also be able to connect as its non-root user. In the
+[hosted KVM check](https://github.com/syscode-labs/imp/actions/runs/52823146222/job/163513727910)
+the VM booted but Linux denied access to the root-owned VSOCK socket.
+Waiting longer for guest startup cannot resolve a socket access denial.
+Do not grant access to the entire directory. It includes management sockets.
+
 The chart targets nodes labeled `imp/enabled=true` by default. The
 [internal client](../../internal/sandboxclient/client.go) reads a Ready
 sandbox and the VM named by `status.vmName`. It checks the VM and session
@@ -153,24 +159,27 @@ incremental output latency until the streaming implementation is released.
 | Concern | Current behavior |
 | --- | --- |
 | File read/write payload | 1 MiB maximum in the guest agent. Oversize operations return `ResourceExhausted`. |
-| Exec timeout | `timeout_seconds` is capped at 60 seconds; zero or out-of-range values use the 60-second cap. |
+| Guest setup | After checking identity and VM, each gateway waits up to 5 seconds for transport readiness and a guest session. An earlier caller deadline takes precedence. |
+| Waiting requests | Up to 32 concurrent requests and 8 MiB total encoded protobuf size per gateway during setup. These limits exclude active operations and gRPC transport buffers. |
+| Exec timeout | `timeout_seconds` includes guest setup and is capped at 60 seconds. Zero or out-of-range values use the 60-second cap. |
 | File transfer | No chunked transfer or upload/download resumability. |
-| Paths | The guest agent enforces file-operation behavior. Callers must not rely on host-path access; the gateway mounts the host socket directory read-only only. |
+| Paths | The guest agent enforces file-operation behavior. The gateway mounts the host socket directory read-only. |
 
 ## Errors And Retries
 
-The gateway returns standard gRPC status codes. Follow the gRPC status-code
-guidance: retry only transient failures and never automatically retry a
-non-idempotent write or command without an application-level idempotency plan.
+The gateway waits for HTTP/2 readiness when a booting guest closes the
+VSOCK handshake. It rechecks the bearer before opening a guest session.
+It does not start a suspended VM or replay a command or file operation.
+Check whether a write or command ran before deciding to retry.
 
 | Code | Meaning | Caller action |
 | --- | --- | --- |
 | `Unauthenticated` | Missing, invalid or expired bearer metadata. | Refresh credentials and verify all metadata values. |
 | `PermissionDenied` | `VMRef` does not match the authenticated sandbox scope. | Do not retry; correct the target sandbox. |
 | `InvalidArgument` | Missing VM identity, command, or other malformed request data. | Correct the request. |
-| `Unavailable` | The guest socket is absent from the selected node. | Re-resolve placement, then retry with bounded backoff. |
-| `FailedPrecondition` | The guest control session cannot be opened or gateway guest credential is absent. | Fix deployment/session state before retrying. |
-| `ResourceExhausted` | File payload exceeds the 1 MiB limit. | Split data outside the current API, or use a supported transfer mechanism when released. |
+| `Unavailable` | The socket is missing or guest transport is unavailable. | Re-resolve placement. Retry only safe operations with bounded backoff. |
+| `FailedPrecondition` | The gateway lacks socket access or the guest rejected session setup. | Check the gateway identity, socket access and guest configuration before retrying. |
+| `ResourceExhausted` | The gateway wait limit or 1 MiB guest file limit was reached. | Back off on overload. Check file size before retrying. |
 | `DeadlineExceeded` | The caller or execution deadline expired. | Determine whether the operation may have completed before retrying. |
 
 Reference: [gRPC status codes](https://grpc.io/docs/guides/status-codes/).
