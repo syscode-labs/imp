@@ -42,12 +42,8 @@ import (
 // TAP-less (suspended) ScaleToZero VM on imp's VXLAN overlay, and that a real
 // Firecracker suspend/resume round-trips.
 //
-// UNVALIDATED: this spec has never run against a live KVM node — no CI job wires
-// IMP_E2E_REAL_AGENT=true onto a KVM runner yet. Skips itself unless that env var
-// is set, so it stays inert everywhere else. Traffic source: a second always-on
-// VM on the same ImpNetwork execs `ping` into the suspended VM's overlay IP via
-// the agent's vsock guest-exec API (internal/agent/api/exec.go) — guest agent
-// injection defaults to enabled, so no extra fixture wiring needed for that part.
+// The manual wake review also checks one HTTP request from each of two
+// real guests and verifies the boot marker after both restores.
 var _ = Describe("Imp ScaleToZero datapath", Label("datapath"), func() {
 	const (
 		networkName = "e2e-sz-datapath-net"
@@ -109,6 +105,13 @@ spec:
 			g.Expect(err).NotTo(HaveOccurred())
 		}, "30s", "2s").Should(Succeed())
 
+		checkHTTP := os.Getenv("IMP_E2E_WAKE_REVIEW") == "true"
+		if checkHTTP {
+			current, err := utils.Run(exec.Command("kubectl", "config", "current-context"))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(strings.TrimSpace(current)).To(Equal("kind-imp-e2e"))
+			Expect(nodeName).To(Equal("imp-e2e-control-plane"))
+		}
 		By("creating the always-on pinger VM")
 		pingerManifest := fmt.Sprintf(`
 apiVersion: imp.dev/v1alpha1
@@ -123,6 +126,9 @@ spec:
     name: %s
   image: docker.io/library/nginx:alpine
 `, pingerName, className, networkName)
+		if checkHTTP {
+			pingerManifest = strings.Replace(pingerManifest, "nginx:alpine", "alpine:3.21", 1)
+		}
 		Eventually(func(g Gomega) {
 			applyPinger := exec.Command("kubectl", "apply", "-f", "-")
 			applyPinger.Stdin = strings.NewReader(pingerManifest)
@@ -146,6 +152,9 @@ spec:
   desiredState: ScaleToZero
   idleTimeout: 15s
 `, targetName, className, networkName)
+		if checkHTTP {
+			targetManifest = strings.Replace(targetManifest, "desiredState: ScaleToZero", "desiredState: Running", 1)
+		}
 		Eventually(func(g Gomega) {
 			applyTarget := exec.Command("kubectl", "apply", "-f", "-")
 			applyTarget.Stdin = strings.NewReader(targetManifest)
@@ -179,6 +188,7 @@ spec:
 		DeferCleanup(func() {
 			if pf.Process != nil {
 				_ = pf.Process.Kill()
+				_ = pf.Wait()
 			}
 		})
 		Eventually(func(g Gomega) {
@@ -187,15 +197,11 @@ spec:
 			_ = conn.Close()
 		}, "30s", "1s").Should(Succeed())
 
+		if checkHTTP {
+			verifyNeighborWake(targetName, targetIP, pingerName, pingerManifest)
+			return
+		}
 		By("warming the pinger's ARP cache for the target before it suspends")
-		// The target's TAP is torn down on suspend (frees memory) — only the VTEP
-		// is kept, so cross-node overlay routing still works, but the pinger's own
-		// ARP resolution for the target's IP can only happen while the target's TAP
-		// exists to answer it. A sender with a warm ARP entry sends the IP frame
-		// directly on wake with no fresh ARP round-trip needed; a cold sender never
-		// gets an IP frame onto the wire in the first place, so the AF_PACKET wake
-		// hook (bound to ETH_P_IP, not ARP) never fires. This mirrors the real
-		// intended use case: traffic to an already-known, now-idle destination.
 		// Retry: status.phase==Running reflects the host starting Firecracker, not
 		// that the guest kernel has finished booting and brought its network up —
 		// an immediate single-shot ping can race a guest that isn't ready yet.

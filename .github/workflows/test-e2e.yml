@@ -7,16 +7,33 @@ on:
         description: Check same-node snapshot continuity on a disposable KVM node
         type: boolean
         default: false
+      wake_review:
+        description: Test cold and warm guest HTTP wake with pinned wake and lease reviews in the test checkout
+        type: boolean
+        default: false
 
 jobs:
   same-node-restore:
-    if: inputs.restore_only
+    if: inputs.restore_only || inputs.wake_review
     name: Same-node restore (Kind, real agent)
     timeout-minutes: 35
     runs-on: ubuntu-latest
     steps:
       - name: Clone the code
         uses: actions/checkout@v7
+
+      - name: Stage pinned wake prerequisites in the disposable checkout
+        if: inputs.wake_review
+        run: |
+          set -euo pipefail
+          base=f5e1087fde93fe0a2ef1f90ef78c1331c1f756eb
+          wake=4e09d0b4654e9fcc643424dcafb3f03d37cce731
+          lease=d7bb9a97085ff1dae453caf77f532dcd32ff5a84
+          git fetch --no-tags --depth=1 origin "$base" "$wake" "$lease"
+          git diff --binary "$base" "$wake" -- internal/agent internal/noderuntime internal/runtimeapi | git apply --whitespace=error -
+          git diff --binary "$base" "$lease" -- internal/agent | git apply --whitespace=error -
+          git diff --check
+          echo "Disposable guest test combines $GITHUB_SHA with wake $wake and address ownership $lease"
 
       - name: Setup Go
         uses: actions/setup-go@v7
@@ -55,19 +72,28 @@ jobs:
           docker exec "$node" mkdir -p /var/lib/imp /run/imp
           docker cp /tmp/vmlinux "$node:/var/lib/imp/vmlinux"
 
+      - name: Load guest test images
+        run: make load-test-images KIND_CLUSTER=imp-e2e
+
       - name: Verify guest memory and disk continuity
+        if: inputs.restore_only
         timeout-minutes: 35
         run: |
           set -euo pipefail
-          make load-test-images KIND_CLUSTER=imp-e2e
           IMP_E2E_REAL_AGENT=true IMP_E2E_RESTORE_RECOVERY=true go test -count=1 -tags e2e ./test/e2e/... -v -timeout 25m -ginkgo.v -ginkgo.label-filter="same-node-restore" -ginkgo.fail-on-empty
+
+      - name: Verify warm and cold application wake
+        if: inputs.wake_review
+        run: |
+          set -euo pipefail
+          IMP_E2E_REAL_AGENT=true IMP_E2E_WAKE_REVIEW=true go test -count=1 -tags e2e ./test/e2e/... -v -timeout 20m -ginkgo.v -ginkgo.label-filter="datapath" -ginkgo.fail-on-empty
 
       - name: Remove the restore cluster
         if: always()
         run: kind delete cluster --name imp-e2e
 
   test-e2e:
-    if: ${{ !inputs.restore_only }}
+    if: ${{ !inputs.restore_only && !inputs.wake_review }}
     name: Run on Ubuntu
     runs-on: ubuntu-latest
     steps:

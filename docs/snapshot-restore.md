@@ -20,3 +20,9 @@ Firecracker records memory and device state. The two artifacts do not include th
 The manual **E2E Tests** workflow accepts `restore_only=true`. On an isolated hosted KVM node the test records the guest boot ID in a tmpfs and on ext4, syncs the disk, requests suspend, waits for the suspended phase and requests resume. A new guest connection must read all three original values on the same node. This exercises a single guest and a synced disk. Packet delivery, shared storage and crash consistency require separate tests.
 
 The hosted job repeats the cycle with new markers and temporarily moves the second memory file inside the disposable Kind node. The agent must reject that restore, retain the snapshot path and recover when the file returns. A new boot ID, first-cycle markers or another desired-state write would invalidate this check. This tests a missing local artifact on an intact node. Loss of the node or its backing disk remains outside the recovery contract.
+
+### Network wake verification
+
+The optional `wake_review` input on the manual E2E workflow stages pinned wake and address-lease changes in its disposable Kind checkout. The guest test waits for a sleeping target, makes one HTTP request from a caller with a cached neighbor, waits for suspension again and repeats with a fresh caller. It checks the cache before each attempt, the original boot ID in the response and the target’s request log.
+
+This measures a same-node primary IPv4 network. TCP can retransmit packets within a connection. A successful HTTP request does not imply delivery of the first packet, recovery of existing connections or availability through the sandbox gateway.
