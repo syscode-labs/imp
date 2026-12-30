@@ -389,7 +389,15 @@ func (c *Client) call(ctx context.Context, method string, args, reply any) error
 	defer conn.Close() //nolint:errcheck // connection is no longer useful after RPC call
 	rpcClient := rpc.NewClient(conn)
 	defer rpcClient.Close() //nolint:errcheck // connection close above owns cleanup
-	return rpcClient.Call("Runtime."+method, args, reply)
+	// DialContext only controls connection establishment. A canceled client
+	// can leave an in-flight operation without canceling the runtime's work.
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	err = rpcClient.Call("Runtime."+method, args, reply)
+	if err != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
 }
 
 // Start requests a VM be running and returns its runtime PID.

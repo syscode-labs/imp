@@ -37,27 +37,17 @@ type Backend struct {
 	wakeHitsState any
 	// StatePath stores VM inventory that survives a runtime process restart.
 	StatePath string
+	lifecycle lifecycle
 }
 
 var _ runtimeapi.Backend = (*Backend)(nil)
 
-func (b *Backend) Start(ctx context.Context, vm *impdevv1alpha1.ImpVM) (int64, error) {
-	pid, err := b.Driver.Start(ctx, vm)
-	if err != nil {
-		return 0, err
-	}
-	state, err := b.Driver.Inspect(ctx, vm)
-	if err != nil {
-		return 0, fmt.Errorf("inspect started VM: %w", err)
-	}
-	if err := b.inventory().save(inventoryRecord{
-		UID: vm.UID, Namespace: vm.Namespace, Name: vm.Name, PID: pid, IP: state.IP,
-	}); err != nil {
-		return 0, fmt.Errorf("persist started VM: %w", err)
-	}
-	return pid, nil
-}
 func (b *Backend) Stop(ctx context.Context, vm *impdevv1alpha1.ImpVM) error {
+	op, _, err := b.lifecycle.claim(vm, true)
+	if err != nil {
+		return err
+	}
+	defer b.lifecycle.finish(op)
 	if err := b.Driver.Stop(ctx, vm); err != nil {
 		return err
 	}
