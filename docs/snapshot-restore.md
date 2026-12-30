@@ -1,0 +1,20 @@
+# Firecracker restore boundaries
+
+A restore request must use the requested state or fail. A running process alone cannot prove guest continuity.
+
+| Request | Memory and devices | Disk | Current boundary |
+| --- | --- | --- | --- |
+| Start with no snapshot | Fresh boot | Image-backed ext4 | No previous memory expected |
+| Same-node resume | Load the current suspend directory and resume the saved VM | Reopen the original backing file | Requires the original device paths and contents |
+| Named child for the same namespace and VM name | Load a successful node-local execution | Reopen the original backing file | Preview only. Matching names do not establish the original VM UID or disk identity |
+| Missing, empty, non-regular or incomplete local artifacts | Reject before launch | No replacement boot | Keep the original artifacts for diagnosis |
+| OCI digest without local files | Reject | No download or disk transfer | Registry publication alone does not enable restore |
+| Different VM, warm-pool clone or migration target | Reject a different source name or namespace | No independent copy | Requires a separate device, identity and storage design |
+
+The driver requires both `vm.state` and `vm.mem`. A resume with a missing suspend directory cannot use an older base snapshot. The SDK sends one load request with resume enabled. It must not attach a second VSOCK device to a restored VM. Existing guest connections can break across suspend. Reconnect before making a new request.
+
+## Consistency and verification
+
+Firecracker records memory and device state. The two artifacts do not include the bytes of the root disk. Keep the original backing file available, unchanged and exclusive to the guest. A shared path or a reused name cannot establish those conditions. This flow provides no general disk backup, point-in-time rollback, tenant-safe cloning or cross-node recovery. Do not delete the source on the strength of target process status.
+
+The manual **Nightly E2E Datapath** workflow accepts `restore_only=true`. On an isolated hosted KVM node the test records the guest boot ID in a tmpfs and on ext4, syncs the disk, requests suspend, waits for the suspended phase and requests resume. A new guest connection must read all three original values on the same node. This exercises a single guest and a synced disk. Packet delivery, shared storage and crash consistency require separate tests.
