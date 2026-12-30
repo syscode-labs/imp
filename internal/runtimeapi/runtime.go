@@ -248,7 +248,11 @@ func (s *Server) Close() error {
 	return err
 }
 
-type VMArgs struct{ VM *impdevv1alpha1.ImpVM }
+type VMArgs struct {
+	VM *impdevv1alpha1.ImpVM
+	// Opt in so older clients still get an RPC error rather than a zero PID.
+	AcceptStoppedError bool
+}
 type SnapshotArgs struct {
 	VM      *impdevv1alpha1.ImpVM
 	DestDir string
@@ -256,7 +260,19 @@ type SnapshotArgs struct {
 type PIDArgs struct{ PID int64 }
 type KeyArgs struct{ Key string }
 type Empty struct{}
-type StartReply struct{ PID int64 }
+type StartReply struct {
+	PID          int64
+	StoppedError string
+}
+
+// StoppedRestoreError is returned only after the runtime verified absence
+// of a running or recoverable process while holding the lifecycle claim.
+type StoppedRestoreError struct{ Cause error }
+
+func (e *StoppedRestoreError) Error() string      { return e.Cause.Error() }
+func (e *StoppedRestoreError) Unwrap() error      { return e.Cause }
+func (*StoppedRestoreError) RestoreStopped() bool { return true }
+
 type StateReply struct{ State VMState }
 type SnapshotReply struct{ Result SnapshotResult }
 type AliveReply struct{ Alive bool }
@@ -301,6 +317,11 @@ type rpcService struct{ backend Backend }
 
 func (s *rpcService) Start(args VMArgs, reply *StartReply) error {
 	pid, err := s.backend.Start(context.Background(), args.VM)
+	var stopped *StoppedRestoreError
+	if args.AcceptStoppedError && errors.As(err, &stopped) {
+		reply.StoppedError = err.Error()
+		return nil
+	}
 	reply.PID = pid
 	return err
 }
@@ -389,14 +410,25 @@ func (c *Client) call(ctx context.Context, method string, args, reply any) error
 	defer conn.Close() //nolint:errcheck // connection is no longer useful after RPC call
 	rpcClient := rpc.NewClient(conn)
 	defer rpcClient.Close() //nolint:errcheck // connection close above owns cleanup
-	return rpcClient.Call("Runtime."+method, args, reply)
+	// DialContext only controls connection establishment. A canceled client
+	// can leave an in-flight operation without canceling the runtime's work.
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	err = rpcClient.Call("Runtime."+method, args, reply)
+	if err != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
 }
 
 // Start requests a VM be running and returns its runtime PID.
 func (c *Client) Start(ctx context.Context, vm *impdevv1alpha1.ImpVM) (int64, error) {
 	var reply StartReply
-	if err := c.call(ctx, "Start", VMArgs{VM: vm}, &reply); err != nil {
+	if err := c.call(ctx, "Start", VMArgs{VM: vm, AcceptStoppedError: true}, &reply); err != nil {
 		return 0, err
+	}
+	if reply.StoppedError != "" {
+		return 0, &StoppedRestoreError{Cause: errors.New(reply.StoppedError)}
 	}
 	return reply.PID, nil
 }
