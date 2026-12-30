@@ -84,6 +84,18 @@ or serving key Secrets. Distribute public trust anchors separately.
 See [gateway trust and rotation](../../docs/sandbox/gateway-api.md#gateway-trust-and-rotation)
 before changing issuers or updating a running installation.
 
+## Session lifetime
+
+The default `gateway.sessionTTL` is `15m`. The controller refreshes each
+Secret after two thirds of its lifetime. A copied credential still works
+until its deadline. A connection using an expired credential must be
+recreated with the current Secret. The allowed lifetime is 30 seconds to
+15 minutes.
+
+Upgrade the controller and gateway together. The new gateway rejects
+old non-expiring credentials. Clients need to reload the Secret and may
+lose access temporarily during a mixed-version rollout.
+
 ## Values
 
 See `values.yaml` for controller, webhook, gateway and RBAC settings.

@@ -40,6 +40,7 @@ gateway:
     pullPolicy: IfNotPresent
   socketDir: /run/imp
   hostPort: 9443
+  sessionTTL: 15m # 30s to 15m, renewed after two thirds of the lifetime
   resources:
     requests:
       cpu: 50m

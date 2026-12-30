@@ -110,7 +110,9 @@ func TestGatewayTransport(t *testing.T) {
 	go func() { _ = server.Serve(lis) }()
 	t.Cleanup(server.Stop)
 	port := lis.Addr().(*net.TCPAddr).Port
-	identity := session{uid: "current", namespace: "tenant", vm: "backing", token: sandboxgateway.Token(key, "current", "tenant", "backing")}
+	bearer, err := sandboxgateway.IssueSession(key, "current", "tenant", "backing", time.Now().Add(time.Minute))
+	require.NoError(t, err)
+	identity := session{uid: "current", namespace: "tenant", vm: "backing", token: bearer}
 	opts := Options{Authority: ts.Certificate().DNSNames[0], Port: port, CA: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ts.Certificate().Raw})}
 	// Construct the actual client from API objects without contacting the fixture IP.
 	f := readySandbox()

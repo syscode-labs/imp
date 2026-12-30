@@ -79,19 +79,24 @@ func checkInstalledGateway(name string) {
 		})), grpc.WithAuthority(authority))
 	Expect(err).NotTo(HaveOccurred())
 	defer func() { _ = conn.Close() }()
-	token, err := base64.StdEncoding.DecodeString(get("secret", sb.Status.SessionSecretRef.Name, "{.data.token}"))
-	Expect(err).NotTo(HaveOccurred())
-	Expect(len(token)).To(BeNumerically(">", 0))
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	readBearer := func() string {
+		token, err := base64.StdEncoding.DecodeString(get("secret", sb.Status.SessionSecretRef.Name, "{.data.token}"))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(len(token)).To(BeNumerically(">", 0))
+
+		return string(token)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	auth := func(uid string) context.Context {
-		return metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+string(token),
+	auth := func(uid, bearer string) context.Context {
+		return metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+bearer,
 			"imp-sandbox-uid", uid, "imp-sandbox-namespace", namespace, "imp-sandbox-vm-name", sb.Status.VMName)
 	}
 	health := healthpb.NewHealthClient(conn)
-	_, err = health.Check(auth("other"), &healthpb.HealthCheckRequest{}, grpc.WaitForReady(true))
+	first := readBearer()
+	_, err = health.Check(auth("other", first), &healthpb.HealthCheckRequest{}, grpc.WaitForReady(true))
 	Expect(status.Code(err)).To(Equal(codes.Unauthenticated))
-	valid := auth(string(sb.UID))
+	valid := auth(string(sb.UID), first)
 	resp, err := health.Check(valid, &healthpb.HealthCheckRequest{})
 	Expect(err).NotTo(HaveOccurred())
 	Expect(resp.Status).To(Equal(healthpb.HealthCheckResponse_SERVING))
@@ -102,4 +107,15 @@ func checkInstalledGateway(name string) {
 	}
 	Expect(stat("other")).To(Equal(codes.PermissionDenied))
 	Expect(stat(sb.Status.VMName)).To(Equal(codes.Unavailable))
+
+	By("rejecting the expired session and accepting its controller-issued replacement")
+	Eventually(func() codes.Code {
+		_, err := health.Check(valid, &healthpb.HealthCheckRequest{})
+		return status.Code(err)
+	}, 45*time.Second, time.Second).Should(Equal(codes.Unauthenticated))
+	renewed := readBearer()
+	Expect(renewed != first).To(BeTrue(), "expected the session Secret to have been renewed")
+	resp, err = health.Check(auth(string(sb.UID), renewed), &healthpb.HealthCheckRequest{})
+	Expect(err).NotTo(HaveOccurred())
+	Expect(resp.Status).To(Equal(healthpb.HealthCheckResponse_SERVING))
 }

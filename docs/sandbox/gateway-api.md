@@ -19,9 +19,9 @@ a separate guest credential bound to each sandbox. The caller authenticates
 with a VM-scoped bearer token. Keep the host port on a trusted network.
 
 An internal Go client resolves placement. A supported release still requires
-execution against a chart-installed gateway and a real guest, effective
-credential expiry or revocation, and a versioned TypeScript SDK with a tested
-quickstart. The guestless Kind smoke test covers transport and authorization.
+execution against a chart-installed gateway and a real guest, plus a versioned
+TypeScript SDK with a tested quickstart. The guestless Kind smoke test covers
+transport, authorization and the handover between expiring credentials.
 
 ## Contract Source
 
@@ -78,9 +78,27 @@ also requires a rolling restart. Monitor both expiry dates.
 
 Each sandbox controller mints a session token into the Secret named by
 `ImpSandbox.status.sessionSecretRef`, in the sandbox's namespace. Kubernetes
-RBAC controls who may read that Secret. The current token is deterministic.
-Deleting and re-creating the Secret with unchanged signing key and identity
-does not revoke it. This preview has no per-token expiry.
+RBAC controls who may read that Secret. Treat the bearer as opaque.
+The controller signs sandbox UID, namespace, VM name, audience and expiry.
+The gateway checks the signature, scope and deadline at the start of every
+RPC. Expiration does not cancel an RPC already in progress.
+
+The default lifetime is 15 minutes. Set `gateway.sessionTTL` between `30s`
+and `15m`. The controller renews after two thirds of the lifetime. With the
+default settings a replacement is available after 10 minutes and the
+previous bearer works until minute 15. Synchronize clocks on controller and
+gateway nodes. Changing the configured lifetime affects newly issued tokens.
+
+The internal client reads the Secret when constructing a connection. On
+`Unauthenticated`, close it and resolve again to fetch the current bearer.
+Do not automatically replay a command or a write. Deleting the Secret or
+sandbox does not immediately revoke a copied credential. Rotating the
+shared signing key affects all sandboxes and their guest credentials.
+
+For upgrades, roll the controller and gateway together. Earlier releases
+use a non-expiring token format that the updated gateway rejects. Clients
+must reload the renewed Secret. Sessions may be unavailable while the
+components use different formats.
 
 Every gateway request requires exactly one value for each gRPC metadata key:
 
@@ -91,8 +109,7 @@ Every gateway request requires exactly one value for each gRPC metadata key:
 | `imp-sandbox-namespace` | sandbox namespace |
 | `imp-sandbox-vm-name` | backing VM name |
 
-The token is an HMAC bound to all three identity fields: sandbox UID,
-namespace, and VM name. The gateway compares the authenticated scope with the
+The gateway compares the authenticated scope with the
 request's `VMRef` before opening a VSOCK connection. A valid token for one
 sandbox cannot access a different sandbox, including one scheduled on the same
 node.
@@ -143,7 +160,7 @@ non-idempotent write or command without an application-level idempotency plan.
 
 | Code | Meaning | Caller action |
 | --- | --- | --- |
-| `Unauthenticated` | Missing or invalid scoped bearer metadata. | Refresh credentials and verify all metadata values. |
+| `Unauthenticated` | Missing, invalid or expired bearer metadata. | Refresh credentials and verify all metadata values. |
 | `PermissionDenied` | `VMRef` does not match the authenticated sandbox scope. | Do not retry; correct the target sandbox. |
 | `InvalidArgument` | Missing VM identity, command, or other malformed request data. | Correct the request. |
 | `Unavailable` | The guest socket is absent from the selected node. | Re-resolve placement, then retry with bounded backoff. |

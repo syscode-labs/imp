@@ -34,6 +34,7 @@ spec:
         args:
           - --leader-elect
         {{- if .Values.gateway.enabled }}
+          - --session-ttl={{ .Values.gateway.sessionTTL }}
           - --session-hmac-key-file=/etc/imp-sandbox-gateway/hmac-key
         {{- end }}
         env:

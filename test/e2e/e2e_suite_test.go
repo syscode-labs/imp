@@ -159,7 +159,7 @@ var _ = BeforeSuite(func() {
 		"--wait", "--timeout", "5m"}
 	if os.Getenv("IMP_E2E_GATEWAY_TLS") == "true" {
 		// Non-KVM Kind has a single unlabeled node and no node agent.
-		sandboxArgs = append(sandboxArgs, "--set", "gateway.nodeSelector=null")
+		sandboxArgs = append(sandboxArgs, "--set", "gateway.nodeSelector=null", "--set", "gateway.sessionTTL=30s")
 	}
 	sandboxCmd := exec.Command("helm", sandboxArgs...)
 	_, err = utils.RunWithTimeout(6*time.Minute, sandboxCmd)

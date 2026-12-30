@@ -20,6 +20,8 @@ import (
 	"context"
 	"strconv"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -342,8 +344,7 @@ func TestSessionSecret_mintedAndDelivered(t *testing.T) {
 
 	sec := &corev1.Secret{}
 	require.NoError(t, f.r.Get(context.Background(), types.NamespacedName{Namespace: "team-a", Name: "sb-session"}, sec))
-	want := sandboxgateway.Token([]byte("test-cluster-key-32-bytes-long!!"), "uid-1234", "team-a", "sb")
-	assert.Equal(t, want, string(sec.Data["token"]))
+	assert.True(t, sandboxgateway.Verify(f.r.SessionHMACKey, string(sb.UID), sb.Namespace, sb.Name, string(sec.Data["token"])))
 
 	vm := &impv1alpha1.ImpVM{}
 	require.NoError(t, f.r.Get(context.Background(), types.NamespacedName{Namespace: "team-a", Name: "sb"}, vm))
@@ -388,5 +389,57 @@ func TestSessionSecret_rotatesOnKeyChange(t *testing.T) {
 
 	sec := &corev1.Secret{}
 	require.NoError(t, f.r.Get(context.Background(), types.NamespacedName{Namespace: "team-a", Name: "sb-session"}, sec))
-	assert.Equal(t, sandboxgateway.Token([]byte("new-key-new-key-new-key-new-key!!"), "uid-rotate", "team-a", "sb"), string(sec.Data["token"]))
+	assert.True(t, sandboxgateway.Verify(f.r.SessionHMACKey, string(sb.UID), sb.Namespace, sb.Name, string(sec.Data["token"])))
+}
+
+func TestSessionSecret_refreshesBeforeExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sb := newTestSandbox()
+		sb.UID = "test-uid"
+		f := newFixture(t, sb)
+		f.r.SessionHMACKey = []byte("controller-fixture")
+		ctx := t.Context()
+		reconcile := func() (ctrl.Result, *corev1.Secret) {
+			res, err := f.r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sb)})
+			require.NoError(t, err)
+			sec := &corev1.Secret{}
+			require.NoError(t, f.r.Get(ctx, client.ObjectKey{Namespace: sb.Namespace, Name: sessionSecretName(sb.Name)}, sec))
+			return res, sec
+		}
+		valid := func(sec *corev1.Secret) bool {
+			return sandboxgateway.Verify(f.r.SessionHMACKey, string(sb.UID), sb.Namespace, sb.Name, string(sec.Data["token"]))
+		}
+		result, first := reconcile()
+		require.True(t, valid(first))
+		require.Equal(t, 10*time.Minute, result.RequeueAfter)
+		time.Sleep(3 * time.Minute)
+		res, unchanged := reconcile()
+		require.Equal(t, first.ResourceVersion, unchanged.ResourceVersion, "early reconcile rewrote session")
+		require.Equal(t, 7*time.Minute, res.RequeueAfter, "reconcile must preserve renewal deadline")
+		time.Sleep(res.RequeueAfter)
+		_, next := reconcile()
+		require.NotEqual(t, first.ResourceVersion, next.ResourceVersion)
+		require.True(t, valid(first), "old bearer must survive the handover until its deadline")
+		require.True(t, valid(next))
+		time.Sleep(5 * time.Minute)
+		require.False(t, valid(first))
+		require.True(t, valid(next))
+		time.Sleep(time.Hour)
+		_, recovered := reconcile()
+		require.False(t, valid(next))
+		require.True(t, valid(recovered), "controller must recover after missing a renewal")
+	})
+}
+
+func TestSessionSecret_doesNotAdoptForeignSecret(t *testing.T) {
+	sb := newTestSandbox()
+	sb.UID = "current"
+	foreign := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: sb.Namespace, Name: sessionSecretName(sb.Name)}}
+	f := newFixture(t, sb, foreign)
+	f.r.SessionHMACKey = []byte("controller-fixture")
+	_, err := f.r.ensureSessionSecret(t.Context(), sb)
+	require.ErrorContains(t, err, "not owned")
+	require.NoError(t, f.r.Get(t.Context(), client.ObjectKeyFromObject(foreign), foreign))
+	require.Empty(t, foreign.OwnerReferences)
+	require.Empty(t, foreign.Data)
 }
