@@ -127,6 +127,15 @@ func (r *ImpVMReconciler) handleFailed(ctx context.Context, vm *impdevv1alpha1.I
 		return ctrl.Result{}, nil // stay Failed (or RetryExhausted)
 	}
 
+	// A rescheduled retry cannot carry the saved devices, disk or memory.
+	// Keep the original node and retry budget for an in-place recovery.
+	if policy.Mode == "reschedule" && requiresSuspendNode(vm) {
+		base := vm.DeepCopy()
+		setCondition(vm, impdevv1alpha1.ConditionReady, metav1.ConditionFalse, "SuspendRescheduleUnsupported",
+			"Cannot reschedule a node-local suspend image. Recover on the original node.")
+		return ctrl.Result{}, r.Status().Patch(ctx, vm, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
+	}
+
 	delay := computeBackoffDelay(policy.Backoff, vm.Status.RestartCount)
 	nextRetry := metav1.NewTime(time.Now().Add(delay))
 
