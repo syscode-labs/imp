@@ -3,6 +3,7 @@ package network
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -13,11 +14,15 @@ import (
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 )
 
+// ErrClaimOwner means the address is held by another VM.
+var ErrClaimOwner = errors.New("IP claim belongs to another VM")
+
 // LeaseAllocator coordinates IPv4 claims through Kubernetes Lease objects.
 // A claim is named deterministically from the ImpNetwork and IP address, so
 // Lease creation atomically prevents separate nodes from choosing the same IP.
 type LeaseAllocator struct {
 	client ctrlclient.Client
+	owner  *metav1.OwnerReference
 }
 
 // NewLeaseAllocator returns an allocator backed by the supplied Kubernetes client.
@@ -25,9 +30,41 @@ func NewLeaseAllocator(client ctrlclient.Client) *LeaseAllocator {
 	return &LeaseAllocator{client: client}
 }
 
+// WithOwner scopes this copy to the current VM incarnation. An ordinary
+// owner reference also lets Kubernetes collect a claim after VM deletion.
+func (a LeaseAllocator) WithOwner(owner metav1.OwnerReference) *LeaseAllocator {
+	a.owner = &owner
+	return &a
+}
+
+func (a *LeaseAllocator) heldBy(lease *coordinationv1.Lease, holder string) bool {
+	if lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity != holder {
+		return false
+	}
+	// Leases created before VM owner references only recorded the VM key.
+	if len(lease.OwnerReferences) == 0 {
+		return true
+	}
+	return a.owner != nil && len(lease.OwnerReferences) == 1 && lease.OwnerReferences[0].UID == a.owner.UID
+}
+
 // Allocate claims the next free IP in subnet for holder. gateway is reserved;
 // when empty, the first host address is used as the gateway.
 func (a *LeaseAllocator) Allocate(ctx context.Context, networkKey, subnet, gateway, holder string) (string, error) {
+	return a.allocate(ctx, networkKey, subnet, gateway, holder, "")
+}
+
+// Claim reserves only the requested host address. A restored guest still
+// has the IP from its memory image, even when a lower address is now free.
+func (a *LeaseAllocator) Claim(ctx context.Context, networkKey, subnet, gateway, holder, ip string) error {
+	if ip == "" {
+		return errors.New("missing snapshot IP")
+	}
+	_, err := a.allocate(ctx, networkKey, subnet, gateway, holder, ip)
+	return err
+}
+
+func (a *LeaseAllocator) allocate(ctx context.Context, networkKey, subnet, gateway, holder, requested string) (string, error) {
 	namespace, err := networkNamespace(networkKey)
 	if err != nil {
 		return "", err
@@ -41,6 +78,9 @@ func (a *LeaseAllocator) Allocate(ctx context.Context, networkKey, subnet, gatew
 		return "", fmt.Errorf("parse subnet %q: %w", subnet, err)
 	}
 
+	if len(cidr.IP) != net.IPv4len {
+		return "", errors.New("IP claims require an IPv4 subnet")
+	}
 	gwIP := nextIP(cidr.IP.To4())
 	if gateway != "" {
 		gwIP = net.ParseIP(gateway).To4()
@@ -50,7 +90,14 @@ func (a *LeaseAllocator) Allocate(ctx context.Context, networkKey, subnet, gatew
 	}
 
 	bcast := broadcastIP(cidr)
-	for ip := nextIP(cidr.IP.To4()); cidr.Contains(ip) && !ip.Equal(bcast); ip = nextIP(ip) {
+	ip := nextIP(cidr.IP.To4())
+	if requested != "" {
+		ip = net.ParseIP(requested).To4()
+		if ip == nil || ip.String() != requested || !cidr.Contains(ip) || ip.Equal(cidr.IP) || ip.Equal(gwIP) || ip.Equal(bcast) {
+			return "", fmt.Errorf("snapshot IP %q is not a usable host in %s", requested, subnet)
+		}
+	}
+	for ; cidr.Contains(ip) && !ip.Equal(bcast); ip = nextIP(ip) {
 		if ip.Equal(gwIP) {
 			continue
 		}
@@ -62,6 +109,9 @@ func (a *LeaseAllocator) Allocate(ctx context.Context, networkKey, subnet, gatew
 			},
 			Spec: coordinationv1.LeaseSpec{HolderIdentity: &holder},
 		}
+		if a.owner != nil {
+			lease.OwnerReferences = []metav1.OwnerReference{*a.owner}
+		}
 		if err := a.client.Create(ctx, lease); err == nil {
 			return ipString, nil
 		} else if !apierrors.IsAlreadyExists(err) {
@@ -71,8 +121,11 @@ func (a *LeaseAllocator) Allocate(ctx context.Context, networkKey, subnet, gatew
 			if err := a.client.Get(ctx, ctrlclient.ObjectKey{Namespace: namespace, Name: lease.Name}, existing); err != nil {
 				return "", fmt.Errorf("get existing IP claim for %s: %w", ipString, err)
 			}
-			if existing.Spec.HolderIdentity != nil && *existing.Spec.HolderIdentity == holder {
+			if a.heldBy(existing, holder) {
 				return ipString, nil
+			}
+			if requested != "" {
+				return "", fmt.Errorf("%w: %s", ErrClaimOwner, requested)
 			}
 		}
 	}
@@ -96,12 +149,12 @@ func (a *LeaseAllocator) Release(ctx context.Context, networkKey, ip, holder str
 		}
 		return fmt.Errorf("get IP claim for %s: %w", ip, err)
 	}
-	if lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity != holder {
-		return fmt.Errorf("IP claim for %s is held by another VM", ip)
+	if !a.heldBy(lease, holder) {
+		return fmt.Errorf("%w: %s", ErrClaimOwner, ip)
 	}
 
 	if err := a.client.Delete(ctx, lease, &ctrlclient.DeleteOptions{
-		Preconditions: &metav1.Preconditions{UID: ptr(lease.UID)},
+		Preconditions: &metav1.Preconditions{UID: ptr(lease.UID), ResourceVersion: ptr(lease.ResourceVersion)},
 	}); err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("delete IP claim for %s: %w", ip, err)
 	}

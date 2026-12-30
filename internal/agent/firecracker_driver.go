@@ -197,7 +197,7 @@ func (d *FirecrackerDriver) Start(ctx context.Context, vm *impdevv1alpha1.ImpVM)
 		netInfo = ni
 		defer func() {
 			if !networkStarted {
-				d.releaseNetworkIP(ctx, netInfo)
+				d.releaseNetworkIP(ctx, vm, netInfo)
 				if err := d.Net.TeardownVM(ctx, netInfo.TAPName); err != nil {
 					logf.FromContext(ctx).Error(err, "TeardownVM failed", "tap", netInfo.TAPName)
 				}
@@ -382,6 +382,16 @@ func (d *FirecrackerDriver) Stop(ctx context.Context, vm *impdevv1alpha1.ImpVM) 
 	proc, ok := d.procs[key]
 	d.mu.Unlock()
 
+	// A suspended VM has no live process. Its lease outlives the TAP and
+	// must still be released on deletion, including after a runtime restart.
+	if !ok && vm.Status.Phase == impdevv1alpha1.VMPhaseTerminating &&
+		vm.Spec.NetworkRef != nil && vm.Status.IP != "" && d.Claims != nil {
+		netKey := vm.Namespace + "/" + vm.Spec.NetworkRef.Name
+		err := d.claimsFor(vm).Release(ctx, netKey, vm.Status.IP, key)
+		if err != nil && !errors.Is(err, network.ErrClaimOwner) {
+			return err
+		}
+	}
 	if !ok {
 		return nil // already stopped or never started
 	}
@@ -413,7 +423,7 @@ func (d *FirecrackerDriver) Stop(ctx context.Context, vm *impdevv1alpha1.ImpVM) 
 		if proc.netInfo.IsLAN {
 			d.teardownLANAttachment(ctx, proc.netInfo)
 		} else {
-			wasLast := d.releaseNetworkIP(ctx, proc.netInfo)
+			wasLast := d.releaseNetworkIP(ctx, vm, proc.netInfo)
 			if wasLast && proc.netInfo.NATEnabled && d.Net != nil {
 				if err := d.Net.RemoveNAT(ctx, proc.netInfo.Subnet, proc.netInfo.EgressInterface); err != nil {
 					logf.FromContext(ctx).Error(err, "RemoveNAT failed", "subnet", proc.netInfo.Subnet)
@@ -607,7 +617,14 @@ func (d *FirecrackerDriver) setupNetwork(ctx context.Context, vm *impdevv1alpha1
 
 	// Claim the VM IP before creating host networking so separate nodes cannot
 	// configure the same address concurrently.
-	ip, err := d.Claims.Allocate(ctx, netKey, allocSubnet, gateway, vKey)
+	claims := d.claimsFor(vm)
+	var ip string
+	if vm.Status.Phase == impdevv1alpha1.VMPhaseResuming || vm.Status.SuspendSnapshotPath != "" {
+		ip = vm.Status.IP
+		err = claims.Claim(ctx, netKey, allocSubnet, gateway, vKey, ip)
+	} else {
+		ip, err = claims.Allocate(ctx, netKey, allocSubnet, gateway, vKey)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("claim IP: %w", err)
 	}
@@ -617,13 +634,13 @@ func (d *FirecrackerDriver) setupNetwork(ctx context.Context, vm *impdevv1alpha1
 
 	// Ensure bridge exists with gateway IP.
 	if err := d.Net.EnsureNetwork(ctx, bridgeName, gateway, prefixLen); err != nil {
-		d.releaseNetworkIP(ctx, &network.NetworkInfo{NetworkKey: netKey, IP: ip, ClaimHolder: vKey})
+		d.releaseNetworkIP(ctx, vm, &network.NetworkInfo{NetworkKey: netKey, IP: ip, ClaimHolder: vKey})
 		return nil, fmt.Errorf("ensure bridge: %w", err)
 	}
 
 	// Create TAP and attach to bridge.
 	if err := d.Net.SetupVM(ctx, tapName, bridgeName, macAddr); err != nil {
-		d.releaseNetworkIP(ctx, &network.NetworkInfo{NetworkKey: netKey, IP: ip, ClaimHolder: vKey})
+		d.releaseNetworkIP(ctx, vm, &network.NetworkInfo{NetworkKey: netKey, IP: ip, ClaimHolder: vKey})
 		return nil, fmt.Errorf("setup tap: %w", err)
 	}
 
@@ -643,7 +660,7 @@ func (d *FirecrackerDriver) setupNetwork(ctx context.Context, vm *impdevv1alpha1
 	}
 	if len(denyCIDRs) > 0 {
 		if err := d.Net.EnsureEgressDeny(ctx, allocSubnet, denyCIDRs); err != nil {
-			d.releaseNetworkIP(ctx, &network.NetworkInfo{NetworkKey: netKey, IP: ip, ClaimHolder: vKey})
+			d.releaseNetworkIP(ctx, vm, &network.NetworkInfo{NetworkKey: netKey, IP: ip, ClaimHolder: vKey})
 			_ = d.Net.TeardownVM(ctx, tapName)
 			return nil, fmt.Errorf("ensure egress deny policy: %w", err)
 		}
@@ -666,10 +683,23 @@ func (d *FirecrackerDriver) setupNetwork(ctx context.Context, vm *impdevv1alpha1
 	}, nil
 }
 
-// releaseNetworkIP releases the cross-node claim and the node-local NAT tracker.
-func (d *FirecrackerDriver) releaseNetworkIP(ctx context.Context, info *network.NetworkInfo) bool {
-	if d.Claims != nil && info.ClaimHolder != "" {
-		if err := d.Claims.Release(ctx, info.NetworkKey, info.IP, info.ClaimHolder); err != nil {
+func (d *FirecrackerDriver) claimsFor(vm *impdevv1alpha1.ImpVM) *network.LeaseAllocator {
+	if vm.UID == "" {
+		return d.Claims
+	}
+	return d.Claims.WithOwner(metav1.OwnerReference{
+		APIVersion: impdevv1alpha1.GroupVersion.String(), Kind: "ImpVM", Name: vm.Name, UID: vm.UID,
+	})
+}
+
+// Keep the cluster claim while the VM sleeps or retries a failed restore.
+// The node-local counter tracks active TAPs only and is always released.
+func (d *FirecrackerDriver) releaseNetworkIP(ctx context.Context, vm *impdevv1alpha1.ImpVM, info *network.NetworkInfo) bool {
+	keep := vm.Status.Phase == impdevv1alpha1.VMPhaseSuspending ||
+		vm.Status.Phase == impdevv1alpha1.VMPhaseResuming ||
+		(vm.Status.SuspendSnapshotPath != "" && vm.Status.Phase != impdevv1alpha1.VMPhaseTerminating)
+	if !keep && d.Claims != nil && info.ClaimHolder != "" {
+		if err := d.claimsFor(vm).Release(ctx, info.NetworkKey, info.IP, info.ClaimHolder); err != nil {
 			logf.FromContext(ctx).Error(err, "Release IP claim failed", "ip", info.IP)
 		}
 	}
