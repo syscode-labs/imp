@@ -24,6 +24,7 @@ import (
 	"google.golang.org/grpc/connectivity"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	impv1alpha1 "github.com/syscode-labs/imp/api/v1alpha1"
@@ -228,7 +229,7 @@ func (l *Launcher) Run(ctx context.Context, vm *impv1alpha1.ImpVM) (result Resul
 		// Acceptance makes the handoff non-replayable even when the unary RPC
 		// returns an ambiguous transport error. Delete the payload here too so
 		// the credential cannot remain available until Secret expiry.
-		if delErr := l.Client.Delete(ctx, &secret); delErr != nil && !apierrors.IsNotFound(delErr) {
+		if delErr := l.Client.Delete(ctx, &secret, client.Preconditions{UID: &secret.UID}); delErr != nil && !apierrors.IsNotFound(delErr) {
 			log.Error("failed to delete runner config Secret after ambiguous handoff",
 				"secret", secretName, "err", delErr)
 		}
@@ -246,7 +247,7 @@ func (l *Launcher) Run(ctx context.Context, vm *impv1alpha1.ImpVM) (result Resul
 
 	// The Secret remains until unary Exec returns, which is the runner-exit
 	// boundary. Delete-NotFound is an idempotent cleanup success.
-	delErr := l.Client.Delete(ctx, &secret)
+	delErr := l.Client.Delete(ctx, &secret, client.Preconditions{UID: &secret.UID})
 	if delErr != nil && !apierrors.IsNotFound(delErr) {
 		log.Error("failed to delete runner config Secret after runner exit",
 			"secret", secretName, "err", delErr)
@@ -260,27 +261,59 @@ func (l *Launcher) Run(ctx context.Context, vm *impv1alpha1.ImpVM) (result Resul
 	return Result{HandoffDone: true, ExitCode: resp.ExitCode}
 }
 
+// Runner RPCs can finish long after the original object was read. Retry
+// unrelated status conflicts, but never attach the result to a replacement.
+func (l *Launcher) patchStatus(ctx context.Context, vm *impv1alpha1.ImpVM, update func(*impv1alpha1.ImpVMStatus) error) error {
+	reader := l.Reader
+	if reader == nil {
+		reader = l.Client
+	}
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		current := &impv1alpha1.ImpVM{}
+		if err := reader.Get(ctx, client.ObjectKeyFromObject(vm), current); err != nil {
+			return err
+		}
+		if vm.UID == "" || current.UID != vm.UID || !current.DeletionTimestamp.IsZero() {
+			return fmt.Errorf("runner VM is no longer current")
+		}
+		base := current.DeepCopy()
+		if err := update(&current.Status); err != nil {
+			return err
+		}
+		if err := l.Client.Status().Patch(ctx, current, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
+			return err
+		}
+		vm.Status = current.Status
+		return nil
+	})
+}
+
 func (l *Launcher) recordAccepted(ctx context.Context, vm *impv1alpha1.ImpVM) error {
-	base := vm.DeepCopy()
-	vm.Status.RunnerHandoffAccepted = true
-	return l.Client.Status().Patch(ctx, vm, client.MergeFrom(base))
+	return l.patchStatus(ctx, vm, func(status *impv1alpha1.ImpVMStatus) error {
+		if status.RunnerHandoffAccepted || status.RunnerExitCode != nil {
+			return fmt.Errorf("runner handoff already recorded")
+		}
+		status.RunnerHandoffAccepted = true
+		return nil
+	})
 }
 
 func (l *Launcher) recordFailure(ctx context.Context, vm *impv1alpha1.ImpVM, reason, payload string) {
-	base := vm.DeepCopy()
-	vm.Status.RunnerFailureReason = boundedFailureReason(reason, payload)
-	if err := l.Client.Status().Patch(ctx, vm, client.MergeFrom(base)); err != nil {
-		if l.Log != nil {
-			l.Log.Error("failed to persist runner handoff failure", "err", err)
-		}
+	err := l.patchStatus(ctx, vm, func(status *impv1alpha1.ImpVMStatus) error {
+		status.RunnerFailureReason = boundedFailureReason(reason, payload)
+		return nil
+	})
+	if err != nil && l.Log != nil {
+		l.Log.Error("failed to persist runner handoff failure", "err", err)
 	}
 }
 
 func (l *Launcher) recordOutcome(ctx context.Context, vm *impv1alpha1.ImpVM, exitCode int32, reason string) error {
-	base := vm.DeepCopy()
-	vm.Status.RunnerExitCode = &exitCode
-	vm.Status.RunnerFailureReason = boundedFailureReason(reason, "")
-	return l.Client.Status().Patch(ctx, vm, client.MergeFrom(base))
+	return l.patchStatus(ctx, vm, func(status *impv1alpha1.ImpVMStatus) error {
+		status.RunnerExitCode = &exitCode
+		status.RunnerFailureReason = boundedFailureReason(reason, "")
+		return nil
+	})
 }
 
 // dialWithRetry waits for the lazy gRPC client to establish a real HTTP/2

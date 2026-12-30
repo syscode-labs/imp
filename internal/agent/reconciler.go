@@ -305,49 +305,41 @@ func (r *ImpVMReconciler) maybeLaunchRunner(ctx context.Context, vm *impdevv1alp
 // pool controller can delete it and restore idle capacity. The handoff runs
 // asynchronously, so fetch a fresh object rather than patching a stale copy.
 func (r *ImpVMReconciler) finishRunnerLaunchSucceeded(ctx context.Context, vm *impdevv1alpha1.ImpVM) (ctrl.Result, error) {
-	key := client.ObjectKeyFromObject(vm)
-	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		latest := &impdevv1alpha1.ImpVM{}
-		if err := r.Get(ctx, key, latest); err != nil {
-			return client.IgnoreNotFound(err)
-		}
-		switch latest.Status.Phase {
-		case impdevv1alpha1.VMPhaseFailed,
-			impdevv1alpha1.VMPhaseSucceeded,
-			impdevv1alpha1.VMPhaseTerminating:
-			return nil
-		}
-		base := latest.DeepCopy()
-		latest.Status.Phase = impdevv1alpha1.VMPhaseSucceeded
-		latest.Status.StartedAt = nil
-		latest.Status.IP = ""
-		latest.Status.RuntimePID = 0
-		return r.Status().Patch(ctx, latest, client.MergeFrom(base))
-	})
-	return ctrl.Result{}, err
+	return r.finishRunnerLaunch(ctx, vm, impdevv1alpha1.VMPhaseSucceeded)
 }
 
-// finishRunnerLaunchFailed makes a failed guest handoff terminal. A JIT runner
-// cannot start without its one-time payload, so leaving it Running would keep a
-// VM that can never accept work. The handoff runs asynchronously, so fetch a
-// fresh object rather than patching the reconciler's potentially stale copy.
 func (r *ImpVMReconciler) finishRunnerLaunchFailed(ctx context.Context, vm *impdevv1alpha1.ImpVM) (ctrl.Result, error) {
+	return r.finishRunnerLaunch(ctx, vm, impdevv1alpha1.VMPhaseFailed)
+}
+
+// A runner callback can outlive its VM. Always recheck ownership after
+// a conflict, including when a replacement now occupies the same name.
+func (r *ImpVMReconciler) finishRunnerLaunch(ctx context.Context, vm *impdevv1alpha1.ImpVM, phase impdevv1alpha1.VMPhase) (ctrl.Result, error) {
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
+	}
 	key := client.ObjectKeyFromObject(vm)
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		latest := &impdevv1alpha1.ImpVM{}
-		if err := r.Get(ctx, key, latest); err != nil {
+		if err := reader.Get(ctx, key, latest); err != nil {
 			return client.IgnoreNotFound(err)
 		}
+		if vm.UID == "" || latest.UID != vm.UID || !latest.DeletionTimestamp.IsZero() {
+			return nil
+		}
 		switch latest.Status.Phase {
-		case impdevv1alpha1.VMPhaseFailed,
-			impdevv1alpha1.VMPhaseSucceeded,
-			impdevv1alpha1.VMPhaseTerminating:
+		case impdevv1alpha1.VMPhaseFailed, impdevv1alpha1.VMPhaseSucceeded, impdevv1alpha1.VMPhaseRetryExhausted, impdevv1alpha1.VMPhaseTerminating:
 			return nil
 		}
 		base := latest.DeepCopy()
-		latest.Status.Phase = impdevv1alpha1.VMPhaseFailed
+		latest.Status.Phase = phase
 		latest.Status.StartedAt = nil
-		return r.Status().Patch(ctx, latest, client.MergeFrom(base))
+		if phase == impdevv1alpha1.VMPhaseSucceeded {
+			latest.Status.IP = ""
+			latest.Status.RuntimePID = 0
+		}
+		return r.Status().Patch(ctx, latest, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
 	})
 	return ctrl.Result{}, err
 }
