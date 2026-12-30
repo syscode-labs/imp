@@ -21,6 +21,7 @@ package e2e
 
 import (
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -144,6 +145,10 @@ spec:
 				_, getErr := utils.Run(exec.Command("kubectl", "get", "impvm", sandboxName, "-n", namespace))
 				g.Expect(getErr).NotTo(HaveOccurred())
 			}).Should(Succeed())
+
+			if os.Getenv("IMP_E2E_GATEWAY_TLS") == "true" {
+				checkInstalledGateway(sandboxName)
+			}
 
 			// Submit deletion without waiting for finalizers. The assertion below is
 			// responsible for verifying that finalization garbage-collects the VM.

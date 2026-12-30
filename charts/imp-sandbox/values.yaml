@@ -39,7 +39,7 @@ gateway:
     tag: ""
     pullPolicy: IfNotPresent
   socketDir: /run/imp
-  hostPort: 9600
+  hostPort: 9443
   resources:
     requests:
       cpu: 50m
@@ -50,7 +50,7 @@ gateway:
     imp/enabled: "true"
   tolerations: []
   tls:
-    enabled: false
+    enabled: true # Required when the gateway is enabled
     secretName: "" # empty → {{ fullname }}-gateway-tls
     certManager:
       enabled: true
@@ -59,6 +59,6 @@ gateway:
       issuerRef:
         group: cert-manager.io
         kind: Issuer
-        name: "" # empty → use the chart's self-signed Issuer
+        name: "" # empty → use a dedicated gateway CA
       dnsNames: []
       ipAddresses: []

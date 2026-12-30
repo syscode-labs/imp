@@ -1,4 +1,7 @@
 {{- if .Values.gateway.enabled }}
+{{- if not .Values.gateway.tls.enabled }}
+{{- fail "An enabled gateway requires TLS. Configure gateway.tls or disable the gateway." }}
+{{- end }}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -23,10 +26,11 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       serviceAccountName: {{ include "impsandbox.serviceAccountName" . }}
-      # Node-local data plane: binds a hostPort on imp nodes. No kube API
-      # traffic, no RBAC beyond the shared service account.
+      # The node-local data plane never calls the Kubernetes API.
+      automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
+        fsGroup: 65532
         seccompProfile:
           type: RuntimeDefault
       containers:
@@ -36,10 +40,8 @@ spec:
         args:
           - --socket-dir={{ .Values.gateway.socketDir }}
           - --addr=:{{ .Values.gateway.hostPort }}
-          {{- if .Values.gateway.tls.enabled }}
           - --tls-cert-file=/etc/imp-sandbox-gateway/tls/tls.crt
           - --tls-key-file=/etc/imp-sandbox-gateway/tls/tls.key
-          {{- end }}
         ports:
         - name: grpc
           containerPort: {{ .Values.gateway.hostPort }}
@@ -57,11 +59,9 @@ spec:
         - name: hmac
           mountPath: /etc/imp-sandbox-gateway
           readOnly: true
-        {{- if .Values.gateway.tls.enabled }}
         - name: gateway-tls
           mountPath: /etc/imp-sandbox-gateway/tls
           readOnly: true
-        {{- end }}
         - name: tmp
           mountPath: /tmp
         resources:
@@ -74,12 +74,11 @@ spec:
       - name: hmac
         secret:
           secretName: {{ include "impsandbox.fullname" . }}-gateway-hmac
-      {{- if .Values.gateway.tls.enabled }}
+          defaultMode: 0440
       - name: gateway-tls
         secret:
           secretName: {{ include "impsandbox.gateway.tlsSecretName" . }}
-          defaultMode: 0400
-      {{- end }}
+          defaultMode: 0440
       - name: tmp
         emptyDir: {}
       {{- with .Values.gateway.tolerations }}

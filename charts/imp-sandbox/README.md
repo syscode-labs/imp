@@ -65,24 +65,25 @@ The generated `ImpVM` (`agent-1`) and `ImpNetwork` (`agent-1-net`, unless
 
 Set a cluster-wide minimum via `ClusterImpConfig.spec.sandbox.floorTenancy`.
 
-## Gateway TLS (Opt-In, Minimal Slice)
+## Gateway TLS
 
-`gateway.tls.enabled=true` makes the DaemonSet serve gRPC over TLS 1.3 using a
-Secret mounted at `/etc/imp-sandbox-gateway/tls` (`tls.crt`/`tls.key`). With
-`gateway.tls.certManager.enabled=true` (default) the chart creates a
-`Certificate` `{{ fullname }}-gateway-tls` issued by
-`gateway.tls.certManager.issuerRef` (defaults to the chart's self-signed
-`Issuer`, mirroring `webhook.certManager`). Set
-`gateway.tls.certManager.enabled=false` to provide your own Secret. When
-`gateway.tls.enabled=false` (default) plaintext is preserved for
-compatibility/internal preview.
+An enabled gateway requires TLS 1.3. The default port is now 9443.
+When upgrading, remove any saved `gateway.tls.enabled=false` setting,
+review any `gateway.hostPort` override and update client trust before
+switching traffic. Set `gateway.enabled=false` to omit the gateway.
+The chart rejects plaintext configuration.
 
-This slice does not claim node-IP endpoint discovery. The issued cert covers
-`{{ fullname }}-gateway.<namespace>.svc` DNS by default; node-IP SANs and
-client-side placement-aware dialing remain open. See
-[`docs/sandbox/gateway-api.md`](../../docs/sandbox/gateway-api.md#tls-opt-in-preview).
+By default cert-manager creates a dedicated gateway CA and signs a serving
+certificate for `{{ fullname }}-gateway.<namespace>.svc`. Supply an
+existing issuer via `gateway.tls.certManager.issuerRef` or set
+`gateway.tls.certManager.enabled=false` and point `gateway.tls.secretName`
+at a TLS Secret containing `tls.crt` and `tls.key`. The gateway reads the
+serving key as a non-root process. Never grant clients access to the CA
+or serving key Secrets. Distribute public trust anchors separately.
+
+See [gateway trust and rotation](../../docs/sandbox/gateway-api.md#gateway-trust-and-rotation)
+before changing issuers or updating a running installation.
 
 ## Values
 
-See `values.yaml`. Everything is namespaced under `sandbox.` (deployment),
-`webhook.` and `rbac.`, with `gateway.tls.*` for the opt-in TLS material.
+See `values.yaml` for controller, webhook, gateway and RBAC settings.

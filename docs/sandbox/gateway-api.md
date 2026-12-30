@@ -14,25 +14,14 @@ OpenSpec task B.1.1 is complete.
 
 ## Release Status
 
-The RPC implementation and its unit/integration coverage exist. The sandbox
-controller derives a distinct per-sandbox guest-control token from its cluster
-HMAC key and injects it into the backing VM; the gateway derives the same token
-only after authenticating the caller's sandbox scope. The gateway serves
-plaintext gRPC through a node `hostPort` by default and now supports an opt-in
-TLS mode: when `gateway.tls.enabled=true` the DaemonSet serves gRPC over TLS
-with a minimum of TLS 1.3 using `gateway.tls.certManager`-issued material
-(secret `gateway.tls.secretName` or `{{ fullname }}-gateway-tls`). When TLS
-values are unset, plaintext is preserved for compatibility and internal
-preview. Production endpoint discovery (which node-IP/host to dial for a
-backing `ImpVM`) remains unresolved and is not claimed by this slice.
+The chart requires TLS 1.3 for the gateway. The controller and gateway derive
+a separate guest credential bound to each sandbox. The caller authenticates
+with a VM-scoped bearer token. Keep the host port on a trusted network.
 
-Do not expose port `9600` outside a trusted cluster network. Do not build a
-production integration on this API. The release gate is:
-
-1. Protected endpoint discovery plus TLS or mTLS transport (TLS server-side
-   opt-in now exists; endpoint discovery and client trust/mTLS are still open).
-2. A chart-installed end-to-end gateway test.
-3. A published, versioned TypeScript SDK and executable quickstart.
+An internal Go client resolves placement. A supported release still requires
+execution against a chart-installed gateway and a real guest, effective
+credential expiry or revocation, and a versioned TypeScript SDK with a tested
+quickstart. The guestless Kind smoke test covers transport and authorization.
 
 ## Contract Source
 
@@ -51,47 +40,47 @@ surface today. Those are design proposals, not current behavior.
 client -> node-local gRPC gateway -> /run/imp/<namespace>-<vm>.vsock -> guest agent
 ```
 
-The gateway runs only on nodes selected with `imp/enabled=true`. A request can
-reach only a guest on the same node as that gateway instance. Future SDKs will
-resolve the backing `ImpVM` node and select the corresponding gateway; callers
-must not guess or scan node endpoints. The current Helm `Certificate` is issued
-for in-cluster DNS `{{ fullname }}-gateway.<namespace>.svc` (and
-`.cluster.local`); node-IP SANs are not populated by default and client-side
-endpoint discovery is still the open gap — extra `ipAddresses`/`dnsNames` can
-be supplied via `gateway.tls.certManager` but do not by themselves solve
-placement-aware dialing.
+The chart targets nodes labeled `imp/enabled=true` by default. The
+[internal client](../../internal/sandboxclient/client.go) reads a Ready
+sandbox and the VM named by `status.vmName`. It checks the VM and session
+Secret controller references against the sandbox UID, name and kind. A
+running VM must have matching desired and observed node names. The client
+selects an InternalIP on that Node and uses the configured gateway DNS
+authority for the TLS handshake. It accepts no external address fallback.
 
-## TLS (Opt-In Preview)
+The returned connection is lazy. Set RPC deadlines. Close the connection and
+resolve again if placement changes. Do not replay an operation with unknown
+side effects automatically.
 
-The gateway binary accepts `--tls-cert-file` and `--tls-key-file`. When both
-are provided the server loads the keypair and enforces TLS 1.3 minimum
-(`tls.Config.MinVersion = TLS 1.3`); when absent it preserves plaintext. The
-chart exposes this as:
+## Gateway trust and rotation
 
-```yaml
-gateway:
-  tls:
-    enabled: true
-    secretName: "" # default {{ fullname }}-gateway-tls
-    certManager:
-      enabled: true
-      issuerRef: { group: cert-manager.io, kind: Issuer, name: "" } # chart self-signed
-      dnsNames: []  # override default svc DNS SANs if needed
-      ipAddresses: []
-```
+An enabled chart gateway listens on port 9443 by default. Remove any stored
+`gateway.tls.enabled=false` setting before upgrading. Check port overrides,
+network policy and client trust. The standalone binary still supports
+plaintext for isolated development. The chart and client require TLS.
 
-Set `certManager.enabled=false` to bring your own `Secret` (keys `tls.crt` /
-`tls.key`) without creating a `Certificate`. The DaemonSet mounts the secret at
-`/etc/imp-sandbox-gateway/tls` and passes the flags automatically. Clients must
-present the same sandbox bearer metadata even over TLS; TLS does not replace
-per-sandbox HMAC auth and mTLS (client certificates) is not implemented in this
-slice.
+The default issuer uses a dedicated cert-manager CA, independent of the
+webhook. Its serving certificate covers `{{ fullname }}-gateway.<namespace>.svc`
+and the corresponding `.cluster.local` name. The authority must match a DNS
+SAN. Set `gateway.tls.certManager.issuerRef` for an existing issuer or
+disable `gateway.tls.certManager.enabled` and provide a serving Secret via
+`gateway.tls.secretName`.
+
+Supply the client a trusted PEM bundle through operator-controlled
+configuration. For a chart-generated CA, distribute only the public CA
+certificate. Keep the CA and serving key Secrets private. When rotating a
+CA, distribute both trust anchors first, renew the serving certificate,
+roll the gateway pods and verify fresh connections before retiring the old
+anchor. The server loads its key pair at startup. A renewed serving Secret
+also requires a rolling restart. Monitor both expiry dates.
 
 ## Authentication And Authorization
 
 Each sandbox controller mints a session token into the Secret named by
 `ImpSandbox.status.sessionSecretRef`, in the sandbox's namespace. Kubernetes
-RBAC controls who may read that Secret.
+RBAC controls who may read that Secret. The current token is deterministic.
+Deleting and re-creating the Secret with unchanged signing key and identity
+does not revoke it. This preview has no per-token expiry.
 
 Every gateway request requires exactly one value for each gRPC metadata key:
 
@@ -166,11 +155,12 @@ Reference: [gRPC status codes](https://grpc.io/docs/guides/status-codes/).
 
 ## Kubernetes Prerequisites
 
-Before a future SDK can operate a sandbox, it will need read access to:
+The internal client needs individual Kubernetes GET permissions for these objects.
 
 1. The target `ImpSandbox`, to read its UID and `status.sessionSecretRef`.
 2. The referenced Secret's `data.token` in the same namespace.
 3. The backing `ImpVM`, to resolve its node placement.
+4. The assigned Node, a cluster-scoped resource, to read its InternalIP.
 
 Grant these permissions narrowly by namespace and resource name where your RBAC
 model permits it. A client must never receive cluster-wide Secret list access
@@ -186,9 +176,7 @@ not available in this preview:
 - Public ingress, browser access, REST, JSON, or Connect RPC.
 - Background process handles or reattachment.
 - Chunked files larger than 1 MiB.
-- Production endpoint discovery and node-IP dialing (TLS server opt-in now
-  exists via `gateway.tls.*` with TLS 1.3 minimum; client trust wiring and
-  placement-aware discovery remain open, and mTLS is not implemented).
+- Automatic trust distribution, key reload or mutual TLS.
 
 When the SDK is released, this page will define its supported version range,
 deprecation policy, migration notes, and runnable examples.
