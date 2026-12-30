@@ -21,8 +21,10 @@ Reconcile any orphaned processes before returning an affected node to use.
 A confirmed failed start with no remaining guest releases the reservation.
 The VM returns to `Suspended` with a retry time. An ambiguous result such
 as a lost RPC reply keeps the reservation. Investigate a stuck `Resuming`
-VM against the original node's runtime before attempting recovery. Changing
-the spec during a restore can invalidate admission and require recovery.
+VM against the original node's runtime before attempting recovery. The VM
+validating webhook rejects spec changes while a restore is in progress.
+With that webhook disabled, changing the spec during a restore can
+invalidate admission and require recovery.
 Do not clear a reservation while the guest may still be alive.
 
 ## Rollout and limits
@@ -34,6 +36,8 @@ and confirmed-stop reporting. Older agents can bypass admission. An older
 runtime can leave an ambiguous failure reserved. A legacy `Resuming` VM
 without a matching request cannot start through this path.
 
+If a requested class or template cannot be read, the scheduler retries
+without making an assignment. Legacy empty cold specs still lack a size.
 Serialization is local to the elected scheduler. This does not fence
 overlapping leaders or coordinate independent writers that assign nodes
 directly. Pending requests have no guaranteed ordering or upper bound on

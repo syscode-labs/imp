@@ -20,6 +20,7 @@ import (
 	"context"
 	"time"
 
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
@@ -120,6 +121,12 @@ func (w *ImpVMWebhook) ValidateCreate(_ context.Context, vm *impdevv1alpha1.ImpV
 // ValidateUpdate implements admission.Validator[*impdevv1alpha1.ImpVM].
 func (w *ImpVMWebhook) ValidateUpdate(_ context.Context, oldVM, newVM *impdevv1alpha1.ImpVM) (admission.Warnings, error) {
 	errs := validateImpVM(newVM)
+
+	// The generation is part of the live runtime's admission. Changing it
+	// between the grant and the status acknowledgement can strand a slot.
+	if oldVM.Status.Phase == impdevv1alpha1.VMPhaseResuming && !apiequality.Semantic.DeepEqual(oldVM.Spec, newVM.Spec) {
+		errs = append(errs, field.Forbidden(field.NewPath("spec"), "retry spec changes after the current restore finishes"))
+	}
 
 	if oldVM.Spec.NodeName != "" && newVM.Spec.NodeName != oldVM.Spec.NodeName {
 		errs = append(errs, field.Forbidden(

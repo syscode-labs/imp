@@ -178,20 +178,17 @@ func (r *ImpVMReconciler) schedule(ctx context.Context, vm *impdevv1alpha1.ImpVM
 		return "", nil
 	}
 
-	// 4. Resolve VM class spec once (best-effort: tolerations + capacity)
+	// 4. A failed lookup must never turn a requested class into a zero-cost VM.
+	// Only legacy empty cold specs have no class or template to look up.
 	var classSpec *impdevv1alpha1.ImpVMClassSpec
-	if cs, err := resolveClassSpec(ctx, reader, vm); err != nil {
-		if vm.Spec.NodeName != "" {
+	if vm.Spec.NodeName != "" || vm.Spec.ClassRef != nil || vm.Spec.TemplateRef != nil {
+		classSpec, err = resolveClassSpec(ctx, reader, vm)
+		if err != nil {
 			return "", err
 		}
-		log.V(1).Info("could not resolve class spec; using VM-only tolerations and skipping capacity check",
-			"vm", vm.Name, "err", err)
-	} else {
-		classSpec = cs
-	}
-
-	if vm.Spec.NodeName != "" && (classSpec == nil || classSpec.VCPU <= 0 || classSpec.MemoryMiB <= 0) {
-		return "", nil
+		if classSpec.VCPU <= 0 || classSpec.MemoryMiB <= 0 {
+			return "", nil
+		}
 	}
 	// 5. Filter by taint tolerations
 	tolerations := resolveTolerations(vm, classSpec)

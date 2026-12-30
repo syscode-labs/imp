@@ -186,6 +186,35 @@ func TestAdmissionPinnedToOriginalNode(t *testing.T) {
 	require.NotNil(t, vm.Status.ResumeRequest)
 }
 
+type interruptedClassRead struct{ client.Reader }
+
+func (c interruptedClassRead) Get(ctx context.Context, key client.ObjectKey, out client.Object, opts ...client.GetOption) error {
+	if _, ok := out.(*imp.ImpVMClass); ok && key.Name == "new-class" {
+		return context.DeadlineExceeded
+	}
+	return c.Reader.Get(ctx, key, out, opts...)
+}
+
+func TestAdmissionUnknownIncoming(t *testing.T) {
+	r, c, vms := admissionFixture(t, 1)
+	ctx := t.Context()
+	profile := &imp.ClusterImpNodeProfile{}
+	require.NoError(t, c.Get(ctx, client.ObjectKey{Name: "home"}, profile))
+	profile.Spec = imp.ClusterImpNodeProfileSpec{VCPUCapacity: 1}
+	require.NoError(t, c.Update(ctx, profile))
+	_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(vms[0])})
+	require.NoError(t, err)
+	for _, ref := range []imp.ImpVMSpec{
+		{ClassRef: &imp.ClusterObjectRef{Name: "new-class"}},
+		{TemplateRef: &imp.LocalObjectRef{Name: "missing-template"}},
+	} {
+		r.APIReader = interruptedClassRead{c}
+		node, err := r.schedule(ctx, &imp.ImpVM{Spec: ref})
+		require.Empty(t, node)
+		require.Error(t, err)
+	}
+}
+
 func TestAdmissionWaitsForStop(t *testing.T) {
 	for name, limit := range map[string]imp.ClusterImpNodeProfileSpec{
 		"slot":   {MaxImpVMs: 1},
