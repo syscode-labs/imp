@@ -329,9 +329,13 @@ func (r *ImpVMRunnerPoolReconciler) createRunnerVM(ctx context.Context, pool *im
 		return err
 	}
 	if err := r.mintRunnerConfig(ctx, pool, vm); err != nil {
-		// GitHub minting and Kubernetes persistence are non-atomic. Never leave a
-		// VM that may boot without a one-time handoff, and never blind-remint it.
-		_ = r.Delete(ctx, vm)
+		// Registration may have timed out or been canceled after VM creation.
+		// Give cleanup its own deadline and never delete a same-name replacement.
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if deleteErr := r.Delete(cleanup, vm, client.Preconditions{UID: &vm.UID}); deleteErr != nil && !apierrors.IsNotFound(deleteErr) {
+			return fmt.Errorf("%w: clean up unregistered runner %s/%s: %w", err, vm.Namespace, vm.Name, deleteErr)
+		}
 		return err
 	}
 	return nil

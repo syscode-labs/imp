@@ -1,0 +1,217 @@
+package controller
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	impv1alpha1 "github.com/syscode-labs/imp/api/v1alpha1"
+	"github.com/syscode-labs/imp/internal/runner"
+)
+
+// The in-memory client ignores context cancellation. Model an API server
+// request that never leaves the process if its context has already expired.
+type runnerCleanupClient struct {
+	client.Client
+	reject  error
+	bounded bool
+	guarded bool
+	deleted types.UID
+}
+
+func (c *runnerCleanupClient) Create(ctx context.Context, obj client.Object, opts ...client.CreateOption) error {
+	if _, ok := obj.(*impv1alpha1.ImpVM); ok {
+		uid := types.UID("created-runner")
+		if c.deleted != "" {
+			uid = "replacement-runner"
+		}
+		obj.SetUID(uid)
+	}
+	return c.Client.Create(ctx, obj, opts...)
+}
+
+func (c *runnerCleanupClient) Delete(ctx context.Context, obj client.Object, opts ...client.DeleteOption) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	deadline, ok := ctx.Deadline()
+	c.bounded = ok && time.Until(deadline) <= 5*time.Second
+	c.deleted = obj.GetUID()
+	params := (&client.DeleteOptions{}).ApplyOptions(opts)
+	c.guarded = params.Preconditions != nil && params.Preconditions.UID != nil && *params.Preconditions.UID == obj.GetUID()
+	if c.reject != nil {
+		return c.reject
+	}
+	return c.Client.Delete(ctx, obj, opts...)
+}
+
+type interruptedRegistration struct {
+	*fakeJITDriver
+	cancel context.CancelFunc
+}
+
+func (d *interruptedRegistration) GetJITConfig(ctx context.Context) (*runner.JITConfig, error) {
+	d.cancel()
+	return d.fakeJITDriver.GetJITConfig(ctx)
+}
+
+func TestRunnerRecoveryInterruptedRegistration(t *testing.T) {
+	for _, failure := range []error{nil, errors.New("cleanup unavailable")} {
+		name := "cancelled"
+		if failure != nil {
+			name = "cleanup-error"
+		}
+		t.Run(name, func(t *testing.T) {
+			pool, tpl := runnerPoolFixture()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			driver := &interruptedRegistration{&fakeJITDriver{err: context.Canceled}, cancel}
+			r := jitReconciler(t, driver.fakeJITDriver, pool, tpl)
+			c := &runnerCleanupClient{Client: r.Client, reject: failure}
+			r.Client = c
+			r.DriverFactory = func(context.Context, client.Client, *impv1alpha1.ImpVMRunnerPool) (runnerQueueDepthReader, error) {
+				return driver, nil
+			}
+			err := r.createRunnerVM(ctx, pool, tpl)
+			require.ErrorIs(t, err, context.Canceled)
+			require.Equal(t, 1, driver.mint)
+			var vms impv1alpha1.ImpVMList
+			require.NoError(t, c.List(t.Context(), &vms))
+			if failure != nil {
+				require.ErrorIs(t, err, failure)
+				require.Len(t, vms.Items, 1)
+			} else {
+				require.Empty(t, vms.Items)
+			}
+			require.True(t, c.bounded)
+			require.True(t, c.guarded)
+			var configs corev1.SecretList
+			require.NoError(t, c.List(t.Context(), &configs))
+			require.Empty(t, configs.Items)
+			if failure == nil {
+				// A later reconcile can request a fresh runner. Never mint
+				// twice on the old VM after an ambiguous registration error.
+				fresh := &stubRunnerQueueDepthReader{}
+				r.DriverFactory = func(context.Context, client.Client, *impv1alpha1.ImpVMRunnerPool) (runnerQueueDepthReader, error) {
+					return fresh, nil
+				}
+				require.NoError(t, r.createRunnerVM(t.Context(), pool, tpl))
+				require.Equal(t, 1, fresh.jitCalls)
+				require.NoError(t, c.List(t.Context(), &vms))
+				require.Len(t, vms.Items, 1)
+				require.NotEqual(t, c.deleted, vms.Items[0].UID)
+				require.NoError(t, c.List(t.Context(), &configs))
+				require.Len(t, configs.Items, 1)
+				require.Equal(t, configs.Items[0].Name, vms.Items[0].Spec.RunnerConfigSecret)
+			}
+		})
+	}
+}
+
+// Exercise the pool's response to VM state changes, independent of the provider.
+func TestRunnerRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		phase  impv1alpha1.VMPhase
+		cancel bool
+	}{
+		{name: "failed-runner", phase: impv1alpha1.VMPhaseFailed},
+		{name: "exhausted-runner", phase: impv1alpha1.VMPhaseRetryExhausted},
+		{name: "cancelled-runner", phase: impv1alpha1.VMPhaseRunning, cancel: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			pool := &impv1alpha1.ImpVMRunnerPool{
+				ObjectMeta: metav1.ObjectMeta{Name: "recovery", Namespace: "ci"},
+				Spec: impv1alpha1.ImpVMRunnerPoolSpec{
+					TemplateName: "recovery-template",
+					Scaling: &impv1alpha1.RunnerScalingSpec{
+						Mode:          impv1alpha1.RunnerScalingModeWebhook,
+						MinIdle:       ptrInt32(1),
+						MaxConcurrent: ptrInt32(1),
+						ScaleUpStep:   ptrInt32(1),
+					},
+				},
+			}
+			tpl := &impv1alpha1.ImpVMTemplate{
+				ObjectMeta: metav1.ObjectMeta{Name: pool.Spec.TemplateName, Namespace: pool.Namespace},
+				Spec:       impv1alpha1.ImpVMTemplateSpec{ClassRef: impv1alpha1.ClusterObjectRef{Name: "standard"}},
+			}
+			vm := &impv1alpha1.ImpVM{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      tc.name,
+					Namespace: pool.Namespace,
+					Labels:    map[string]string{impv1alpha1.LabelRunnerPool: pool.Name},
+				},
+			}
+			vm.Status.Phase = tc.phase
+			if tc.cancel {
+				vm.Finalizers = []string{"test.example.com/cleanup"}
+			}
+
+			scheme := newRunnerPoolTestScheme(t)
+			c := fake.NewClientBuilder().WithScheme(scheme).
+				WithObjects(pool, tpl, vm).WithStatusSubresource(pool).Build()
+			r := &ImpVMRunnerPoolReconciler{
+				Client: c, Scheme: scheme,
+				DriverFactory: func(context.Context, client.Client, *impv1alpha1.ImpVMRunnerPool) (runnerQueueDepthReader, error) {
+					return &stubRunnerQueueDepthReader{}, nil
+				},
+			}
+			req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(pool)}
+			reconcileOne := func() *impv1alpha1.ImpVM {
+				t.Helper()
+				if _, err := r.Reconcile(ctx, req); err != nil {
+					t.Fatal(err)
+				}
+				var list impv1alpha1.ImpVMList
+				if err := c.List(ctx, &list, client.InNamespace(pool.Namespace)); err != nil {
+					t.Fatal(err)
+				}
+				if len(list.Items) != 1 {
+					t.Fatalf("expected exactly one VM, got %d", len(list.Items))
+				}
+				return &list.Items[0]
+			}
+
+			if tc.cancel {
+				if err := c.Delete(ctx, vm); err != nil {
+					t.Fatal(err)
+				}
+				// A terminating runner still occupies the sole slot until cleanup completes.
+				pending := reconcileOne()
+				if pending.Name != vm.Name || pending.DeletionTimestamp == nil {
+					t.Fatalf("expected %s to remain pending cleanup, got %s", vm.Name, pending.Name)
+				}
+				pending.Finalizers = nil
+				if err := c.Update(ctx, pending); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			replacement := reconcileOne()
+			if replacement.Name == vm.Name || replacement.DeletionTimestamp != nil ||
+				replacement.Labels[impv1alpha1.LabelRunnerPool] != pool.Name {
+				t.Fatalf("expected a fresh member of pool %s after losing %s, got %s", pool.Name, vm.Name, replacement.Name)
+			}
+			if next := reconcileOne(); next.Name != replacement.Name {
+				t.Fatalf("replaced healthy pool member %s with %s", replacement.Name, next.Name)
+			}
+			if err := c.Get(ctx, req.NamespacedName, pool); err != nil {
+				t.Fatal(err)
+			}
+			if pool.Status.ActiveCount != 1 {
+				t.Fatalf("expected one active runner after recovery, got %d", pool.Status.ActiveCount)
+			}
+		})
+	}
+}
