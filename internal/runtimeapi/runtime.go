@@ -269,8 +269,9 @@ type WakeHitsArgs struct {
 	Ack    uint64
 }
 type WakeHitsReply struct {
-	IPs      []string
-	Sequence uint64
+	Neighbors []network.NeighborRequest
+	IPs       []string
+	Sequence  uint64
 }
 type VSockReply struct {
 	Path  string
@@ -391,7 +392,7 @@ func (s *rpcService) WakeHits(args WakeHitsArgs, reply *WakeHitsReply) error {
 	// This lock is private to WakeHits, never shared with VM operations.
 	s.wakeMu.Lock()
 	defer s.wakeMu.Unlock()
-	if len(s.unacked.IPs) > 0 && args.Ack != s.unacked.Sequence {
+	if s.unacked.Sequence != 0 && args.Ack != s.unacked.Sequence {
 		*reply = s.unacked
 		if !args.Replay {
 			s.unacked = WakeHitsReply{} // Legacy agents drain on read.
@@ -399,12 +400,19 @@ func (s *rpcService) WakeHits(args WakeHitsArgs, reply *WakeHitsReply) error {
 		return nil
 	}
 	s.unacked = WakeHitsReply{}
-	ips, err := s.backend.WakeHits(context.Background())
+	// Older peers see only IPs. Never flatten scoped lookups into that field.
+	var err error
+	if source, ok := s.backend.(interface {
+		WakeBatch(context.Context) (WakeHitsReply, error)
+	}); ok {
+		*reply, err = source.WakeBatch(context.Background())
+	} else {
+		reply.IPs, err = s.backend.WakeHits(context.Background())
+	}
 	if err != nil {
 		return err
 	}
-	reply.IPs = ips
-	if args.Replay && len(ips) > 0 {
+	if args.Replay && (len(reply.IPs) > 0 || len(reply.Neighbors) > 0) {
 		s.wakeSequence++
 		reply.Sequence = s.wakeSequence
 		s.unacked = *reply

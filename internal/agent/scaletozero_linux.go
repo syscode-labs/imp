@@ -14,6 +14,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	impdevv1alpha1 "github.com/syscode-labs/imp/api/v1alpha1"
+	"github.com/syscode-labs/imp/internal/agent/network"
 	"github.com/syscode-labs/imp/internal/runtimeapi"
 )
 
@@ -38,7 +39,7 @@ func (a *activator) Start(ctx context.Context) error {
 	for ctx.Err() == nil {
 		err := a.rebuild(ctx)
 		if err == nil {
-			err = a.src.Run(ctx, func(ip string) { a.reg.onDstIP(ctx, ip) })
+			err = a.src.Run(ctx, func(ip string) { a.reg.onDstIP(ctx, ip) }, func(req network.NeighborRequest) { a.reg.onNeighbor(ctx, req) })
 		}
 		if err == nil || ctx.Err() != nil {
 			return nil
@@ -123,7 +124,7 @@ func htons(v uint16) uint16 { return v<<8 | v>>8 }
 
 const ethTypeIPv4 = 0x0800
 
-func (afpacketSource) Run(ctx context.Context, onDstIP func(string)) error {
+func (afpacketSource) Run(ctx context.Context, onDstIP func(string), onNeighbor func(network.NeighborRequest)) error {
 	fd, err := unix.Socket(unix.AF_PACKET, unix.SOCK_RAW, int(htons(unix.ETH_P_ALL)))
 	if err != nil {
 		logf.Log.Error(err, "afpacketSource: failed to open AF_PACKET socket")
@@ -142,7 +143,7 @@ func (afpacketSource) Run(ctx context.Context, onDstIP func(string)) error {
 
 	buf := make([]byte, 65536)
 	for {
-		n, _, err := unix.Recvfrom(fd, buf, 0)
+		n, from, err := unix.Recvfrom(fd, buf, 0)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil // closed on shutdown
@@ -158,6 +159,9 @@ func (afpacketSource) Run(ctx context.Context, onDstIP func(string)) error {
 			continue
 		}
 		if ethType := uint16(buf[12])<<8 | uint16(buf[13]); ethType != ethTypeIPv4 {
+			if req, ok := network.GuestNeighborRequest(buf[:n], from); ok {
+				onNeighbor(req)
+			}
 			continue
 		}
 		frameCount++
@@ -188,7 +192,7 @@ func NewLinuxScaleToZeroWithRuntime(client *runtimeapi.Client, bufSize int, inte
 // runtimes that return empty results immediately.
 type runtimeWakeSource struct{ client *runtimeapi.Client }
 
-func (r runtimeWakeSource) Run(ctx context.Context, onDstIP func(string)) error {
+func (r runtimeWakeSource) Run(ctx context.Context, onDstIP func(string), onNeighbor func(network.NeighborRequest)) error {
 	var ack uint64
 	for {
 		batch, err := r.client.NextWakeHits(ctx, ack)
@@ -197,6 +201,9 @@ func (r runtimeWakeSource) Run(ctx context.Context, onDstIP func(string)) error 
 		}
 		if err != nil {
 			return err
+		}
+		for _, req := range batch.Neighbors {
+			onNeighbor(req)
 		}
 		for _, ip := range batch.IPs {
 			onDstIP(ip)

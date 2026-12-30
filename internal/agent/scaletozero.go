@@ -22,15 +22,15 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	impdevv1alpha1 "github.com/syscode-labs/imp/api/v1alpha1"
+	"github.com/syscode-labs/imp/internal/agent/network"
 )
 
 // defaultIdleTimeout is used when a ScaleToZero VM leaves spec.idleTimeout unset.
 const defaultIdleTimeout = 5 * time.Minute
 
-// PacketSource delivers the destination IP of each inbound overlay frame to
-// onDstIP until ctx is cancelled. Implementations are host-specific.
+// PacketSource delivers IPv4 destinations and bridge-scoped neighbor requests.
 type PacketSource interface {
-	Run(ctx context.Context, onDstIP func(ip string)) error
+	Run(ctx context.Context, onDstIP func(ip string), onNeighbor func(network.NeighborRequest)) error
 }
 
 // linkStatsFunc returns cumulative rx+tx bytes for a host interface (a VM TAP).
@@ -85,7 +85,7 @@ func (w *wakeRegistry) register(ip string, vm client.Object) {
 
 func (w *wakeRegistry) registerLocked(ip string, vm client.Object) {
 	key := client.ObjectKeyFromObject(vm)
-	if old := w.objByKey[key]; old != nil && old.GetUID() == vm.GetUID() && w.ipByKey[key] == ip {
+	if old := w.objByKey[key]; old != nil && old.GetUID() == vm.GetUID() && w.ipByKey[key] == ip && wakeBridge(old) == wakeBridge(vm) {
 		return
 	}
 	w.clearLocked(key)
@@ -97,12 +97,30 @@ func (w *wakeRegistry) registerLocked(ip string, vm client.Object) {
 	w.objByKey[key] = vm
 }
 
+func wakeBridge(obj client.Object) string {
+	vm, ok := obj.(*impdevv1alpha1.ImpVM)
+	if !ok || vm.Spec.NetworkRef == nil || vm.Spec.NetworkRef.Name == "" {
+		return ""
+	}
+	return network.BridgeName(vm.Namespace + "/" + vm.Spec.NetworkRef.Name)
+}
+
+func (w *wakeRegistry) onNeighbor(ctx context.Context, req network.NeighborRequest) {
+	if req.Bridge != "" {
+		w.signal(ctx, req.Target, req.Bridge)
+	}
+}
+
+func (w *wakeRegistry) onDstIP(ctx context.Context, ip string) {
+	w.signal(ctx, ip, "")
+}
+
 // The packet source is a single producer. Backpressure it without holding the
 // registry lock, so a one-off hit survives a full channel and shutdown can exit.
-func (w *wakeRegistry) onDstIP(ctx context.Context, ip string) {
+func (w *wakeRegistry) signal(ctx context.Context, ip, bridge string) {
 	w.mu.Lock()
 	key, ok := w.keyByIP[ip]
-	if !ok || w.signalled[key] {
+	if !ok || w.signalled[key] || (bridge != "" && wakeBridge(w.objByKey[key]) != bridge) {
 		w.mu.Unlock()
 		return
 	}

@@ -10,21 +10,39 @@ import (
 
 	"golang.org/x/sys/unix"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+
+	"github.com/syscode-labs/imp/internal/agent/network"
+	"github.com/syscode-labs/imp/internal/runtimeapi"
 )
 
 // wakeHits records destination IPs of inbound IPv4 frames observed in the
 // runtime's network namespace (the host netns, where the impbr-* bridges and
 // VM TAPs live). Notify one waiting agent when the batch becomes nonempty.
 type wakeHits struct {
-	mu    sync.Mutex
-	hits  map[string]bool
-	ready chan struct{}
+	mu        sync.Mutex
+	hits      map[string]bool
+	neighbors map[network.NeighborRequest]bool
+	ready     chan struct{}
+}
+
+func (w *wakeHits) addNeighbor(n network.NeighborRequest) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.neighbors == nil {
+		w.neighbors = make(map[network.NeighborRequest]bool)
+	}
+	w.neighbors[n] = true
+	w.notifyLocked()
 }
 
 func (w *wakeHits) add(ip string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.hits[ip] = true
+	w.notifyLocked()
+}
+
+func (w *wakeHits) notifyLocked() {
 	if w.ready != nil {
 		close(w.ready)
 		w.ready = nil
@@ -32,10 +50,9 @@ func (w *wakeHits) add(ip string) {
 }
 
 // Wait at most one second so a disconnected client cannot strand an RPC.
-// Existing WakeHits callers and the wire format remain unchanged.
-func (w *wakeHits) take(ctx context.Context) ([]string, error) {
+func (w *wakeHits) take(ctx context.Context) (runtimeapi.WakeHitsReply, error) {
 	w.mu.Lock()
-	if len(w.hits) == 0 {
+	if len(w.hits) == 0 && len(w.neighbors) == 0 {
 		if w.ready == nil {
 			w.ready = make(chan struct{})
 		}
@@ -43,23 +60,28 @@ func (w *wakeHits) take(ctx context.Context) ([]string, error) {
 		w.mu.Unlock()
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return runtimeapi.WakeHitsReply{}, ctx.Err()
 		case <-time.After(time.Second):
-			return nil, nil
+			return runtimeapi.WakeHitsReply{}, nil
 		case <-ready:
 		}
 		w.mu.Lock()
 	}
 	defer w.mu.Unlock()
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return runtimeapi.WakeHitsReply{}, err
 	}
 	ips := make([]string, 0, len(w.hits))
 	for ip := range w.hits {
 		ips = append(ips, ip)
 	}
 	clear(w.hits)
-	return ips, nil
+	batch := runtimeapi.WakeHitsReply{IPs: ips}
+	for req := range w.neighbors {
+		batch.Neighbors = append(batch.Neighbors, req)
+	}
+	clear(w.neighbors)
+	return batch, nil
 }
 
 func htons16(v uint16) uint16 { return v<<8 | v>>8 }
@@ -91,7 +113,7 @@ func startHostWakeCapture(ctx context.Context, hits *wakeHits) error {
 	buf := make([]byte, 65536)
 	go func() {
 		for {
-			n, _, err := unix.Recvfrom(fd, buf, 0)
+			n, from, err := unix.Recvfrom(fd, buf, 0)
 			if err != nil {
 				if ctx.Err() != nil {
 					return
@@ -105,7 +127,10 @@ func startHostWakeCapture(ctx context.Context, hits *wakeHits) error {
 			if n < 34 {
 				continue
 			}
-			if ethType := uint16(buf[12])<<8 | uint16(buf[13]); ethType != 0x0800 {
+			if ethType := uint16(buf[12])<<8 | uint16(buf[13]); ethType != unix.ETH_P_IP {
+				if req, ok := network.GuestNeighborRequest(buf[:n], from); ok {
+					hits.addNeighbor(req)
+				}
 				continue
 			}
 			hits.add(net.IP(buf[30:34]).String())
@@ -140,12 +165,19 @@ func wakeStateOf(b *Backend) (*backendWakeState, error) {
 
 // WakeHits waits for the next host traffic batch or returns queued hits immediately.
 func (b *Backend) WakeHits(ctx context.Context) ([]string, error) {
+	batch, err := b.WakeBatch(ctx)
+	return batch.IPs, err
+}
+
+// WakeBatch keeps bridge-scoped requests separate from legacy IPv4 hits.
+func (b *Backend) WakeBatch(ctx context.Context) (runtimeapi.WakeHitsReply, error) {
 	if b.WakeHitsFunc != nil {
-		return b.WakeHitsFunc(ctx)
+		ips, err := b.WakeHitsFunc(ctx)
+		return runtimeapi.WakeHitsReply{IPs: ips}, err
 	}
 	state, err := wakeStateOf(b)
 	if err != nil {
-		return nil, err
+		return runtimeapi.WakeHitsReply{}, err
 	}
 	return state.hits.take(ctx)
 }
