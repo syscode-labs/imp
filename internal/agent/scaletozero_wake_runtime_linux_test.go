@@ -4,13 +4,18 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	impdevv1alpha1 "github.com/syscode-labs/imp/api/v1alpha1"
 	"github.com/syscode-labs/imp/internal/runtimeapi"
@@ -20,74 +25,81 @@ func TestScaleToZeroRuntimeWakeSourceWakesOnRuntimeObservedFrame(t *testing.T) {
 	t.Parallel()
 
 	const overlayIP = "10.45.0.3"
-	hits := [][]string{
-		{"10.244.0.8", "10.96.0.1"},         // poll 1: pod traffic only — no match
-		{overlayIP, "127.0.0.1", overlayIP}, // poll 2: the wake frame arrives
+	key := types.NamespacedName{Namespace: "default", Name: "target"}
+	vm := &impdevv1alpha1.ImpVM{
+		ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name},
+		Spec:       impdevv1alpha1.ImpVMSpec{NodeName: "local", DesiredState: impdevv1alpha1.VMDesiredStateScaleToZero},
+		Status:     impdevv1alpha1.ImpVMStatus{Phase: impdevv1alpha1.VMPhaseSuspended, IP: "old-ip"},
 	}
-	poll := 0
-	server := runtimeapi.NewServer(runtimeapi.BackendFuncs{
-		LinkStatsFunc: func(_ context.Context, _ string) (uint64, error) {
-			return 42, nil // constant: observe() never reports idle
-		},
-		WakeHitsFunc: func(_ context.Context) ([]string, error) {
-			if poll >= len(hits) {
-				return nil, nil
-			}
-			got := hits[poll]
-			poll++
-			return got, nil
-		},
-	})
+	scheme := runtime.NewScheme()
+	if err := impdevv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	cache := fake.NewClientBuilder().WithScheme(scheme).WithObjects(vm).Build()
 	dir, err := os.MkdirTemp("/tmp", "imp-runtime-")
 	if err != nil {
 		t.Fatalf("MkdirTemp() error = %v", err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	endpoint := filepath.Join(dir, "runtime.sock")
+	source := NewLinuxScaleToZeroWithRuntime(runtimeapi.NewClient(endpoint), 1, 15*time.Second)
+	reg := source.reg
+	var calls atomic.Int32
+	server := runtimeapi.NewServer(runtimeapi.BackendFuncs{
+		LinkStatsFunc: func(_ context.Context, _ string) (uint64, error) {
+			return 42, nil // constant: observe() never reports idle
+		},
+		WakeHitsFunc: func(_ context.Context) ([]string, error) {
+			switch calls.Add(1) {
+			case 1:
+				// Before reading any traffic, the activator must know the VM.
+				reg.mu.Lock()
+				ip := reg.ipByKey[key]
+				reg.mu.Unlock()
+				if ip != "old-ip" {
+					t.Errorf("initial registration = %q", ip)
+				}
+				if err := cache.Get(t.Context(), key, vm); err != nil {
+					t.Error(err)
+				}
+				vm.Status.IP = overlayIP
+				if err := cache.Update(t.Context(), vm); err != nil {
+					t.Error(err)
+				}
+				return nil, errors.New("runtime disconnected")
+			case 2:
+				return []string{"old-ip"}, nil
+			case 3:
+				return []string{overlayIP, overlayIP}, nil
+			default:
+				return nil, nil
+			}
+		},
+	})
 	if err := server.Start(endpoint); err != nil {
 		t.Fatalf("Start() error = %v", err)
 	}
 	t.Cleanup(func() { _ = server.Close() })
 
-	sz := NewLinuxScaleToZeroWithRuntime(runtimeapi.NewClient(endpoint), 1, time.Second)
-	key := types.NamespacedName{Namespace: "default", Name: "target"}
-
-	// Register the VM as suspended+awaiting wake, exactly as the reconciler
-	// does when it parks a ScaleToZero VM.
-	sz.reg.register(overlayIP, &impdevv1alpha1.ImpVM{
-		ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name},
-	})
-
-	// Feed the first poll through the wake registry directly: pod traffic
-	// must not signal the suspended VM.
-	_, _, err = sz.observe(key, "imptap-x", time.Minute, time.Now())
-	if err != nil {
+	a := activator{reg: reg, src: source.src, reader: cache, node: "local"}
+	if _, _, err = source.observe(key, "imptap-x", time.Minute, time.Now()); err != nil {
 		t.Fatalf("observe() error = %v", err)
 	}
-	// Drain hits via the same path the activator uses.
-	src := runtimeWakeSource{client: runtimeapi.NewClient(endpoint), poll: 50 * time.Millisecond}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() {
-		_ = src.Run(ctx, sz.reg.onDstIP)
-		close(done)
-	}()
-
-	// Wait until the second poll (which contains the overlay IP) has been
-	// consumed — the wake registry must have signalled the VM.
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		sz.reg.mu.Lock()
-		signalled := sz.reg.signalled[key]
-		sz.reg.mu.Unlock()
-		if signalled {
-			cancel()
-			<-done
-			return
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- a.Start(ctx) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
 		}
-		time.Sleep(20 * time.Millisecond)
+	}()
+	select {
+	case ev := <-reg.events:
+		if calls.Load() < 3 || client.ObjectKeyFromObject(ev.Object) != key || !reg.pending(key) {
+			t.Fatal("stale or unexpected wake after reconnect")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("new address did not wake the suspended VM")
 	}
-	cancel()
-	<-done
-	t.Fatal("wake registry never signalled the VM despite the runtime observing a frame for its overlay IP")
 }

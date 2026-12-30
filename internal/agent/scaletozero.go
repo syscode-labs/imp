@@ -9,11 +9,7 @@ package agent
 // a linkStatsFunc and a PacketSource, faked in tests and implemented for real in
 // scaletozero_linux.go.
 //
-// UNVALIDATED: the real PacketSource (AF_PACKET on the overlay) has NOT been
-// confirmed to observe the first frame destined to a TAP-less (suspended) VM.
-// The first cluster spike (Phase 1 of the wake-on-traffic plan) must validate
-// hook placement. The PacketSource interface exists precisely so the hook can be
-// swapped to tc-BPF later without touching any of the logic below.
+// A captured IPv4 destination is a wake hint. The packet itself is not buffered.
 
 import (
 	"context"
@@ -65,51 +61,64 @@ func newWakeRegistry(bufSize int) *wakeRegistry {
 	}
 }
 
-// register marks vm as suspended and awaiting a wake packet at ip.
+func wakeEligible(vm *impdevv1alpha1.ImpVM, node string) bool {
+	return vm.Spec.NodeName == node && vm.DeletionTimestamp.IsZero() &&
+		vm.Spec.DesiredState == impdevv1alpha1.VMDesiredStateScaleToZero &&
+		vm.Status.Phase == impdevv1alpha1.VMPhaseSuspended && vm.Status.IP != ""
+}
+
+// syncVM derives wake eligibility from observed state, including after a restart.
+func (w *wakeRegistry) syncVM(vm *impdevv1alpha1.ImpVM, node string) {
+	if !wakeEligible(vm, node) {
+		w.clear(client.ObjectKeyFromObject(vm))
+		return
+	}
+	w.register(vm.Status.IP, vm)
+}
+
+// Repeated reconciliation of the same suspension must preserve an observed hit.
 func (w *wakeRegistry) register(ip string, vm client.Object) {
-	key := client.ObjectKeyFromObject(vm)
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	// Drop any stale IP mapping for this VM before recording the new one.
-	if old, ok := w.ipByKey[key]; ok {
-		delete(w.keyByIP, old)
+	w.registerLocked(ip, vm)
+}
+
+func (w *wakeRegistry) registerLocked(ip string, vm client.Object) {
+	key := client.ObjectKeyFromObject(vm)
+	if old := w.objByKey[key]; old != nil && old.GetUID() == vm.GetUID() && w.ipByKey[key] == ip {
+		return
+	}
+	w.clearLocked(key)
+	if previous, ok := w.keyByIP[ip]; ok {
+		w.clearLocked(previous)
 	}
 	w.keyByIP[ip] = key
 	w.ipByKey[key] = ip
 	w.objByKey[key] = vm
-	logf.Log.Info("wake registry: VM registered for wake-on-traffic", "vm", key, "ip", ip)
 }
 
-// onDstIP is the PacketSource callback: a frame arrived for ip. If ip belongs to
-// a registered VM not already signalled, enqueue a reconcile for it. The
-// signalled flag is set only when the event is actually enqueued, so a full
-// channel never silently loses a wake — the next packet retries.
-//
-// Diagnostic logging: this is the one hop the AF_PACKET PacketSource is
-// UNVALIDATED to reach (see scaletozero_linux.go), so every branch here is
-// logged at Info to make a validation run's outcome legible from cluster logs
-// without needing a debugger. Not gated behind a verbosity flag because a
-// suspended VM should see near-zero unmatched traffic — only VMs actually
-// awaiting wake generate log volume here.
-func (w *wakeRegistry) onDstIP(ip string) {
+// The packet source is a single producer. Backpressure it without holding the
+// registry lock, so a one-off hit survives a full channel and shutdown can exit.
+func (w *wakeRegistry) onDstIP(ctx context.Context, ip string) {
 	w.mu.Lock()
-	defer w.mu.Unlock()
 	key, ok := w.keyByIP[ip]
-	if !ok {
-		return
-	}
-	if w.signalled[key] {
-		logf.Log.V(1).Info("wake registry: frame matched an already-signalled VM", "vm", key, "ip", ip)
+	if !ok || w.signalled[key] {
+		w.mu.Unlock()
 		return
 	}
 	obj := w.objByKey[key]
+	w.signalled[key] = true
+	w.mu.Unlock()
+
 	select {
 	case w.events <- event.GenericEvent{Object: obj}:
-		w.signalled[key] = true
-		logf.Log.Info("wake registry: frame matched, wake reconcile enqueued", "vm", key, "ip", ip)
-	default:
-		// Channel full; leave unsignalled so a later packet retries.
-		logf.Log.Info("wake registry: frame matched but event channel full, will retry", "vm", key, "ip", ip)
+		logf.FromContext(ctx).V(1).Info("Queued wake for suspended VM", "vm", key)
+	case <-ctx.Done():
+		w.mu.Lock()
+		if w.objByKey[key] == obj {
+			delete(w.signalled, key)
+		}
+		w.mu.Unlock()
 	}
 }
 
@@ -124,6 +133,10 @@ func (w *wakeRegistry) pending(key types.NamespacedName) bool {
 func (w *wakeRegistry) clear(key types.NamespacedName) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.clearLocked(key)
+}
+
+func (w *wakeRegistry) clearLocked(key types.NamespacedName) {
 	if ip, ok := w.ipByKey[key]; ok {
 		delete(w.keyByIP, ip)
 	}

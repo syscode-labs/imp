@@ -96,7 +96,14 @@ func (r *ImpVMReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 
 	vm := &impdevv1alpha1.ImpVM{}
 	if err = r.Get(ctx, req.NamespacedName, vm); err != nil {
+		if r.SZ != nil && apierrors.IsNotFound(err) {
+			r.SZ.reg.clear(req.NamespacedName)
+			r.SZ.resetIdle(req.NamespacedName)
+		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	if r.SZ != nil {
+		r.SZ.reg.syncVM(vm, r.NodeName)
 	}
 
 	// Filter: only reconcile VMs assigned to this node.
@@ -636,7 +643,7 @@ func (r *ImpVMReconciler) handleSuspending(ctx context.Context, vm *impdevv1alph
 	// ScaleToZero: register the VM's IP so the activator wakes it on the first
 	// inbound packet. Reset any idle sample so a fresh window applies on resume.
 	if vm.Spec.DesiredState == impdevv1alpha1.VMDesiredStateScaleToZero && r.SZ != nil && vm.Status.IP != "" {
-		r.SZ.reg.register(vm.Status.IP, vm)
+		r.SZ.reg.syncVM(vm, r.NodeName)
 		r.SZ.resetIdle(client.ObjectKeyFromObject(vm))
 	}
 
@@ -829,7 +836,7 @@ func (r *ImpVMReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.SZ != nil {
 		b = b.WatchesRawSource(source.Channel(r.SZ.reg.events, &handler.EnqueueRequestForObject{}))
 		if r.SZ.src != nil {
-			if err := mgr.Add(&activator{src: r.SZ.src, reg: r.SZ.reg}); err != nil {
+			if err := mgr.Add(&activator{src: r.SZ.src, reg: r.SZ.reg, reader: mgr.GetCache(), node: r.NodeName}); err != nil {
 				return err
 			}
 		}

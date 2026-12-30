@@ -10,8 +10,10 @@ import (
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
+	impdevv1alpha1 "github.com/syscode-labs/imp/api/v1alpha1"
 	"github.com/syscode-labs/imp/internal/runtimeapi"
 )
 
@@ -26,12 +28,55 @@ func (s *ScaleToZero) resetIdle(key types.NamespacedName) {
 // activator runs the packet source, feeding matches into the wake registry. It
 // runs on every node (no leader election) since each agent owns its own VMs.
 type activator struct {
-	src PacketSource
-	reg *wakeRegistry
+	src    PacketSource
+	reg    *wakeRegistry
+	reader client.Reader
+	node   string
 }
 
 func (a *activator) Start(ctx context.Context) error {
-	return a.src.Run(ctx, a.reg.onDstIP)
+	for ctx.Err() == nil {
+		err := a.rebuild(ctx)
+		if err == nil {
+			err = a.src.Run(ctx, func(ip string) { a.reg.onDstIP(ctx, ip) })
+		}
+		if err == nil || ctx.Err() != nil {
+			return nil
+		}
+		logf.FromContext(ctx).Error(err, "Failed to receive wake events, retrying")
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(time.Second):
+		}
+	}
+	return nil
+}
+
+// Read the local manager cache before consuming any traffic on startup or
+// reconnect. Serialize the snapshot with reconciles and preserve pending hits
+// only for unchanged registrations.
+func (a *activator) rebuild(ctx context.Context) error {
+	a.reg.mu.Lock()
+	defer a.reg.mu.Unlock()
+	var list impdevv1alpha1.ImpVMList
+	if err := a.reader.List(ctx, &list); err != nil {
+		return err
+	}
+	active := make(map[types.NamespacedName]bool)
+	for i := range list.Items {
+		vm := &list.Items[i]
+		if wakeEligible(vm, a.node) {
+			active[client.ObjectKeyFromObject(vm)] = true
+			a.reg.registerLocked(vm.Status.IP, vm.DeepCopy())
+		}
+	}
+	for key := range a.reg.ipByKey {
+		if !active[key] {
+			a.reg.clearLocked(key)
+		}
+	}
+	return nil
 }
 
 // NeedLeaderElection marks the activator as a per-node runnable.
@@ -91,11 +136,7 @@ func (afpacketSource) Run(ctx context.Context, onDstIP func(string)) error {
 		_ = unix.Close(fd)
 	}()
 
-	// Diagnostic-only liveness counter (see scaletozero.go: this hook is
-	// UNVALIDATED). Proves whether the socket sees ANY IPv4 traffic at all,
-	// independent of whether it matches a registered wake IP — onDstIP() only
-	// logs on a match, so a validation run with zero matches is otherwise
-	// indistinguishable from a socket that receives nothing.
+	// Distinguish an idle capture socket from traffic without any matching VMs.
 	var frameCount uint64
 	lastLog := time.Now()
 
@@ -134,54 +175,35 @@ func NewLinuxScaleToZero(bufSize int, interval time.Duration) *ScaleToZero {
 	return newScaleToZero(netlinkLinkStats, afpacketSource{}, interval, bufSize)
 }
 
-// NewLinuxScaleToZeroWithRuntime wires TAP statistics AND wake-on-traffic
-// packet capture through the node runtime, which owns the host network
-// namespace where the impbr-* bridges and VM TAPs live. The agent's own
-// namespace cannot observe bridged overlay traffic: an AF_PACKET socket opened
-// inside the agent pod only ever sees pod-side frames (loopback, pod veths,
-// Service IPs), never the overlay frames a suspended VM needs to be woken by
-// (validated by the nightly datapath E2E failure streak starting 2026-08-29,
-// where framesSeen incremented but lastDstIP was always pod traffic). The
-// activator polls the runtime at interval/2 so a wake frame registers well
-// inside a 2-minute resume window.
+// NewLinuxScaleToZeroWithRuntime uses the host network namespace for both TAP
+// counters and incoming traffic. The idle sample interval does not drive wake.
 func NewLinuxScaleToZeroWithRuntime(client *runtimeapi.Client, bufSize int, interval time.Duration) *ScaleToZero {
-	poll := interval / 2
-	if poll <= 0 {
-		poll = time.Second
-	}
 	return newScaleToZero(func(iface string) (uint64, error) {
 		return client.LinkStats(context.Background(), iface)
-	}, runtimeWakeSource{client: client, poll: poll}, interval, bufSize)
+	}, runtimeWakeSource{client: client}, interval, bufSize)
 }
 
-// runtimeWakeSource polls the node runtime for destination IPs observed on the
-// host since the previous poll and feeds each to the wake registry.
-type runtimeWakeSource struct {
-	client *runtimeapi.Client
-	poll   time.Duration
-}
+// The runtime holds one request open until traffic arrives or the idle wait
+// expires. A short delay batches busy hosts and prevents spinning against old
+// runtimes that return empty results immediately.
+type runtimeWakeSource struct{ client *runtimeapi.Client }
 
 func (r runtimeWakeSource) Run(ctx context.Context, onDstIP func(string)) error {
-	logf.Log.Info("runtime wake source: polling host wake hits via runtime RPC",
-		"pollInterval", r.poll.String())
-	ticker := time.NewTicker(r.poll)
-	defer ticker.Stop()
 	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-ticker.C:
-		}
 		ips, err := r.client.WakeHits(ctx)
+		if ctx.Err() != nil {
+			return nil
+		}
 		if err != nil {
-			if ctx.Err() != nil {
-				return nil
-			}
-			logf.Log.Error(err, "runtime wake source: poll failed; retrying next interval")
-			continue
+			return err
 		}
 		for _, ip := range ips {
 			onDstIP(ip)
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(50 * time.Millisecond):
 		}
 	}
 }

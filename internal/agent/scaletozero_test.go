@@ -1,7 +1,9 @@
 package agent
 
 import (
+	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -20,7 +22,7 @@ func TestWakeRegistry_MatchAndDedup(t *testing.T) {
 	key := client.ObjectKeyFromObject(vm)
 	reg.register("10.0.0.5", vm)
 
-	reg.onDstIP("10.0.0.5")
+	reg.onDstIP(t.Context(), "10.0.0.5")
 	select {
 	case ev := <-reg.events:
 		if ev.Object.GetName() != "web" {
@@ -34,7 +36,7 @@ func TestWakeRegistry_MatchAndDedup(t *testing.T) {
 	}
 
 	// Second packet for the same VM must not enqueue a duplicate.
-	reg.onDstIP("10.0.0.5")
+	reg.onDstIP(t.Context(), "10.0.0.5")
 	select {
 	case <-reg.events:
 		t.Fatal("expected dedup, got a second event")
@@ -45,7 +47,7 @@ func TestWakeRegistry_MatchAndDedup(t *testing.T) {
 func TestWakeRegistry_UnknownIP(t *testing.T) {
 	reg := newWakeRegistry(8)
 	reg.register("10.0.0.5", sztVM("ns", "web"))
-	reg.onDstIP("10.0.0.9") // not registered
+	reg.onDstIP(t.Context(), "10.0.0.9") // not registered
 	select {
 	case <-reg.events:
 		t.Fatal("unexpected event for unregistered IP")
@@ -58,7 +60,7 @@ func TestWakeRegistry_Clear(t *testing.T) {
 	vm := sztVM("ns", "web")
 	key := client.ObjectKeyFromObject(vm)
 	reg.register("10.0.0.5", vm)
-	reg.onDstIP("10.0.0.5")
+	reg.onDstIP(t.Context(), "10.0.0.5")
 	<-reg.events
 
 	reg.clear(key)
@@ -66,7 +68,7 @@ func TestWakeRegistry_Clear(t *testing.T) {
 		t.Fatal("pending should be false after clear")
 	}
 	// IP mapping is gone: a later packet must not wake.
-	reg.onDstIP("10.0.0.5")
+	reg.onDstIP(t.Context(), "10.0.0.5")
 	select {
 	case <-reg.events:
 		t.Fatal("cleared IP should not wake")
@@ -74,24 +76,108 @@ func TestWakeRegistry_Clear(t *testing.T) {
 	}
 }
 
-// A full channel must not lose a wake: signalled stays false so the next packet
-// retries once there is room.
-func TestWakeRegistry_FullChannelRetries(t *testing.T) {
-	reg := newWakeRegistry(1)
-	a, b := sztVM("ns", "a"), sztVM("ns", "b")
-	reg.register("10.0.0.1", a)
-	reg.register("10.0.0.2", b)
+func TestWakeRegistry_FullChannelPreservesSingleHit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reg := newWakeRegistry(1)
+		a, b := sztVM("ns", "a"), sztVM("ns", "b")
+		reg.register("ip-a", a)
+		reg.register("ip-b", b)
+		reg.onDstIP(t.Context(), "ip-a")
+		go reg.onDstIP(t.Context(), "ip-b")
+		synctest.Wait()
+		<-reg.events
+		synctest.Wait()
+		select {
+		case ev := <-reg.events:
+			if ev.Object.GetName() != "b" || !reg.pending(client.ObjectKeyFromObject(b)) {
+				t.Fatal("wrong VM signalled after backpressure")
+			}
+		default:
+			t.Fatal("single hit lost when queue filled")
+		}
+	})
+}
 
-	reg.onDstIP("10.0.0.1") // fills the buffer of 1
-	reg.onDstIP("10.0.0.2") // channel full → dropped, not signalled
-	if reg.pending(client.ObjectKeyFromObject(b)) {
-		t.Fatal("b must not be signalled while channel is full")
+func TestWakeRegistry_ShutdownUnblocksFullQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, stop := context.WithCancel(t.Context())
+		reg := newWakeRegistry(1)
+		a, b := sztVM("ns", "a"), sztVM("ns", "b")
+		reg.register("a", a)
+		reg.register("b", b)
+		reg.onDstIP(ctx, "a")
+		done := make(chan struct{})
+		go func() {
+			reg.onDstIP(ctx, "b")
+			close(done)
+		}()
+		synctest.Wait()
+		stop()
+		<-done
+		if reg.pending(client.ObjectKeyFromObject(b)) {
+			t.Fatal("canceled notification left pending")
+		}
+	})
+}
+
+func TestWakeRegistry_ReconcileEligibility(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*impdevv1alpha1.ImpVM)
+	}{
+		{"manual", func(vm *impdevv1alpha1.ImpVM) { vm.Spec.DesiredState = impdevv1alpha1.VMDesiredStateSuspended }},
+		{"moved", func(vm *impdevv1alpha1.ImpVM) { vm.Spec.NodeName = "other" }},
+		{"deleted", func(vm *impdevv1alpha1.ImpVM) { now := metav1.Now(); vm.DeletionTimestamp = &now }},
+		{"running", func(vm *impdevv1alpha1.ImpVM) { vm.Status.Phase = impdevv1alpha1.VMPhaseRunning }},
+		{"address removed", func(vm *impdevv1alpha1.ImpVM) { vm.Status.IP = "" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := newWakeRegistry(2)
+			vm := sztVM("ns", "target")
+			vm.Spec.NodeName = "here"
+			vm.Spec.DesiredState = impdevv1alpha1.VMDesiredStateScaleToZero
+			vm.Status.IP = "target-ip"
+			vm.Status.Phase = impdevv1alpha1.VMPhaseSuspended
+			key := client.ObjectKeyFromObject(vm)
+			reg.syncVM(vm, "here")
+			reg.onDstIP(t.Context(), vm.Status.IP)
+			reg.syncVM(vm.DeepCopy(), "here")
+			if !reg.pending(key) {
+				t.Fatal("repeated reconcile lost the hit")
+			}
+			tc.change(vm)
+			reg.syncVM(vm, "here")
+			reg.onDstIP(t.Context(), "target-ip")
+			if reg.pending(key) || len(reg.events) != 1 {
+				t.Fatal("stale mapping after eligibility changed")
+			}
+		})
 	}
+}
 
-	<-reg.events            // drain a's event
-	reg.onDstIP("10.0.0.2") // retry now succeeds
-	if !reg.pending(client.ObjectKeyFromObject(b)) {
-		t.Fatal("b should be signalled after retry")
+func TestWakeRegistry_ReplacementDoesNotInheritHit(t *testing.T) {
+	reg := newWakeRegistry(2)
+	vm := sztVM("ns", "vm")
+	vm.UID = "old"
+	reg.register("same-ip", vm)
+	reg.onDstIP(t.Context(), "same-ip")
+	next := vm.DeepCopy()
+	next.UID = "new"
+	reg.register("same-ip", next)
+	if reg.pending(client.ObjectKeyFromObject(next)) {
+		t.Fatal("replacement inherited a stale wake")
+	}
+}
+
+func TestWakeRegistry_ReassignedIPSurvivesOldCleanup(t *testing.T) {
+	reg := newWakeRegistry(2)
+	old, next := sztVM("ns", "old"), sztVM("ns", "next")
+	reg.register("shared", old)
+	reg.register("shared", next)
+	reg.clear(client.ObjectKeyFromObject(old))
+	reg.onDstIP(t.Context(), "shared")
+	if !reg.pending(client.ObjectKeyFromObject(next)) {
+		t.Fatal("old cleanup removed replacement mapping")
 	}
 }
 
@@ -101,13 +187,13 @@ func TestWakeRegistry_ReregisterDropsOldIP(t *testing.T) {
 	reg.register("10.0.0.5", vm)
 	reg.register("10.0.0.6", vm) // VM came back with a new IP
 
-	reg.onDstIP("10.0.0.5") // stale IP must not wake
+	reg.onDstIP(t.Context(), "10.0.0.5") // stale IP must not wake
 	select {
 	case <-reg.events:
 		t.Fatal("stale IP should have been dropped on re-register")
 	default:
 	}
-	reg.onDstIP("10.0.0.6")
+	reg.onDstIP(t.Context(), "10.0.0.6")
 	if !reg.pending(client.ObjectKeyFromObject(vm)) {
 		t.Fatal("new IP should wake")
 	}
@@ -166,13 +252,13 @@ func TestIdleTimeoutOrDefault(t *testing.T) {
 
 // Run with -race: concurrent activator (onDstIP) vs reconcile (register/clear/pending).
 func TestWakeRegistry_ConcurrentAccess(t *testing.T) {
-	reg := newWakeRegistry(1024)
+	reg := newWakeRegistry(2000) // Room for every hit even if the goroutines alternate.
 	vm := sztVM("ns", "web")
 	key := client.ObjectKeyFromObject(vm)
 	done := make(chan struct{})
 	go func() {
 		for i := 0; i < 2000; i++ {
-			reg.onDstIP("10.0.0.5")
+			reg.onDstIP(t.Context(), "10.0.0.5")
 		}
 		close(done)
 	}()
