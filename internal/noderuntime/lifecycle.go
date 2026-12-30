@@ -10,6 +10,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	imp "github.com/syscode-labs/imp/api/v1alpha1"
+	"github.com/syscode-labs/imp/internal/runtimeapi"
 )
 
 // Socket names are scoped to namespace/name. A replacement UID cannot
@@ -100,21 +101,32 @@ func (b *Backend) start(ctx context.Context, vm *imp.ImpVM) (pid int64, err erro
 		}
 	}
 	pid, err = b.Driver.Start(ctx, vm)
-	if err != nil {
-		return 0, err
-	}
 	if vm.Status.SuspendSnapshotPath != "" {
-		// Keep the lifecycle claim through cleanup. A failed handoff must
-		// not leave an untracked live VMM that a retry would duplicate.
+		// Keep the lifecycle claim until we know whether a failed attempt left
+		// anything running. The caller may release capacity only on confirmation.
+		launched := pid
 		defer func() {
-			if err != nil {
-				cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
-				defer cancel()
+			if err == nil {
+				return
+			}
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			defer cancel()
+			if launched > 0 {
 				if stopErr := b.Driver.Stop(cleanup, vm); stopErr != nil {
 					err = errors.Join(err, fmt.Errorf("stop incomplete restore: %w", stopErr))
+					return
+				}
+				if b.Driver.IsAlive(launched) {
+					return
 				}
 			}
+			if active, checkErr := b.restoredPID(cleanup, vm); active == 0 && checkErr == nil {
+				err = &runtimeapi.StoppedRestoreError{Cause: err}
+			}
 		}()
+	}
+	if err != nil {
+		return 0, err
 	}
 	state, err := b.Driver.Inspect(ctx, vm)
 	if err != nil {
