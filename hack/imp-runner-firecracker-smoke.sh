@@ -198,6 +198,8 @@ with open(config, 'w', encoding='utf-8') as out:
         'boot-source': {'kernel_image_path': kernel, 'boot_args': f'console=ttyS0 reboot=k panic=1 pci=off ip={guest}::{host}:255.255.255.0::eth0:off'},
         'drives': [{'drive_id': 'rootfs', 'path_on_host': rootfs, 'is_root_device': True, 'is_read_only': False}],
         'network-interfaces': [{'iface_id': 'eth0', 'guest_mac': '06:00:AC:10:00:02', 'host_dev_name': tap}],
+        # Git HTTPS can block in getrandom before the guest has collected entropy.
+        'entropy': {},
         'machine-config': {'vcpu_count': 2, 'mem_size_mib': 1024, 'smt': False},
     }, out)
 PY

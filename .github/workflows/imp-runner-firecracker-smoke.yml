@@ -65,9 +65,9 @@ jobs:
           tar -xzf /tmp/firecracker.tgz -C /tmp
           echo "FIRECRACKER_BIN=/tmp/release-${FIRECRACKER_VERSION}-x86_64/firecracker-${FIRECRACKER_VERSION}-x86_64" >> "$GITHUB_ENV"
           curl --fail --silent --show-error --location \
-            "https://s3.amazonaws.com/spec.ccfc.min/img/quickstart_guide/x86_64/kernels/vmlinux.bin" \
+            "https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/x86_64/vmlinux-6.1.155" \
             --output /tmp/vmlinux.bin
-          echo 'ea5e7d5cf494a8c4ba043259812fc018b44880d70bcbbfc4d57d2760631b1cd6  /tmp/vmlinux.bin' | sha256sum -c -
+          echo 'e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2  /tmp/vmlinux.bin' | sha256sum -c -
           echo "FIRECRACKER_KERNEL=/tmp/vmlinux.bin" >> "$GITHUB_ENV"
 
       - name: Compose rootfs and boot guest smoke
