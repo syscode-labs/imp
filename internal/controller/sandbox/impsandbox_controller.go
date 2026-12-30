@@ -243,13 +243,17 @@ func (r *ImpSandboxReconciler) ensureSessionSecret(ctx context.Context, sb *sand
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	before := sec.DeepCopy()
 	sec.Type = corev1.SecretTypeOpaque
-	sec.Data = map[string][]byte{"token": []byte(token)}
+	if sec.Data == nil {
+		sec.Data = make(map[string][]byte)
+	}
+	sec.Data["token"] = []byte(token)
 	if create {
 		err = r.Create(ctx, sec)
 	} else {
-		err = r.Patch(ctx, sec, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
+		// The chart grants update. Keep the resource version read above so
+		// the API rejects concurrent writes or a replacement Secret.
+		err = r.Update(ctx, sec)
 	}
 	if err != nil {
 		return ctrl.Result{}, err

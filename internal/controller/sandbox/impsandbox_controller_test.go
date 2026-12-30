@@ -416,11 +416,25 @@ func TestSessionSecret_rotatesOnKeyChange(t *testing.T) {
 	assert.True(t, sandboxgateway.Verify(f.r.SessionHMACKey, string(sb.UID), sb.Namespace, sb.Name, string(sec.Data["token"])))
 }
 
+// The chart allows Secret updates but does not grant patch on Secrets.
+type sessionChartClient struct {
+	client.Client
+	t *testing.T
+}
+
+func (c sessionChartClient) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+	if _, ok := obj.(*corev1.Secret); ok {
+		c.t.Fatal("the installed sandbox controller cannot patch Secrets")
+	}
+	return c.Client.Patch(ctx, obj, patch, opts...)
+}
+
 func TestSessionSecret_refreshesBeforeExpiry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		sb := newTestSandbox()
 		sb.UID = "test-uid"
 		f := newFixture(t, sb)
+		f.r.Client = sessionChartClient{Client: f.r.Client, t: t}
 		f.r.SessionHMACKey = []byte("controller-fixture")
 		ctx := t.Context()
 		reconcile := func() (ctrl.Result, *corev1.Secret) {
@@ -440,9 +454,12 @@ func TestSessionSecret_refreshesBeforeExpiry(t *testing.T) {
 		res, unchanged := reconcile()
 		require.Equal(t, first.ResourceVersion, unchanged.ResourceVersion, "early reconcile rewrote session")
 		require.Equal(t, 7*time.Minute, res.RequeueAfter, "reconcile must preserve renewal deadline")
+		unchanged.Data["extra"] = []byte("preserve")
+		require.NoError(t, f.r.Update(ctx, unchanged))
 		time.Sleep(res.RequeueAfter)
 		_, next := reconcile()
-		require.NotEqual(t, first.ResourceVersion, next.ResourceVersion)
+		require.NotEqual(t, unchanged.ResourceVersion, next.ResourceVersion)
+		require.Equal(t, unchanged.Data["extra"], next.Data["extra"])
 		require.True(t, valid(first), "old bearer must survive the handover until its deadline")
 		require.True(t, valid(next))
 		time.Sleep(5 * time.Minute)
