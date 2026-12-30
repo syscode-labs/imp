@@ -111,6 +111,7 @@ spec:
 			Expect(err).NotTo(HaveOccurred())
 			Expect(strings.TrimSpace(current)).To(Equal("kind-imp-e2e"))
 			Expect(nodeName).To(Equal("imp-e2e-control-plane"))
+			createWakeProfile()
 		}
 		By("creating the always-on pinger VM")
 		pingerManifest := fmt.Sprintf(`

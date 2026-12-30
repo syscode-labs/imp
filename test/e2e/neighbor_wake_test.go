@@ -57,7 +57,7 @@ func verifyNeighborWake(target, ip, warm, senderManifest string, restartAgent fu
 	}
 	markSender(warm)
 	code, out, err := execInVM(target, "/bin/sh", "-ec", `mkdir -p /run/imp-wake
-for name in ready warm cold burst-a burst-b; do
+for name in ready warm cold burst-a burst-b limited; do
   cat /proc/sys/kernel/random/boot_id > "/run/imp-wake/$name"
 done
 cat > /run/imp-wake/nginx.conf <<'CONF'
@@ -183,6 +183,85 @@ CONF
 		Expect(hits).To(Equal(1), route)
 	}
 	GinkgoWriter.Println("Reconnected callers reached original boot, one application log entry per route")
+
+	phase("Suspended")
+	By("holding a fourth wake while both running callers occupy all available slots")
+	limitedWake(target, warm, boot, request)
+	phase("Running")
+	Expect(readBoot(target)).To(Equal(boot))
+	code, out, err = execInVM(target, "/bin/cat", "/run/imp-wake/access")
+	Expect(err).NotTo(HaveOccurred())
+	Expect(code).To(BeZero(), out)
+	hits := 0
+	for _, route := range strings.Fields(out) {
+		if route == "/limited" {
+			hits++
+		}
+	}
+	Expect(hits).To(Equal(1))
+	GinkgoWriter.Println("Capacity released, original guest served the queued route once")
+}
+
+// Only called after verifying the disposable Kind context and node.
+// Create fails if a profile already exists. Never adopt an existing profile.
+func createWakeProfile() {
+	cmd := exec.Command("kubectl", "--context", "kind-imp-e2e", "create", "-f", "-")
+	cmd.Stdin = strings.NewReader(`
+apiVersion: imp.dev/v1alpha1
+kind: ClusterImpNodeProfile
+metadata:
+  name: imp-e2e-control-plane
+spec:
+  maxImpVMs: 3
+  vcpuCapacity: 3
+  memoryMiB: 2048
+`)
+	_, err := utils.Run(cmd)
+	Expect(err).NotTo(HaveOccurred())
+	DeferCleanup(func() {
+		_, err := utils.Run(exec.Command("kubectl", "--context", "kind-imp-e2e", "delete",
+			"clusterimpnodeprofile", "imp-e2e-control-plane", "--timeout=30s"))
+		Expect(err).NotTo(HaveOccurred())
+	})
+}
+
+func limitedWake(target, warm, boot string, request func(string, string) (int32, string, error)) {
+	setLimit := func(patch string) {
+		_, err := utils.Run(exec.Command("kubectl", "--context", "kind-imp-e2e", "patch",
+			"clusterimpnodeprofile", "imp-e2e-control-plane", "--type=merge", "-p", patch))
+		Expect(err).NotTo(HaveOccurred())
+	}
+	setLimit(`{"spec":{"maxImpVMs":2}}`)
+	type result struct {
+		code int32
+		out  string
+		err  error
+	}
+	start := time.Now()
+	response := make(chan result, 1)
+	go func() {
+		code, out, err := request(warm, "limited")
+		response <- result{code, out, err}
+	}()
+	queued := func(g Gomega) {
+		out, err := utils.Run(exec.Command("kubectl", "--context", "kind-imp-e2e", "get", "impvm", target,
+			"-n", "default", "-o", `jsonpath={.status.phase}/{.status.resumeRequest.nodeName}/{.status.runtimePID}`))
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(strings.TrimSpace(out)).To(Equal("Suspended/imp-e2e-control-plane/"))
+		g.Expect(response).To(BeEmpty())
+	}
+	Eventually(queued, "5s", "200ms").Should(Succeed())
+	Consistently(queued, "2300ms", "250ms").Should(Succeed())
+	GinkgoWriter.Println("Capacity full, wake stayed suspended with a pending request and no reported PID")
+	setLimit(`{"spec":{"maxImpVMs":3}}`)
+	var reply result
+	Eventually(response, "20s").Should(Receive(&reply))
+	elapsed := time.Since(start)
+	GinkgoWriter.Printf("Limited wake HTTP exit=%d transportOK=%t markerOK=%t elapsed=%s\n", reply.code, reply.err == nil, strings.TrimSpace(reply.out) == boot, elapsed)
+	Expect(reply.err).NotTo(HaveOccurred())
+	Expect(reply.code).To(BeZero(), reply.out)
+	Expect(strings.TrimSpace(reply.out)).To(Equal(boot))
+	Expect(elapsed).To(BeNumerically("<", 20*time.Second))
 }
 
 // Limit fault injection to the disposable workflow's single node. The

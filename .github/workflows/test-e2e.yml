@@ -8,7 +8,7 @@ on:
         type: boolean
         default: false
       wake_review:
-        description: Test guest wake, disk ownership and agent recovery with pinned reviews on a disposable node
+        description: Test guest wake, agent recovery and capacity admission with pinned reviews on a disposable node
         type: boolean
         default: false
 
@@ -30,14 +30,16 @@ jobs:
           wake=4e09d0b4654e9fcc643424dcafb3f03d37cce731
           lease=d7bb9a97085ff1dae453caf77f532dcd32ff5a84
           disk=5be9df2950039cf52ba0cc0553ea040b56abb892
-          resume=3a385619a708aa238be05f2fed6af00903b81653
-          git fetch --no-tags --depth=1 origin "$base" "$wake" "$lease" "$disk" "$resume"
+          resume=efb69ffa82963a4b4ea4aaef18c7b9fdeac16dd6
+          capacity=c828a488d09e4ec18d8b17019aac7291d946a795
+          git fetch --no-tags --depth=1 origin "$base" "$wake" "$lease" "$disk" "$resume" "$capacity"
           git diff --binary "$base" "$wake" -- internal/agent internal/noderuntime internal/runtimeapi | git apply --whitespace=error -
           git diff --binary "$base" "$lease" -- internal/agent | git apply --whitespace=error -
           git diff --binary -U1 "$base" "$disk" -- internal/agent | git apply --whitespace=error -
           git diff --binary -U1 "$base" "$resume" -- internal/noderuntime internal/runtimeapi | git apply --whitespace=error -
+          git diff --binary -U1 "$base" "$capacity" -- api/v1alpha1 config/crd/bases charts/imp-crds cmd/operator internal/agent internal/controller | git apply --whitespace=error -
           git diff --check
-          echo "Disposable guest test combines $GITHUB_SHA with wake $wake, address ownership $lease, disk $disk and resume $resume"
+          echo "Disposable guest test combines $GITHUB_SHA with wake $wake, address ownership $lease, disk $disk, resume $resume and capacity $capacity"
 
       - name: Setup Go
         uses: actions/setup-go@v7
