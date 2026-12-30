@@ -251,12 +251,15 @@ func limitedWake(target, warm, boot string, request func(string, string) (int32,
 		g.Expect(response).To(BeEmpty())
 	}
 	Eventually(queued, "5s", "200ms").Should(Succeed())
+	firstObserved := time.Since(start)
 	Consistently(queued, "2300ms", "250ms").Should(Succeed())
 	GinkgoWriter.Println("Capacity full, wake stayed suspended with a pending request and no reported PID")
 	setLimit(`{"spec":{"maxImpVMs":3}}`)
+	reopened := time.Since(start)
 	var reply result
 	Eventually(response, "20s").Should(Receive(&reply))
 	elapsed := time.Since(start)
+	GinkgoWriter.Printf("Client observations since request launch: queue=%s slotUpdateAck=%s response=%s\n", firstObserved, reopened, elapsed)
 	GinkgoWriter.Printf("Limited wake HTTP exit=%d transportOK=%t markerOK=%t elapsed=%s\n", reply.code, reply.err == nil, strings.TrimSpace(reply.out) == boot, elapsed)
 	Expect(reply.err).NotTo(HaveOccurred())
 	Expect(reply.code).To(BeZero(), reply.out)

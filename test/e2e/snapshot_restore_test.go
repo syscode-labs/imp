@@ -110,6 +110,13 @@ sync`)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(strings.TrimSpace(contextName)).To(Equal("kind-imp-e2e"))
 		Expect(node).To(Equal("imp-e2e-control-plane"))
+		checkAdmission := os.Getenv("IMP_E2E_WAKE_REVIEW") == "true"
+		if checkAdmission {
+			createWakeProfile()
+			_, err := utils.Run(exec.Command("kubectl", "--context", "kind-imp-e2e", "patch",
+				"clusterimpnodeprofile", node, "--type=merge", "-p", `{"spec":{"maxImpVMs":1}}`))
+			Expect(err).NotTo(HaveOccurred())
+		}
 		By("updating both markers to distinguish the second suspend image")
 		code, out, err = execInVM(name, "/bin/sh", "-ec", `echo "$(cat /proc/sys/kernel/random/boot_id)-second" > /run/imp-restore
 cp /run/imp-restore /imp-restore
@@ -158,11 +165,72 @@ sync`)
 			}
 			return false
 		}, "45s", "1s").Should(BeTrue(), "missing memory image did not trigger a restore failure")
-		expectSaved("Resuming")
-		move(held, memory)
-		pending = false
+		if checkAdmission {
+			By("checking a rejected restore frees the only slot and retains a retry")
+			Eventually(func(g Gomega) {
+				out, err := utils.Run(exec.Command("kubectl", "--context", "kind-imp-e2e", "get", "impvm", name,
+					"-n", "default", "-o", "jsonpath={.status.phase} {.status.suspendSnapshotPath} {.status.resumeRequest.retryAfter}"))
+				g.Expect(err).NotTo(HaveOccurred())
+				fields := strings.Fields(out)
+				g.Expect(fields).To(HaveLen(3))
+				g.Expect(fields[:2]).To(Equal([]string{"Suspended", dir}))
+				g.Expect(fields[2]).To(MatchRegexp("^[0-9]{4}-"))
+			}, "15s", "250ms").Should(Succeed())
+			occupyReleasedSlot(name, func() {
+				move(held, memory)
+				pending = false
+			})
+		} else {
+			expectSaved("Resuming")
+			move(held, memory)
+			pending = false
+		}
 		By("waiting for the agent to retry without another desired state change")
 		verify(boot + "-second")
 		GinkgoWriter.Println("Recovered the original guest and second-generation markers after a rejected restore")
 	})
 })
+
+// Use a different VM UID and the same image. A successful retry must wait
+// until this guest has finished suspending and released the sole slot.
+func occupyReleasedSlot(original string, returnMemory func()) {
+	const other = "imp-e2e-restore-occupant"
+	const kindContext = "kind-imp-e2e"
+	create := exec.Command("kubectl", "--context", kindContext, "create", "-f", "-")
+	create.Stdin = strings.NewReader(fmt.Sprintf(`apiVersion: imp.dev/v1alpha1
+kind: ImpVM
+metadata:
+  name: %s
+  namespace: default
+spec:
+  classRef:
+    name: %s
+  image: docker.io/library/nginx:alpine
+`, other, original))
+	_, err := utils.Run(create)
+	Expect(err).NotTo(HaveOccurred())
+	DeferCleanup(func() {
+		_, err := utils.Run(exec.Command("kubectl", "--context", kindContext, "delete", "impvm", other, "-n", "default", "--timeout=90s"))
+		Expect(err).NotTo(HaveOccurred())
+	})
+	Eventually(func(g Gomega) {
+		phase, _ := vmPhaseAndIP(g, other)
+		g.Expect(phase).To(Equal("Running"))
+	}, "3m", "2s").Should(Succeed())
+	GinkgoWriter.Println("Confirmed failed restore freed the only slot for a different VM")
+	returnMemory()
+	Consistently(func(g Gomega) {
+		phase, _ := vmPhaseAndIP(g, original)
+		g.Expect(phase).To(Equal("Suspended"))
+		phase, _ = vmPhaseAndIP(g, other)
+		g.Expect(phase).To(Equal("Running"))
+	}, "8s", "500ms").Should(Succeed())
+	By("suspending the occupant to release the only slot")
+	_, err = utils.Run(exec.Command("kubectl", "--context", kindContext, "patch", "impvm", other, "-n", "default",
+		"--type=merge", "-p", `{"spec":{"desiredState":"Suspended"}}`))
+	Expect(err).NotTo(HaveOccurred())
+	Eventually(func(g Gomega) {
+		phase, _ := vmPhaseAndIP(g, other)
+		g.Expect(phase).To(Equal("Suspended"))
+	}, "2m", "2s").Should(Succeed())
+}

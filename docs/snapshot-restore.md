@@ -27,4 +27,6 @@ The optional `wake_review` input on the manual E2E workflow stages pinned wake, 
 
 The same checkout includes the pinned admission controller and CRD. The test creates a profile for three guests on the disposable node. After a fourth suspension it reduces the limit to the two running callers, sends one HTTP request and checks that the target stays suspended with a pending request and no reported PID for more than one scheduler retry interval. It restores the third slot and requires the original response, boot ID and exactly one entry for that route. The test does not overwrite an existing node profile.
 
+The pinned review also repeats the missing-memory test with a one-slot limit. A rejected start must return to `Suspended` with a retry time. A different VM must then be able to start. The test returns the memory file while that VM occupies the slot, checks the original guest stays suspended for eight seconds, then suspends the occupant. The original guest must recover its second set of memory and disk markers without another request.
+
 This measures a same-node primary IPv4 network. TCP can retransmit packets within a connection. A successful HTTP request does not imply delivery of the first packet, recovery of existing connections or availability through the sandbox gateway. A longer queue can exceed the client timeout.

@@ -31,13 +31,13 @@ jobs:
           lease=d7bb9a97085ff1dae453caf77f532dcd32ff5a84
           disk=5be9df2950039cf52ba0cc0553ea040b56abb892
           resume=efb69ffa82963a4b4ea4aaef18c7b9fdeac16dd6
-          capacity=c828a488d09e4ec18d8b17019aac7291d946a795
+          capacity=08487414859d75d4a947e70e94adb4134c8e64cb
           git fetch --no-tags --depth=1 origin "$base" "$wake" "$lease" "$disk" "$resume" "$capacity"
           git diff --binary "$base" "$wake" -- internal/agent internal/noderuntime internal/runtimeapi | git apply --whitespace=error -
           git diff --binary "$base" "$lease" -- internal/agent | git apply --whitespace=error -
           git diff --binary -U1 "$base" "$disk" -- internal/agent | git apply --whitespace=error -
           git diff --binary -U1 "$base" "$resume" -- internal/noderuntime internal/runtimeapi | git apply --whitespace=error -
-          git diff --binary -U1 "$base" "$capacity" -- api/v1alpha1 config/crd/bases charts/imp-crds cmd/operator internal/agent internal/controller | git apply --whitespace=error -
+          git diff --binary -U1 "$base" "$capacity" -- api/v1alpha1 config/crd/bases charts/imp-crds cmd/operator internal/agent internal/controller internal/webhook/v1alpha1 | git apply --whitespace=error -
           git diff --check
           echo "Disposable guest test combines $GITHUB_SHA with wake $wake, address ownership $lease, disk $disk, resume $resume and capacity $capacity"
 
@@ -82,17 +82,17 @@ jobs:
         run: make load-test-images KIND_CLUSTER=imp-e2e
 
       - name: Verify guest memory and disk continuity
-        if: inputs.restore_only
+        if: inputs.restore_only && !inputs.wake_review
         timeout-minutes: 35
         run: |
           set -euo pipefail
           IMP_E2E_REAL_AGENT=true IMP_E2E_RESTORE_RECOVERY=true go test -count=1 -tags e2e ./test/e2e/... -v -timeout 25m -ginkgo.v -ginkgo.label-filter="same-node-restore" -ginkgo.fail-on-empty
 
-      - name: Verify warm and cold application wake
+      - name: Verify restore failure recovery and application wake under load
         if: inputs.wake_review
         run: |
           set -euo pipefail
-          IMP_E2E_REAL_AGENT=true IMP_E2E_WAKE_REVIEW=true go test -count=1 -tags e2e ./test/e2e/... -v -timeout 20m -ginkgo.v -ginkgo.label-filter="datapath" -ginkgo.fail-on-empty
+          IMP_E2E_REAL_AGENT=true IMP_E2E_RESTORE_RECOVERY=true IMP_E2E_WAKE_REVIEW=true go test -count=1 -tags e2e ./test/e2e/... -v -timeout 25m -ginkgo.v -ginkgo.label-filter="same-node-restore || datapath" -ginkgo.fail-on-empty
 
       - name: Remove the restore cluster
         if: always()
