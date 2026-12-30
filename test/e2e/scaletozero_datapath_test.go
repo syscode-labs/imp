@@ -43,7 +43,7 @@ import (
 // Firecracker suspend/resume round-trips.
 //
 // The manual wake review also checks one HTTP request from each of two
-// real guests and verifies the boot marker after both restores.
+// real guests and concurrent calls after an agent restart.
 var _ = Describe("Imp ScaleToZero datapath", Label("datapath"), func() {
 	const (
 		networkName = "e2e-sz-datapath-net"
@@ -183,22 +183,13 @@ spec:
 		Expect(agentPod).NotTo(BeEmpty())
 
 		By("port-forwarding to the agent's guest-exec API")
-		pf := exec.Command("kubectl", "port-forward", "pod/"+agentPod, "19091:9091", "-n", namespace)
-		Expect(pf.Start()).To(Succeed())
-		DeferCleanup(func() {
-			if pf.Process != nil {
-				_ = pf.Process.Kill()
-				_ = pf.Wait()
-			}
-		})
-		Eventually(func(g Gomega) {
-			conn, dialErr := net.DialTimeout("tcp", "localhost:19091", 2*time.Second)
-			g.Expect(dialErr).NotTo(HaveOccurred())
-			_ = conn.Close()
-		}, "30s", "1s").Should(Succeed())
+		stopForward := forwardGuestAPI(agentPod)
 
 		if checkHTTP {
-			verifyNeighborWake(targetName, targetIP, pingerName, pingerManifest)
+			verifyNeighborWake(targetName, targetIP, pingerName, pingerManifest, func() {
+				stopForward()
+				replaceTestAgent(pingerNode, agentPod)
+			})
 			return
 		}
 		By("warming the pinger's ARP cache for the target before it suspends")
@@ -318,4 +309,23 @@ func agentPodOnNode(nodeName string) string {
 		return ""
 	}
 	return strings.TrimSpace(out)
+}
+
+func forwardGuestAPI(agentPod string) func() {
+	pf := exec.Command("kubectl", "port-forward", "pod/"+agentPod, "19091:9091", "-n", namespace)
+	Expect(pf.Start()).To(Succeed())
+	stop := func() {
+		if pf.ProcessState == nil && pf.Process != nil {
+			_ = pf.Process.Kill()
+			_ = pf.Wait()
+		}
+	}
+	DeferCleanup(stop)
+	Eventually(func(g Gomega) {
+		conn, dialErr := net.DialTimeout("tcp", "localhost:19091", 2*time.Second)
+		g.Expect(dialErr).NotTo(HaveOccurred())
+		_ = conn.Close()
+	}, "30s", "1s").Should(Succeed())
+
+	return stop
 }

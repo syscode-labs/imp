@@ -8,7 +8,7 @@ on:
         type: boolean
         default: false
       wake_review:
-        description: Test cold and warm guest HTTP wake with pinned wake and lease reviews in the test checkout
+        description: Test guest wake, disk ownership and agent recovery with pinned reviews on a disposable node
         type: boolean
         default: false
 
@@ -29,11 +29,15 @@ jobs:
           base=f5e1087fde93fe0a2ef1f90ef78c1331c1f756eb
           wake=4e09d0b4654e9fcc643424dcafb3f03d37cce731
           lease=d7bb9a97085ff1dae453caf77f532dcd32ff5a84
-          git fetch --no-tags --depth=1 origin "$base" "$wake" "$lease"
+          disk=5be9df2950039cf52ba0cc0553ea040b56abb892
+          resume=3a385619a708aa238be05f2fed6af00903b81653
+          git fetch --no-tags --depth=1 origin "$base" "$wake" "$lease" "$disk" "$resume"
           git diff --binary "$base" "$wake" -- internal/agent internal/noderuntime internal/runtimeapi | git apply --whitespace=error -
           git diff --binary "$base" "$lease" -- internal/agent | git apply --whitespace=error -
+          git diff --binary -U1 "$base" "$disk" -- internal/agent | git apply --whitespace=error -
+          git diff --binary -U1 "$base" "$resume" -- internal/noderuntime internal/runtimeapi | git apply --whitespace=error -
           git diff --check
-          echo "Disposable guest test combines $GITHUB_SHA with wake $wake and address ownership $lease"
+          echo "Disposable guest test combines $GITHUB_SHA with wake $wake, address ownership $lease, disk $disk and resume $resume"
 
       - name: Setup Go
         uses: actions/setup-go@v7

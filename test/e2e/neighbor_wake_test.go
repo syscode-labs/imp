@@ -16,7 +16,7 @@ import (
 
 // This proof uses a new caller for the cold case. Reading /proc/net/arp
 // observes the cache without causing an address lookup.
-func verifyNeighborWake(target, ip, warm, senderManifest string) {
+func verifyNeighborWake(target, ip, warm, senderManifest string, restartAgent func()) {
 	addr, err := netip.ParseAddr(ip)
 	Expect(err).NotTo(HaveOccurred())
 	Expect(addr.Is4()).To(BeTrue())
@@ -43,9 +43,21 @@ func verifyNeighborWake(target, ip, warm, senderManifest string) {
 
 	By("serving the original guest boot ID from tmpfs on the target")
 	boot := readBoot(target)
-	readBoot(warm)
+	warmID := readBoot(warm)
+	markSender := func(name string) {
+		code, out, err := execInVM(name, "/bin/sh", "-ec", "test ! -e /imp-caller && cat /proc/sys/kernel/random/boot_id > /imp-caller && sync")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(code).To(BeZero(), out)
+	}
+	checkSender := func(name, id string) {
+		code, out, err := execInVM(name, "/bin/cat", "/imp-caller")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(code).To(BeZero(), out)
+		Expect(strings.TrimSpace(out)).To(Equal(id))
+	}
+	markSender(warm)
 	code, out, err := execInVM(target, "/bin/sh", "-ec", `mkdir -p /run/imp-wake
-for name in ready warm cold; do
+for name in ready warm cold burst-a burst-b; do
   cat /proc/sys/kernel/random/boot_id > "/run/imp-wake/$name"
 done
 cat > /run/imp-wake/nginx.conf <<'CONF'
@@ -120,9 +132,9 @@ CONF
 	phase("Suspended")
 	attempt(warm, "warm", true)
 	phase("Suspended")
-	By("starting a second caller with a distinct disk after the target sleeps")
+	By("starting another caller with the same image and a fresh writable disk")
 	manifest := strings.Replace(senderManifest, warm, cold, 1)
-	manifest = strings.Replace(manifest, "alpine:3.21", "alpine:3.22", 1)
+	Expect(manifest).To(ContainSubstring("alpine:3.21"))
 	apply := exec.Command("kubectl", "create", "-f", "-")
 	apply.Stdin = strings.NewReader(manifest)
 	_, err = utils.Run(apply)
@@ -136,6 +148,94 @@ CONF
 		g.Expect(current).NotTo(BeEmpty())
 		g.Expect(current).NotTo(Equal(ip))
 	}, "3m", "2s").Should(Succeed())
-	Expect(readBoot(cold)).NotTo(Equal(boot))
+	coldID := readBoot(cold)
+	Expect(coldID).NotTo(BeElementOf(boot, warmID))
+	markSender(cold)
+	checkSender(cold, coldID)
+	checkSender(warm, warmID)
+	GinkgoWriter.Println("Same-image callers retained distinct disk markers")
 	attempt(cold, "cold", false)
+
+	phase("Suspended")
+	By("replacing only the agent while the guest sleeps and reconnecting to both callers")
+	restartAgent()
+	Expect(readBoot(warm)).To(Equal(warmID))
+	Expect(readBoot(cold)).To(Equal(coldID))
+	checkSender(warm, warmID)
+	checkSender(cold, coldID)
+	current, observed := vmPhaseAndIP(NewWithT(GinkgoT()), target)
+	Expect(current).To(Equal("Suspended"))
+	Expect(observed).To(Equal(ip))
+	By("releasing two independent HTTP clients together after reconnect")
+	simultaneousWake(warm, cold, boot, request)
+	phase("Running")
+	Expect(readBoot(target)).To(Equal(boot))
+	code, out, err = execInVM(target, "/bin/cat", "/run/imp-wake/access")
+	Expect(err).NotTo(HaveOccurred())
+	Expect(code).To(BeZero(), out)
+	for _, route := range []string{"/warm", "/cold", "/burst-a", "/burst-b"} {
+		hits := 0
+		for _, line := range strings.Fields(out) {
+			if line == route {
+				hits++
+			}
+		}
+		Expect(hits).To(Equal(1), route)
+	}
+	GinkgoWriter.Println("Reconnected callers reached original boot, one application log entry per route")
+}
+
+// Limit fault injection to the disposable workflow's single node. The
+// runtime and its VMs stay running. Only the agent pod is replaced.
+func replaceTestAgent(node, old string) {
+	Expect(node).To(Equal("imp-e2e-control-plane"))
+	Expect(old).NotTo(BeEmpty())
+	const contextName = "kind-imp-e2e"
+	selected, err := utils.Run(exec.Command("kubectl", "config", "current-context"))
+	Expect(err).NotTo(HaveOccurred())
+	Expect(strings.TrimSpace(selected)).To(Equal(contextName))
+	Expect(agentPodOnNode(node)).To(Equal(old))
+	_, err = utils.Run(exec.Command("kubectl", "--context", contextName, "delete", "pod", old, "-n", namespace, "--timeout=90s"))
+	Expect(err).NotTo(HaveOccurred())
+	var next string
+	Eventually(func(g Gomega) {
+		next = agentPodOnNode(node)
+		g.Expect(next).NotTo(BeEmpty())
+		g.Expect(next).NotTo(Equal(old))
+	}, "90s", "2s").Should(Succeed())
+	_, err = utils.Run(exec.Command("kubectl", "--context", contextName, "wait", "--for=condition=Ready", "pod/"+next, "-n", namespace, "--timeout=90s"))
+	Expect(err).NotTo(HaveOccurred())
+	forwardGuestAPI(next)
+}
+
+func simultaneousWake(warm, cold, boot string, request func(string, string) (int32, string, error)) {
+	Expect(warm).NotTo(Equal(cold))
+	type result struct {
+		path    string
+		code    int32
+		body    string
+		err     error
+		elapsed time.Duration
+	}
+	start := make(chan struct{})
+	responses := make(chan result, 2)
+	for sender, path := range map[string]string{warm: "burst-a", cold: "burst-b"} {
+		go func() {
+			<-start
+			before := time.Now()
+			code, body, err := request(sender, path)
+			responses <- result{path, code, body, err, time.Since(before)}
+		}()
+	}
+	close(start)
+	pair := []result{<-responses, <-responses}
+	for _, r := range pair {
+		GinkgoWriter.Printf("%s first HTTP result exit=%d transportOK=%t markerOK=%t elapsed=%s\n", r.path, r.code, r.err == nil, strings.TrimSpace(r.body) == boot, r.elapsed)
+	}
+	for _, r := range pair {
+		Expect(r.err).NotTo(HaveOccurred())
+		Expect(r.code).To(BeZero(), r.body)
+		Expect(strings.TrimSpace(r.body)).To(Equal(boot))
+		Expect(r.elapsed).To(BeNumerically("<", 20*time.Second))
+	}
 }
