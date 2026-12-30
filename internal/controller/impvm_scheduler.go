@@ -66,8 +66,23 @@ type nodeResourceUsage struct {
 	reservedMem     int64
 }
 
-// sumUsedResources returns per-node resident and reserved usage. VMs in Failed,
-// Succeeded, or Terminating phase are excluded from both (vacating or gone).
+// A termination request can precede a successful Stop by many retries. The
+// agent clears status.nodeName to acknowledge cleanup after the VM stops.
+func holdsCapacity(vm *impdevv1alpha1.ImpVM) bool {
+	if vm.Spec.NodeName == "" {
+		return false
+	}
+	switch vm.Status.Phase {
+	case impdevv1alpha1.VMPhaseFailed, impdevv1alpha1.VMPhaseSucceeded:
+		return false
+	case impdevv1alpha1.VMPhaseTerminating:
+		return vm.Status.NodeName != "" || vm.Status.RuntimePID > 0
+	default:
+		return true
+	}
+}
+
+// sumUsedResources returns per-node resident and reserved usage.
 // Suspended VMs are excluded from RESIDENT usage (their memory is freed to
 // node-local disk, so they free schedulable capacity) but counted in RESERVED
 // (they retain a logical claim on the node). The scheduler gates on resident to
@@ -76,13 +91,7 @@ type nodeResourceUsage struct {
 func sumUsedResources(ctx context.Context, c client.Reader, vms []impdevv1alpha1.ImpVM) map[string]nodeResourceUsage {
 	result := make(map[string]nodeResourceUsage)
 	for _, vm := range vms {
-		switch vm.Status.Phase {
-		case impdevv1alpha1.VMPhaseFailed,
-			impdevv1alpha1.VMPhaseSucceeded,
-			impdevv1alpha1.VMPhaseTerminating:
-			continue
-		}
-		if vm.Spec.NodeName == "" {
+		if !holdsCapacity(&vm) {
 			continue
 		}
 		cur := result[vm.Spec.NodeName]
@@ -393,20 +402,11 @@ func filterSchedulable(nodes []corev1.Node) []corev1.Node {
 }
 
 // countRunningVMs counts VMs per node that are actively occupying capacity.
-// Excludes Failed, Succeeded, and Terminating (vacating or already gone) and
-// Suspended (memory freed to disk), so suspended VMs do not count against the
-// per-node VM cap and the scheduler can overcommit into their freed capacity.
+// Suspended VMs keep a logical claim but release their resident slot.
 func countRunningVMs(vms []impdevv1alpha1.ImpVM) map[string]int {
 	counts := make(map[string]int)
 	for _, vm := range vms {
-		switch vm.Status.Phase {
-		case impdevv1alpha1.VMPhaseFailed,
-			impdevv1alpha1.VMPhaseSucceeded,
-			impdevv1alpha1.VMPhaseTerminating,
-			impdevv1alpha1.VMPhaseSuspended:
-			continue
-		}
-		if vm.Spec.NodeName != "" {
+		if holdsCapacity(&vm) && vm.Status.Phase != impdevv1alpha1.VMPhaseSuspended {
 			counts[vm.Spec.NodeName]++
 		}
 	}

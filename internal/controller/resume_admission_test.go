@@ -185,3 +185,49 @@ func TestAdmissionPinnedToOriginalNode(t *testing.T) {
 	require.Equal(t, "home", vm.Spec.NodeName)
 	require.NotNil(t, vm.Status.ResumeRequest)
 }
+
+func TestAdmissionWaitsForStop(t *testing.T) {
+	for name, limit := range map[string]imp.ClusterImpNodeProfileSpec{
+		"slot":   {MaxImpVMs: 1},
+		"cpu":    {VCPUCapacity: 1},
+		"memory": {MemoryMiB: defaultMemoryReserveMiB + 512},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			r, c, vms := admissionFixture(t, 2)
+			p := &imp.ClusterImpNodeProfile{}
+			require.NoError(t, c.Get(ctx, client.ObjectKey{Name: "home"}, p))
+			p.Spec = limit
+			require.NoError(t, c.Update(ctx, p))
+			owner, waiting := vms[0], vms[1]
+			owner.Status = imp.ImpVMStatus{Phase: imp.VMPhaseRunning, NodeName: "home", RuntimePID: 1234}
+			require.NoError(t, c.Status().Update(ctx, owner))
+			require.NoError(t, c.Delete(ctx, owner))
+			step := func(vm *imp.ImpVM) {
+				t.Helper()
+				key := client.ObjectKeyFromObject(vm)
+				_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+				require.NoError(t, err)
+				require.NoError(t, c.Get(ctx, key, vm))
+			}
+			step(owner)
+			require.Equal(t, imp.VMPhaseTerminating, owner.Status.Phase)
+			require.Equal(t, "home", owner.Status.NodeName)
+			next := &imp.ImpVM{Spec: imp.ImpVMSpec{ClassRef: waiting.Spec.ClassRef}}
+			node, err := r.schedule(ctx, next)
+			require.NoError(t, err)
+			require.Empty(t, node, "placement used capacity before stop")
+			step(waiting)
+			require.Equal(t, imp.VMPhaseSuspended, waiting.Status.Phase)
+			// The agent clears ownership only after Stop and local cleanup.
+			owner.Status.NodeName = ""
+			owner.Status.RuntimePID = 0
+			require.NoError(t, c.Status().Update(ctx, owner))
+			node, err = r.schedule(ctx, next)
+			require.NoError(t, err)
+			require.Equal(t, "home", node)
+			step(waiting)
+			require.Equal(t, imp.VMPhaseResuming, waiting.Status.Phase)
+		})
+	}
+}

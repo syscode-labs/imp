@@ -13,6 +13,11 @@ capacity before the agent can start the guest. A stale write conflicts
 and must be reconciled again. The agent checks the live VM identity, node,
 generation and suspension before asking the runtime to start it.
 
+During deletion, the scheduler continues charging the VM until the agent
+clears its node and PID after local cleanup. A forced finalizer timeout
+can still remove the object without confirming the process has stopped.
+Reconcile any orphaned processes before returning an affected node to use.
+
 A confirmed failed start with no remaining guest releases the reservation.
 The VM returns to `Suspended` with a retry time. An ambiguous result such
 as a lost RPC reply keeps the reservation. Investigate a stuck `Resuming`

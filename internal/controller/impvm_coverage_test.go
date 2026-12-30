@@ -132,7 +132,7 @@ var _ = Describe("setReadyFromPhase", func() {
 // ─── countRunningVMs ─────────────────────────────────────────────────────────
 
 var _ = Describe("countRunningVMs", func() {
-	It("counts Pending/Running/Starting and skips Failed/Succeeded/Terminating", func() {
+	It("counts Pending/Running/Starting and skips Failed/Succeeded and acknowledged stops", func() {
 		vms := []impdevv1alpha1.ImpVM{
 			{Spec: impdevv1alpha1.ImpVMSpec{NodeName: "n1"}, Status: impdevv1alpha1.ImpVMStatus{Phase: impdevv1alpha1.VMPhasePending}},
 			{Spec: impdevv1alpha1.ImpVMSpec{NodeName: "n1"}, Status: impdevv1alpha1.ImpVMStatus{Phase: impdevv1alpha1.VMPhaseRunning}},
@@ -994,7 +994,7 @@ var _ = Describe("ImpVM expiration", func() {
 var _ = Describe("sumUsedResources", func() {
 	ctx := context.Background()
 
-	It("excludes Terminating VMs; counts Suspended as reserved-only, Running as both", func() {
+	It("excludes acknowledged stops and counts Suspended as reserved-only, Running as both", func() {
 		class := &impdevv1alpha1.ImpVMClass{
 			ObjectMeta: metav1.ObjectMeta{Name: "sum-res-small"},
 			Spec: impdevv1alpha1.ImpVMClassSpec{
@@ -1031,7 +1031,7 @@ var _ = Describe("sumUsedResources", func() {
 
 		// Running VM: resident + reserved.
 		// Suspended VM: reserved only (memory freed to disk).
-		// Terminating VM: excluded from both.
+		// Terminating VM with cleanup acknowledged is excluded from both.
 		Expect(got.residentVCPU).To(Equal(int64(2)),
 			"only the Running VM contributes to resident (1 × 2 VCPU)")
 		Expect(got.residentMem).To(Equal(int64(1024)),
