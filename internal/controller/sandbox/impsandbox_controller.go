@@ -391,6 +391,8 @@ func (r *ImpSandboxReconciler) ensureVM(ctx context.Context, sb *sandboxv1alpha1
 	desired := func(vm *impv1alpha1.ImpVM) {
 		vm.Labels = mergeLabels(vm.Labels, sandboxLabels(sb))
 		vm.Spec = impv1alpha1.ImpVMSpec{
+			// The scheduler owns placement. Admission rejects clearing a bound node.
+			NodeName:     vm.Spec.NodeName,
 			TemplateRef:  sb.Spec.TemplateRef,
 			ClassRef:     sb.Spec.ClassRef,
 			Image:        sb.Spec.Image,

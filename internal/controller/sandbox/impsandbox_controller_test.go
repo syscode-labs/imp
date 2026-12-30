@@ -27,6 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -110,6 +111,29 @@ func TestReconcile_createsNetworkAndVM(t *testing.T) {
 	require.NoError(t, f.r.Get(context.Background(), types.NamespacedName{Namespace: "team-a", Name: "sb"}, sb))
 	assert.Equal(t, "sb", sb.Status.VMName)
 	assert.Equal(t, sandboxv1alpha1.TenancyStandard, sb.Status.EffectiveTenancy)
+}
+
+func TestReconcile_preservesSchedulerPlacement(t *testing.T) {
+	ctx := context.Background()
+	sb := newTestSandbox()
+	f := newFixture(t, sb)
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sb)}
+	_, err := f.r.Reconcile(ctx, req)
+	require.NoError(t, err)
+
+	vm := &impv1alpha1.ImpVM{}
+	require.NoError(t, f.r.Get(ctx, req.NamespacedName, vm))
+	vm.Spec.NodeName = "worker-a"
+	vm.Status.NodeName = "worker-a"
+	vm.Status.Phase = impv1alpha1.VMPhaseRunning
+	require.NoError(t, f.r.Update(ctx, vm))
+
+	_, err = f.r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.NoError(t, f.r.Get(ctx, req.NamespacedName, vm))
+	require.Equal(t, "worker-a", vm.Spec.NodeName)
+	require.NoError(t, f.r.Get(ctx, req.NamespacedName, sb))
+	require.True(t, apimeta.IsStatusConditionTrue(sb.Status.Conditions, ConditionReady))
 }
 
 func TestReconcile_recreatesDeletedVM(t *testing.T) {
