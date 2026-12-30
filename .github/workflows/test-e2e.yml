@@ -2,9 +2,72 @@ name: E2E Tests
 
 on:
   workflow_dispatch:
+    inputs:
+      restore_only:
+        description: Check same-node snapshot continuity on a disposable KVM node
+        type: boolean
+        default: false
 
 jobs:
+  same-node-restore:
+    if: inputs.restore_only
+    name: Same-node restore (Kind, real agent)
+    timeout-minutes: 35
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Install the latest version of kind
+        run: |
+          curl -Lo ./kind https://kind.sigs.k8s.io/dl/latest/kind-linux-$(go env GOARCH)
+          chmod +x ./kind
+          sudo mv ./kind /usr/local/bin/kind
+
+      - name: Verify kind installation
+        run: kind version
+
+      - name: Install Helm for the restore test
+        uses: azure/setup-helm@v5
+
+      - name: Prepare the isolated restore node
+        env:
+          FIRECRACKER_VERSION: v1.15.0
+        run: |
+          set -euo pipefail
+          docker info >/dev/null
+          test -c /dev/kvm
+          kind create cluster --name imp-e2e --config test/e2e/kind-datapath.yaml
+          node=imp-e2e-control-plane
+          docker exec "$node" test -c /dev/kvm
+          curl -fsSL --retry 3 "https://github.com/firecracker-microvm/firecracker/releases/download/${FIRECRACKER_VERSION}/firecracker-${FIRECRACKER_VERSION}-x86_64.tgz" -o /tmp/firecracker.tgz
+          echo '00cadf7f21e709e939dc0c8d16e2d2ce7b975a62bec6c50f74b421cc8ab3cab4  /tmp/firecracker.tgz' | sha256sum -c -
+          tar -xzf /tmp/firecracker.tgz -C /tmp
+          docker cp "/tmp/release-${FIRECRACKER_VERSION}-x86_64/firecracker-${FIRECRACKER_VERSION}-x86_64" "$node:/usr/local/bin/firecracker"
+          docker exec "$node" /usr/local/bin/firecracker --version
+          curl -fsSL --retry 3 https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/x86_64/vmlinux-6.1.155 -o /tmp/vmlinux
+          echo 'e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2  /tmp/vmlinux' | sha256sum -c -
+          docker exec "$node" mkdir -p /var/lib/imp /run/imp
+          docker cp /tmp/vmlinux "$node:/var/lib/imp/vmlinux"
+
+      - name: Verify guest memory and disk continuity
+        timeout-minutes: 35
+        run: |
+          set -euo pipefail
+          make load-test-images KIND_CLUSTER=imp-e2e
+          IMP_E2E_REAL_AGENT=true go test -count=1 -tags e2e ./test/e2e/... -v -timeout 25m -ginkgo.label-filter="same-node-restore" -ginkgo.fail-on-empty
+
+      - name: Remove the restore cluster
+        if: always()
+        run: kind delete cluster --name imp-e2e
+
   test-e2e:
+    if: ${{ !inputs.restore_only }}
     name: Run on Ubuntu
     runs-on: ubuntu-latest
     steps:
