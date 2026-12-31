@@ -75,27 +75,55 @@ func TestGatewayWaitsForBootButNeverReplaysWrite(t *testing.T) {
 }
 
 func TestGatewayCanceledConnectionWait(t *testing.T) {
-	server, ctx, lis, vm := waitFixture(t)
+	s, ctx, lis, vm := waitFixture(t)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		_, err := server.ReadFile(ctx, &gwpb.ReadFileRequest{Vm: vm, Path: "/file"})
+	done := make(chan error, maxWaitingRequests+1)
+	read := func(ctx context.Context) {
+		_, err := s.ReadFile(ctx, &gwpb.ReadFileRequest{Vm: vm, Path: "/file"})
 		done <- err
-	}()
-	require.NoError(t, lis.(*net.UnixListener).SetDeadline(time.Now().Add(3*time.Second)))
-	conn, err := lis.Accept()
-	require.NoError(t, err)
-	defer func() { _ = conn.Close() }()
-	cancel()
-	select {
-	case err := <-done:
-		require.Equal(t, codes.Canceled, status.Code(err))
-	case <-time.After(2 * time.Second):
-		t.Fatal("canceled guest request remained parked")
 	}
-	require.True(t, server.waiting.reserve(maxWaitingBytes))
-	server.waiting.release(maxWaitingBytes)
+	// Accept connections but withhold the VSOCK handshake until cancellation.
+	// Every accepted connection has crossed authentication and reserved a slot.
+	require.NoError(t, lis.(*net.UnixListener).SetDeadline(time.Now().Add(guestSetupTimeout)))
+	accept := func() {
+		conn, err := lis.Accept()
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = conn.Close() })
+	}
+	waitCanceled := func() {
+		select {
+		case err := <-done:
+			require.Equal(t, codes.Canceled, status.Code(err))
+		case <-time.After(2 * time.Second):
+			t.Fatal("canceled guest request remained parked")
+		}
+	}
+
+	first, leave := context.WithCancel(ctx)
+	defer leave()
+	go read(first)
+	for i := 1; i < maxWaitingRequests; i++ {
+		go read(ctx)
+	}
+	for range maxWaitingRequests {
+		accept()
+	}
+	_, err := s.Stat(ctx, &gwpb.StatRequest{Vm: &gwpb.VMRef{Namespace: "ns1", VmName: "other"}})
+	require.Equal(t, codes.PermissionDenied, status.Code(err), "request binding precedes parking")
+	_, err = s.WriteFile(ctx, &gwpb.WriteFileRequest{Vm: vm, Path: "/file"})
+	require.Equal(t, codes.ResourceExhausted, status.Code(err))
+
+	leave()
+	waitCanceled()
+	go read(ctx)
+	accept()
+	cancel()
+	for range maxWaitingRequests {
+		waitCanceled()
+	}
+	require.True(t, s.waiting.reserve(maxWaitingBytes))
+	s.waiting.release(maxWaitingBytes)
 }
 
 func TestGatewaySetupBoundWithoutCallerDeadline(t *testing.T) {
@@ -119,21 +147,9 @@ func TestGatewayGuestAccessFailure(t *testing.T) {
 func TestGatewayParkingBoundsAndRecovery(t *testing.T) {
 	s, ctx, _, vm := waitFixture(t)
 	req := &gwpb.WriteFileRequest{Vm: vm, Content: make([]byte, 1<<20)}
-	for range maxWaitingRequests {
-		require.True(t, s.waiting.reserve(1))
-	}
-	require.False(t, s.waiting.reserve(1))
-	_, err := s.WriteFile(ctx, req)
-	require.Equal(t, codes.ResourceExhausted, status.Code(err))
-	_, err = s.Stat(ctx, &gwpb.StatRequest{Vm: &gwpb.VMRef{Namespace: "ns1", VmName: "other"}})
-	require.Equal(t, codes.PermissionDenied, status.Code(err), "request binding precedes parking")
-	for range maxWaitingRequests {
-		s.waiting.release(1)
-	}
-
 	rest := maxWaitingBytes - proto.Size(req) + 1
 	require.True(t, s.waiting.reserve(rest))
-	_, err = s.WriteFile(ctx, req)
+	_, err := s.WriteFile(ctx, req)
 	require.Equal(t, codes.ResourceExhausted, status.Code(err))
 	s.waiting.release(rest)
 	require.True(t, s.waiting.reserve(maxWaitingBytes))
