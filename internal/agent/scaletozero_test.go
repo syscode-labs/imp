@@ -155,6 +155,42 @@ func TestWakeRegistry_ReconcileEligibility(t *testing.T) {
 	}
 }
 
+func TestWakeRegistry_NewSuspensionDoesNotInheritHit(t *testing.T) {
+	for _, change := range []string{"time", "snapshot"} {
+		t.Run(change, func(t *testing.T) {
+			reg := newWakeRegistry(2)
+			vm := sztVM("ns", "vm")
+			vm.UID = "same"
+			when := metav1.NewTime(time.Unix(1, 0))
+			vm.Status.SuspendedAt = &when
+			vm.Status.SuspendSnapshotPath = "/saved"
+			key := client.ObjectKeyFromObject(vm)
+			reg.register("same-ip", vm)
+			reg.onDstIP(t.Context(), "same-ip")
+			// An unrelated status write must preserve the first hit.
+			vm.ResourceVersion = "2"
+			reg.register("same-ip", vm.DeepCopy())
+			if !reg.pending(key) {
+				t.Fatal("same suspension lost the hit")
+			}
+			// A reconnect can miss intermediate Running and Suspending events.
+			if change == "time" {
+				vm.Status.SuspendedAt = &metav1.Time{Time: time.Unix(2, 0)}
+			} else {
+				vm.Status.SuspendSnapshotPath = "/other"
+			}
+			reg.register("same-ip", vm.DeepCopy())
+			if reg.pending(key) {
+				t.Fatal("new suspension inherited the previous wake")
+			}
+			reg.onDstIP(t.Context(), "same-ip")
+			if !reg.pending(key) || len(reg.events) != 2 {
+				t.Fatal("new suspension could not wake independently")
+			}
+		})
+	}
+}
+
 func TestWakeRegistry_ReplacementDoesNotInheritHit(t *testing.T) {
 	reg := newWakeRegistry(2)
 	vm := sztVM("ns", "vm")

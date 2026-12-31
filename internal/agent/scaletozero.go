@@ -44,7 +44,7 @@ type wakeRegistry struct {
 	mu        sync.Mutex
 	keysByIP  map[string][]types.NamespacedName
 	ipByKey   map[types.NamespacedName]string
-	objByKey  map[types.NamespacedName]client.Object
+	objByKey  map[types.NamespacedName]*impdevv1alpha1.ImpVM
 	signalled map[types.NamespacedName]bool
 	events    chan event.GenericEvent
 }
@@ -56,48 +56,53 @@ func newWakeRegistry(bufSize int) *wakeRegistry {
 	return &wakeRegistry{
 		keysByIP:  map[string][]types.NamespacedName{},
 		ipByKey:   map[types.NamespacedName]string{},
-		objByKey:  map[types.NamespacedName]client.Object{},
+		objByKey:  map[types.NamespacedName]*impdevv1alpha1.ImpVM{},
 		signalled: map[types.NamespacedName]bool{},
 		events:    make(chan event.GenericEvent, bufSize),
 	}
 }
 
-func wakeEligible(vm *impdevv1alpha1.ImpVM, node string) bool {
+func wakeTarget(vm *impdevv1alpha1.ImpVM, node string) bool {
 	return vm.Spec.NodeName == node && vm.DeletionTimestamp.IsZero() &&
-		vm.Spec.DesiredState == impdevv1alpha1.VMDesiredStateScaleToZero &&
-		vm.Status.Phase == impdevv1alpha1.VMPhaseSuspended && vm.Status.IP != ""
+		vm.Spec.DesiredState == impdevv1alpha1.VMDesiredStateScaleToZero && vm.Status.IP != ""
 }
 
 // syncVM derives wake eligibility from observed state, including after a restart.
 func (w *wakeRegistry) syncVM(vm *impdevv1alpha1.ImpVM, node string) {
-	if !wakeEligible(vm, node) {
+	if !wakeTarget(vm, node) || vm.Status.Phase != impdevv1alpha1.VMPhaseSuspended {
 		w.clear(client.ObjectKeyFromObject(vm))
 		return
 	}
 	w.register(vm.Status.IP, vm)
 }
 
+func (w *wakeRegistry) matchesLocked(key types.NamespacedName, ip string, vm *impdevv1alpha1.ImpVM) bool {
+	old := w.objByKey[key]
+	return old != nil && old.UID == vm.UID && w.ipByKey[key] == ip && wakeBridge(old) == wakeBridge(vm)
+}
+
 // Repeated reconciliation of the same suspension must preserve an observed hit.
-func (w *wakeRegistry) register(ip string, vm client.Object) {
+func (w *wakeRegistry) register(ip string, vm *impdevv1alpha1.ImpVM) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.registerLocked(ip, vm)
 }
 
-func (w *wakeRegistry) registerLocked(ip string, vm client.Object) {
+func (w *wakeRegistry) registerLocked(ip string, vm *impdevv1alpha1.ImpVM) {
 	key := client.ObjectKeyFromObject(vm)
-	if old := w.objByKey[key]; old != nil && old.GetUID() == vm.GetUID() && w.ipByKey[key] == ip && wakeBridge(old) == wakeBridge(vm) {
+	if old := w.objByKey[key]; w.matchesLocked(key, ip, vm) &&
+		old.Status.SuspendedAt.Equal(vm.Status.SuspendedAt) && old.Status.SuspendSnapshotPath == vm.Status.SuspendSnapshotPath {
 		return
 	}
 	w.clearLocked(key)
 	w.keysByIP[ip] = append(w.keysByIP[ip], key)
 	w.ipByKey[key] = ip
-	w.objByKey[key] = vm
+	// The reconciler may update its VM in place after registration.
+	w.objByKey[key] = vm.DeepCopy()
 }
 
-func wakeBridge(obj client.Object) string {
-	vm, ok := obj.(*impdevv1alpha1.ImpVM)
-	if !ok || vm.Spec.NetworkRef == nil || vm.Spec.NetworkRef.Name == "" {
+func wakeBridge(vm *impdevv1alpha1.ImpVM) string {
+	if vm.Spec.NetworkRef == nil || vm.Spec.NetworkRef.Name == "" {
 		return ""
 	}
 	return network.BridgeName(vm.Namespace + "/" + vm.Spec.NetworkRef.Name)

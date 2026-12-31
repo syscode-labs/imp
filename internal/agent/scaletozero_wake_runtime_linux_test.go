@@ -103,3 +103,45 @@ func TestScaleToZeroRuntimeWakeSourceWakesOnRuntimeObservedFrame(t *testing.T) {
 		t.Fatal("new address did not wake the suspended VM")
 	}
 }
+
+func TestWakeRebuildSuspendingCache(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := impdevv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	const node = "local"
+	vm := sztVM("ns", "guest")
+	vm.UID = "first"
+	vm.Spec.NodeName = node
+	vm.Spec.DesiredState = impdevv1alpha1.VMDesiredStateScaleToZero
+	vm.Status.Phase = impdevv1alpha1.VMPhaseSuspended
+	vm.Status.IP = "target-ip"
+	stale := vm.DeepCopy()
+	stale.Status.Phase = impdevv1alpha1.VMPhaseSuspending
+	key := client.ObjectKeyFromObject(vm)
+	reg := newWakeRegistry(1)
+	a := activator{node: node, reg: reg}
+	rebuild := func() {
+		t.Helper()
+		a.reader = fake.NewClientBuilder().WithScheme(scheme).WithObjects(stale).Build()
+		if err := a.rebuild(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rebuild()
+	reg.onDstIP(t.Context(), vm.Status.IP)
+	if reg.pending(key) {
+		t.Fatal("armed an unconfirmed suspension")
+	}
+	reg.syncVM(vm, node)
+	reg.onDstIP(t.Context(), vm.Status.IP)
+	rebuild()
+	if !reg.pending(key) {
+		t.Fatal("reconnect lost the only hit before live reconciliation")
+	}
+	stale.UID = "second"
+	rebuild()
+	if reg.pending(key) {
+		t.Fatal("replacement inherited a pending hit")
+	}
+}

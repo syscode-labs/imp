@@ -67,9 +67,18 @@ func (a *activator) rebuild(ctx context.Context) error {
 	active := make(map[types.NamespacedName]bool)
 	for i := range list.Items {
 		vm := &list.Items[i]
-		if wakeEligible(vm, a.node) {
-			active[client.ObjectKeyFromObject(vm)] = true
-			a.reg.registerLocked(vm.Status.IP, vm.DeepCopy())
+		if !wakeTarget(vm, a.node) {
+			continue
+		}
+		key := client.ObjectKeyFromObject(vm)
+		switch vm.Status.Phase {
+		case impdevv1alpha1.VMPhaseSuspended:
+			active[key] = true
+			a.reg.registerLocked(vm.Status.IP, vm)
+		case impdevv1alpha1.VMPhaseSuspending:
+			// The cache can lag a completed suspension. Preserve only a hit
+			// already queued for this target until Reconcile reads live state.
+			active[key] = a.reg.signalled[key] && a.reg.matchesLocked(key, vm.Status.IP, vm)
 		}
 	}
 	for key := range a.reg.ipByKey {
