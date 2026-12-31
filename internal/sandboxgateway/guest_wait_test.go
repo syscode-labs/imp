@@ -215,3 +215,34 @@ func TestGatewayCallerDeadlineReleasesCapacity(t *testing.T) {
 	require.True(t, s.waiting.reserve(maxWaitingBytes))
 	s.waiting.release(maxWaitingBytes)
 }
+
+func TestGatewayClosesGuestSessionAfterCancellation(t *testing.T) {
+	s, ctx, lis, vm := waitFixture(t)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var writes, closed atomic.Int32
+	guest := grpc.NewServer(grpc.UnaryInterceptor(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handle grpc.UnaryHandler) (any, error) {
+		switch msg := req.(type) {
+		case *sandboxpb.WriteFileRequest:
+			// Cancel only after dispatch. The write must not be retried.
+			writes.Add(1)
+			cancel()
+			<-ctx.Done()
+			return nil, ctx.Err()
+		case *sandboxpb.CloseSessionRequest:
+			if msg.GetSessionId() == "sess-1" {
+				closed.Add(1)
+			}
+			return &sandboxpb.CloseSessionResponse{}, nil
+		}
+		return handle(ctx, req)
+	}))
+	sandboxpb.RegisterSandboxControlServer(guest, &fakeGuest{token: GuestToken([]byte(testKey), "uid1", vm.Namespace, vm.VmName)})
+	t.Cleanup(guest.Stop)
+	go func() { _ = guest.Serve(proxyListener{lis}) }()
+
+	_, err := s.WriteFile(ctx, &gwpb.WriteFileRequest{Vm: vm, Path: "/file", Append: true, Content: []byte("x")})
+	require.Equal(t, codes.Canceled, status.Code(err))
+	require.Equal(t, int32(1), writes.Load())
+	require.Equal(t, int32(1), closed.Load())
+}

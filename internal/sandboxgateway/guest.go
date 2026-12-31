@@ -125,9 +125,10 @@ func openGuestSession(ctx context.Context, c sandboxpb.SandboxControlClient, gue
 	return resp.GetSessionId(), nil
 }
 
-// closeGuestSession is best-effort; the guest expires sessions anyway.
+// Keep cleanup bounded even when the caller has already canceled. Only the
+// close may outlive the request, never the guest operation.
 func closeGuestSession(ctx context.Context, c sandboxpb.SandboxControlClient, sessionID string) {
-	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 	defer cancel()
 	_, _ = c.CloseSession(ctx, &sandboxpb.CloseSessionRequest{SessionId: sessionID}) //nolint:errcheck
 }
