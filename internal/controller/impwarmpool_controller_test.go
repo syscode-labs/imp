@@ -457,3 +457,57 @@ func TestWarmPoolReconciler_staleElection(t *testing.T) {
 		})
 	}
 }
+
+// Reads lag behind the API server, but writes always go to the server.
+type warmPoolStaleCache struct {
+	client.Client
+	cache client.Reader
+}
+
+func (c warmPoolStaleCache) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	return c.cache.Get(ctx, key, obj, opts...)
+}
+
+func (c warmPoolStaleCache) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	return c.cache.List(ctx, list, opts...)
+}
+
+func TestWarmPoolReconciler_staleCache(t *testing.T) {
+	for _, change := range []string{"created member", "pool removed", "template removed", "parent removed", "child removed"} {
+		t.Run(change, func(t *testing.T) {
+			ctx := t.Context()
+			scheme := newWarmPoolTestScheme(t)
+			pool := &impdevv1alpha1.ImpWarmPool{ObjectMeta: metav1.ObjectMeta{Name: "pool", Namespace: "ns", UID: "owner"}}
+			pool.Spec = impdevv1alpha1.ImpWarmPoolSpec{TemplateName: "tpl", SnapshotRef: "snap", Size: 1}
+			tpl := &impdevv1alpha1.ImpVMTemplate{ObjectMeta: metav1.ObjectMeta{Name: "tpl", Namespace: "ns"}}
+			tpl.Spec.Image = "image"
+			tpl.Spec.ClassRef.Name = "class"
+			parent, child := electedPoolSnapshots("ns", "snap", "selected")
+			build := func() client.Client {
+				return fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(pool).WithObjects(pool, tpl, parent, child).Build()
+			}
+			live, cache := build(), build()
+			r := &ImpWarmPoolReconciler{Client: warmPoolStaleCache{live, cache}, apiReader: live, Scheme: scheme}
+			want := 0
+			switch change {
+			case "created member":
+				want = 1
+			case "pool removed":
+				require.NoError(t, live.Delete(ctx, pool))
+			case "template removed":
+				require.NoError(t, live.Delete(ctx, tpl))
+			case "parent removed":
+				require.NoError(t, live.Delete(ctx, parent))
+			case "child removed":
+				require.NoError(t, live.Delete(ctx, child))
+			}
+			for range 2 {
+				_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(pool)})
+				require.NoError(t, err)
+				var members impdevv1alpha1.ImpVMList
+				require.NoError(t, live.List(ctx, &members))
+				require.Len(t, members.Items, want)
+			}
+		})
+	}
+}

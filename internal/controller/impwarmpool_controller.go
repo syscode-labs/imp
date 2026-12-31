@@ -33,7 +33,8 @@ import (
 // ImpWarmPoolReconciler reconciles ImpWarmPool objects.
 type ImpWarmPoolReconciler struct {
 	client.Client
-	Scheme *runtime.Scheme
+	apiReader client.Reader
+	Scheme    *runtime.Scheme
 }
 
 // +kubebuilder:rbac:groups=imp.dev,resources=impwarmpools,verbs=get;list;watch;create;update;patch;delete
@@ -46,8 +47,15 @@ type ImpWarmPoolReconciler struct {
 func (r *ImpWarmPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
+	// The cache can miss a just-created member or retain a deleted input.
+	// Use the API server for the entire refill decision.
+	reader := r.apiReader
+	if reader == nil {
+		reader = r.Client
+	}
+
 	pool := &impv1alpha1.ImpWarmPool{}
-	if err := r.Get(ctx, req.NamespacedName, pool); err != nil {
+	if err := reader.Get(ctx, req.NamespacedName, pool); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
@@ -57,7 +65,7 @@ func (r *ImpWarmPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 
 	// Fetch the ImpVMSnapshot named by spec.snapshotRef.
 	snap := &impv1alpha1.ImpVMSnapshot{}
-	if err := r.Get(ctx, client.ObjectKey{
+	if err := reader.Get(ctx, client.ObjectKey{
 		Namespace: pool.Namespace,
 		Name:      pool.Spec.SnapshotRef,
 	}, snap); err != nil {
@@ -76,7 +84,7 @@ func (r *ImpWarmPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return r.reportReady(ctx, pool, 0)
 	}
 	child := &impv1alpha1.ImpVMSnapshot{}
-	if err := r.Get(ctx, client.ObjectKey{Namespace: pool.Namespace, Name: baseSnapshot}, child); err != nil {
+	if err := reader.Get(ctx, client.ObjectKey{Namespace: pool.Namespace, Name: baseSnapshot}, child); err != nil {
 		if apierrors.IsNotFound(err) {
 			return r.reportReady(ctx, pool, 0)
 		}
@@ -90,7 +98,7 @@ func (r *ImpWarmPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 
 	// Fetch the ImpVMTemplate to build VM specs.
 	tpl := &impv1alpha1.ImpVMTemplate{}
-	if err := r.Get(ctx, client.ObjectKey{
+	if err := reader.Get(ctx, client.ObjectKey{
 		Namespace: pool.Namespace,
 		Name:      pool.Spec.TemplateName,
 	}, tpl); err != nil {
@@ -107,7 +115,7 @@ func (r *ImpWarmPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 
 	// List pool members: ImpVMs labeled with this pool name.
 	vmList := &impv1alpha1.ImpVMList{}
-	if err := r.List(ctx, vmList,
+	if err := reader.List(ctx, vmList,
 		client.InNamespace(pool.Namespace),
 		client.MatchingLabels{impv1alpha1.LabelWarmPool: pool.Name},
 	); err != nil {
@@ -245,6 +253,7 @@ func (r *ImpWarmPoolReconciler) createPoolMember(
 }
 
 func (r *ImpWarmPoolReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	r.apiReader = mgr.GetAPIReader()
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&impv1alpha1.ImpWarmPool{}).
 		Owns(&impv1alpha1.ImpVM{}).
