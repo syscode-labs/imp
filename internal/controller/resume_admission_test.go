@@ -166,6 +166,52 @@ func TestAdmissionStaleWriteAndRetry(t *testing.T) {
 	require.Nil(t, vm.Status.ResumeRequest.RetryAfter)
 }
 
+func TestAdmissionWaitsForUsableNode(t *testing.T) {
+	for _, state := range []string{"network unavailable", "deleting"} {
+		t.Run(state, func(t *testing.T) {
+			ctx := t.Context()
+			r, c, vms := admissionFixture(t, 1)
+			node := &core.Node{}
+			require.NoError(t, c.Get(ctx, client.ObjectKey{Name: "home"}, node))
+			if state == "deleting" {
+				node.Finalizers = []string{"test.imp.dev/hold"}
+				require.NoError(t, c.Update(ctx, node))
+				require.NoError(t, c.Delete(ctx, node))
+			} else {
+				node.Status.Conditions = append(node.Status.Conditions, core.NodeCondition{Type: core.NodeNetworkUnavailable, Status: core.ConditionTrue})
+				require.NoError(t, c.Status().Update(ctx, node))
+			}
+
+			cold := &imp.ImpVM{Spec: imp.ImpVMSpec{ClassRef: vms[0].Spec.ClassRef}}
+			placement, err := r.schedule(ctx, cold)
+			require.NoError(t, err)
+			if placement != "" {
+				t.Errorf("unexpected placement on %q", placement)
+			}
+
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(vms[0])}
+			result, err := r.Reconcile(ctx, req)
+			require.NoError(t, err)
+			vm := &imp.ImpVM{}
+			require.NoError(t, c.Get(ctx, req.NamespacedName, vm))
+			require.Equal(t, imp.VMPhaseSuspended, vm.Status.Phase)
+			require.Positive(t, result.RequeueAfter)
+			require.Equal(t, vms[0].Status.ResumeRequest, vm.Status.ResumeRequest)
+			require.Equal(t, vms[0].Status.SuspendSnapshotPath, vm.Status.SuspendSnapshotPath)
+			require.Equal(t, "home", vm.Spec.NodeName)
+
+			if state == "network unavailable" {
+				node.Status.Conditions[1].Status = core.ConditionFalse
+				require.NoError(t, c.Status().Update(ctx, node))
+				_, err = r.Reconcile(ctx, req)
+				require.NoError(t, err)
+				require.NoError(t, c.Get(ctx, req.NamespacedName, vm))
+				require.Equal(t, imp.VMPhaseResuming, vm.Status.Phase)
+			}
+		})
+	}
+}
+
 func TestAdmissionPinnedToOriginalNode(t *testing.T) {
 	r, c, vms := admissionFixture(t, 1)
 	node := &core.Node{}

@@ -7,8 +7,11 @@ and VM slot. A wake from traffic or a change to the running state records
 
 The elected operator checks the original node using the same capacity
 limits as a new placement. It serializes both decisions and reads current
-assignments directly from the API server. If the node is full it checks
-again after two seconds. A successful status update to `Resuming` reserves
+assignments directly from the API server. A node marked for deletion or
+reporting `NetworkUnavailable=True` cannot receive a new placement or a
+resume grant, even if it still reports `Ready=True`. The pending request
+stays on its original node. The operator checks again after two seconds
+when the node is full or ineligible. A status update to `Resuming` reserves
 capacity before the agent can start the guest. A stale write conflicts
 and must be reconciled again. The agent checks the live VM identity, node,
 generation and suspension before asking the runtime to start it.

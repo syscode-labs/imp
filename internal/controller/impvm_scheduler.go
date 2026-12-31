@@ -369,9 +369,9 @@ func filterByNodeSelector(nodes []corev1.Node, selector map[string]string) []cor
 }
 
 // nodeIsSchedulable returns false when the node should not receive new workloads.
-// Composes isNodeReady and additionally checks Spec.Unschedulable and pressure conditions.
+// Block new placements and resumes without treating a network outage as node loss.
 func nodeIsSchedulable(node corev1.Node) bool {
-	if node.Spec.Unschedulable {
+	if node.DeletionTimestamp != nil || node.Spec.Unschedulable {
 		return false
 	}
 	if !isNodeReady(&node) {
@@ -379,7 +379,7 @@ func nodeIsSchedulable(node corev1.Node) bool {
 	}
 	for _, c := range node.Status.Conditions {
 		switch c.Type {
-		case corev1.NodeMemoryPressure, corev1.NodeDiskPressure, corev1.NodePIDPressure:
+		case corev1.NodeMemoryPressure, corev1.NodeDiskPressure, corev1.NodePIDPressure, corev1.NodeNetworkUnavailable:
 			if c.Status == corev1.ConditionTrue {
 				return false
 			}
