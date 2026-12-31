@@ -159,6 +159,52 @@ func TestNodeLossRescheduleRetryPreservesSuspendSource(t *testing.T) {
 	require.Equal(t, "SuspendRescheduleUnsupported", ready.Reason)
 }
 
+func TestNodeLossRetryChecksFailureVersion(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode, exhausted string
+		current               bool
+	}{
+		{"current failure", "reschedule", "", true},
+		{"reschedule", "reschedule", "", false},
+		{"in place", "in-place", "", false},
+		{"manual reset", "reschedule", "manual-reset", false},
+		{"cool down", "reschedule", "cool-down", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vm := localSleepVM()
+			vm.Spec.RestartPolicy = &imp.RestartPolicy{Mode: tc.mode, OnExhaustion: tc.exhausted}
+			failed := vm.DeepCopy()
+			failed.Status = imp.ImpVMStatus{Phase: imp.VMPhaseFailed, NodeName: vm.Spec.NodeName}
+			if tc.exhausted != "" {
+				failed.Status.RestartCount = 5
+			}
+			r := nodeLossFixture(t, failed)
+			ctx := t.Context()
+			key := client.ObjectKeyFromObject(vm)
+			require.NoError(t, r.Get(ctx, key, failed))
+			if !tc.current {
+				// The VM recovered and suspended since the cached failure.
+				vm.ResourceVersion = failed.ResourceVersion
+				require.NoError(t, r.Status().Update(ctx, vm))
+			}
+			_, err := r.handleFailed(ctx, failed)
+			got := &imp.ImpVM{}
+			require.NoError(t, r.Get(ctx, key, got))
+			if tc.current {
+				require.NoError(t, err)
+				require.Empty(t, got.Spec.NodeName)
+				require.Equal(t, imp.VMPhasePending, got.Status.Phase)
+				require.Equal(t, int32(1), got.Status.RestartCount)
+				require.NotNil(t, got.Status.NextRetryAfter)
+				return
+			}
+			require.Equal(t, vm.Spec.NodeName, got.Spec.NodeName)
+			require.Equal(t, vm.Status, got.Status)
+			require.True(t, apierrors.IsConflict(err), "expected a write conflict, got %v", err)
+		})
+	}
+}
+
 func TestNodeLossDoesNotDisableExpiry(t *testing.T) {
 	vm := localSleepVM()
 	vm.Spec.NodeName = ""
