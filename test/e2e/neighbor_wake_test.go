@@ -324,15 +324,16 @@ func setWakeLimit(slots int) {
 
 func queuedWake(target, warm, boot, route string, request func(string, string) (int32, string, error), release func()) {
 	type result struct {
-		code int32
-		out  string
-		err  error
+		code    int32
+		out     string
+		err     error
+		elapsed time.Duration
 	}
 	start := time.Now()
 	response := make(chan result, 1)
 	go func() {
 		code, out, err := request(warm, route)
-		response <- result{code, out, err}
+		response <- result{code, out, err, time.Since(start)}
 	}()
 	queued := func(g Gomega) {
 		out, err := utils.Run(exec.Command("kubectl", "--context", "kind-imp-e2e", "get", "impvm", target,
@@ -346,13 +347,20 @@ func queuedWake(target, warm, boot, route string, request func(string, string) (
 	// Observe a full two-second admission retry before lifting either constraint.
 	Consistently(queued, "2300ms", "250ms").Should(Succeed())
 	GinkgoWriter.Printf("%s stayed suspended with a pending request and no reported PID\n", route)
+	updateStart := time.Since(start)
 	release()
 	reopened := time.Since(start)
 	var reply result
-	Eventually(response, "20s").Should(Receive(&reply))
-	elapsed := time.Since(start)
-	GinkgoWriter.Printf("%s observations since request launch: queue=%s updateAck=%s response=%s\n", route, firstObserved, reopened, elapsed)
+	select {
+	case reply = <-response:
+	case <-time.After(20 * time.Second):
+		Fail("timed out waiting for queued wake response")
+	}
+	// The client can finish while kubectl is still waiting for acknowledgement.
+	elapsed := reply.elapsed
+	GinkgoWriter.Printf("%s observations since request launch: queue=%s updateAck=%s response=%s updateStart=%s\n", route, firstObserved, reopened, elapsed, updateStart)
 	GinkgoWriter.Printf("%s wake HTTP exit=%d transportOK=%t markerOK=%t elapsed=%s\n", route, reply.code, reply.err == nil, strings.TrimSpace(reply.out) == boot, elapsed)
+	Expect(elapsed).To(BeNumerically(">=", updateStart), "queued client returned before release started")
 	Expect(reply.err).NotTo(HaveOccurred())
 	Expect(reply.code).To(BeZero(), reply.out)
 	Expect(strings.TrimSpace(reply.out)).To(Equal(boot))
