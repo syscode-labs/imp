@@ -290,6 +290,90 @@ func TestEnsureNetwork_setsFirewallDenyList(t *testing.T) {
 	assert.Contains(t, net.Spec.Firewall.DenyCIDRs, "10.244.0.0/24")
 }
 
+func TestSandboxLeavesForeignVMAlone(t *testing.T) {
+	for name, owner := range map[string]types.UID{"unowned": "", "previous": "previous"} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			sb := newTestSandbox()
+			sb.UID = "current"
+			sb.Status.VMName = sb.Name
+			setReadyCondition(&sb.Status, metav1.ConditionTrue, "Running", "previous VM")
+			vm := &impv1alpha1.ImpVM{ObjectMeta: metav1.ObjectMeta{
+				Namespace: sb.Namespace, Name: sb.Name, UID: "unrelated", Labels: sandboxLabels(sb),
+			}}
+			if owner != "" {
+				old := sb.DeepCopy()
+				old.UID = owner
+				vm.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(old, sandboxv1alpha1.GroupVersion.WithKind("ImpSandbox"))}
+			}
+			f := newFixture(t, sb, vm)
+			key := client.ObjectKeyFromObject(sb)
+			before := &impv1alpha1.ImpVM{}
+			require.NoError(t, f.r.Get(ctx, key, before))
+			_, err := f.r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+			assert.ErrorContains(t, err, "not owned")
+			current := &sandboxv1alpha1.ImpSandbox{}
+			require.NoError(t, f.r.Get(ctx, key, current))
+			assert.Empty(t, current.Status.VMName)
+			ready := findCondition(current.Status.Conditions, ConditionReady)
+			require.NotNil(t, ready)
+			assert.Equal(t, metav1.ConditionFalse, ready.Status)
+
+			require.NoError(t, f.r.Delete(ctx, current))
+			res, err := f.r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+			require.NoError(t, err)
+			assert.Zero(t, res.RequeueAfter)
+			assert.True(t, apierrors.IsNotFound(f.r.Get(ctx, key, current)))
+			after := &impv1alpha1.ImpVM{}
+			require.NoError(t, f.r.Get(ctx, key, after))
+			assert.Equal(t, before, after)
+		})
+	}
+}
+
+// Change ownership after the reconciler reads the VM but before it writes.
+type vmOwnershipChange struct{ client.Client }
+
+func (c vmOwnershipChange) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if err := c.Client.Get(ctx, key, obj, opts...); err != nil {
+		return err
+	}
+	if vm, ok := obj.(*impv1alpha1.ImpVM); ok && len(vm.OwnerReferences) > 0 {
+		other := vm.DeepCopy()
+		other.OwnerReferences = nil
+		return c.Client.Update(ctx, other)
+	}
+	return nil
+}
+
+func TestSandboxVMOwnershipChangeDuringWrite(t *testing.T) {
+	for _, op := range []string{"patch", "delete"} {
+		t.Run(op, func(t *testing.T) {
+			ctx := t.Context()
+			sb := newTestSandbox()
+			sb.UID = "owner"
+			vm := &impv1alpha1.ImpVM{ObjectMeta: metav1.ObjectMeta{
+				Namespace: sb.Namespace, Name: sb.Name, UID: "backing",
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(sb, sandboxv1alpha1.GroupVersion.WithKind("ImpSandbox"))},
+			}}
+			f := newFixture(t, sb, vm)
+			base := f.r.Client
+			f.r.Client = vmOwnershipChange{base}
+			var err error
+			if op == "patch" {
+				err = f.r.ensureVM(ctx, sb, sb.Name+"-net", sb.Name)
+			} else {
+				_, err = f.r.reconcileDelete(ctx, sb)
+			}
+			assert.True(t, apierrors.IsConflict(err), "expected stale write to conflict, got %v", err)
+			got := &impv1alpha1.ImpVM{}
+			require.NoError(t, base.Get(ctx, client.ObjectKeyFromObject(vm), got))
+			assert.Empty(t, got.OwnerReferences)
+			assert.Equal(t, vm.Spec, got.Spec)
+		})
+	}
+}
+
 func TestDelete_removesBackingVMBeforeFinalizerRelease(t *testing.T) {
 	ctx := context.Background()
 
@@ -300,18 +384,18 @@ func TestDelete_removesBackingVMBeforeFinalizerRelease(t *testing.T) {
 	sb := newTestSandbox()
 	sb.Finalizers = []string{sandboxFinalizer}
 	sb.DeletionTimestamp = &now
-	vm := &impv1alpha1.ImpVM{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "team-a", Name: "sb"},
-	}
+	sb.UID = "owner"
+	vm := &impv1alpha1.ImpVM{ObjectMeta: metav1.ObjectMeta{
+		Namespace: sb.Namespace, Name: sb.Name, UID: "backing",
+		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(sb, sandboxv1alpha1.GroupVersion.WithKind("ImpSandbox"))},
+	}}
 	f := newFixture(t, sb, vm)
 
 	res, err := f.r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "team-a", Name: "sb"}})
 	require.NoError(t, err)
 	assert.True(t, res.RequeueAfter == retryInterval, "waits while backing VM still exists")
 
-	// The controller already issued the VM delete; once it is gone the
-	// finalizer is released. Tolerate NotFound since deletion is async.
-	require.NoError(t, client.IgnoreNotFound(f.r.Delete(ctx, vm)))
+	require.True(t, apierrors.IsNotFound(f.r.Get(ctx, client.ObjectKeyFromObject(vm), vm)))
 	_, err = f.r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "team-a", Name: "sb"}})
 	require.NoError(t, err)
 
