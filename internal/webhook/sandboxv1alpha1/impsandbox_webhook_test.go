@@ -18,6 +18,7 @@ package sandboxv1alpha1
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
@@ -60,8 +62,13 @@ func ciliumStore(provider cnidetect.Provider) *cnidetect.Store {
 	return s
 }
 
+func newTestWebhook(t *testing.T) *ImpSandboxWebhook {
+	t.Helper()
+	return &ImpSandboxWebhook{Client: fake.NewClientBuilder().WithScheme(newTestScheme(t)).Build()}
+}
+
 func TestValidateCreate_acceptsValidStandardSandbox(t *testing.T) {
-	w := &ImpSandboxWebhook{Client: fake.NewClientBuilder().WithScheme(newTestScheme(t)).Build()}
+	w := newTestWebhook(t)
 	warnings, err := w.ValidateCreate(context.Background(), validSandbox())
 	assert.Empty(t, warnings)
 	assert.NoError(t, err)
@@ -70,7 +77,7 @@ func TestValidateCreate_acceptsValidStandardSandbox(t *testing.T) {
 func TestValidateCreate_rejectsTemplateAndClassTogether(t *testing.T) {
 	sb := validSandbox()
 	sb.Spec.TemplateRef = &impv1alpha1.LocalObjectRef{Name: "tpl"}
-	w := &ImpSandboxWebhook{}
+	w := newTestWebhook(t)
 	_, err := w.ValidateCreate(context.Background(), sb)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "mutually exclusive")
@@ -80,7 +87,7 @@ func TestValidateCreate_requiresRefOrImage(t *testing.T) {
 	sb := validSandbox()
 	sb.Spec.ClassRef = nil
 	sb.Spec.Image = ""
-	w := &ImpSandboxWebhook{}
+	w := newTestWebhook(t)
 	_, err := w.ValidateCreate(context.Background(), sb)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "exactly one of classRef or templateRef")
@@ -89,7 +96,7 @@ func TestValidateCreate_requiresRefOrImage(t *testing.T) {
 func TestValidateCreate_imageRequiredWithClassRefOnly(t *testing.T) {
 	sb := validSandbox()
 	sb.Spec.Image = ""
-	w := &ImpSandboxWebhook{}
+	w := newTestWebhook(t)
 	_, err := w.ValidateCreate(context.Background(), sb)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "image is required")
@@ -98,7 +105,7 @@ func TestValidateCreate_imageRequiredWithClassRefOnly(t *testing.T) {
 func TestValidateCreate_rejectsShortExpireAfter(t *testing.T) {
 	sb := validSandbox()
 	sb.Spec.ExpireAfter = &metav1.Duration{Duration: 30 * time.Second}
-	w := &ImpSandboxWebhook{}
+	w := newTestWebhook(t)
 	_, err := w.ValidateCreate(context.Background(), sb)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "at least 60s")
@@ -120,7 +127,8 @@ func TestValidateCreate_hardWithoutCiliumFailsClosed(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			sb := validSandbox()
 			sb.Spec.Tenancy = sandboxv1alpha1.TenancyHard
-			w := &ImpSandboxWebhook{Client: fake.NewClientBuilder().WithScheme(newTestScheme(t)).Build(), CNIStore: tc.store}
+			w := newTestWebhook(t)
+			w.CNIStore = tc.store
 			_, err := w.ValidateCreate(context.Background(), sb)
 			if tc.wantErr {
 				require.Error(t, err)
@@ -129,6 +137,29 @@ func TestValidateCreate_hardWithoutCiliumFailsClosed(t *testing.T) {
 				assert.NoError(t, err)
 			}
 		})
+	}
+}
+
+type unreadableFloor struct{ client.Client }
+
+func (unreadableFloor) Get(context.Context, client.ObjectKey, client.Object, ...client.GetOption) error {
+	return errors.New("private API error")
+}
+
+func TestValidate_unavailableFloor(t *testing.T) {
+	ctx := context.Background()
+	for _, c := range []client.Client{unreadableFloor{}, nil} {
+		w := &ImpSandboxWebhook{Client: c, CNIStore: ciliumStore(cnidetect.ProviderCilium)}
+		sb := validSandbox()
+		_, err := w.ValidateCreate(ctx, sb)
+		require.ErrorContains(t, err, "cannot verify cluster tenancy floor")
+		assert.NotContains(t, err.Error(), "private API error")
+
+		sb.Spec.Tenancy = sandboxv1alpha1.TenancyHard
+		_, err = w.ValidateUpdate(ctx, sb, sb.DeepCopy())
+		assert.ErrorContains(t, err, "cannot verify cluster tenancy floor")
+		_, err = w.ValidateDelete(ctx, sb)
+		assert.NoError(t, err)
 	}
 }
 
@@ -160,7 +191,8 @@ func TestValidateUpdate_cannotDowngradeFromHard(t *testing.T) {
 	newSB := oldSB.DeepCopy()
 	newSB.Spec.Tenancy = sandboxv1alpha1.TenancyStandard
 
-	w := &ImpSandboxWebhook{CNIStore: ciliumStore(cnidetect.ProviderCilium)}
+	w := newTestWebhook(t)
+	w.CNIStore = ciliumStore(cnidetect.ProviderCilium)
 	_, err := w.ValidateUpdate(context.Background(), oldSB, newSB)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "downgraded from hard")
