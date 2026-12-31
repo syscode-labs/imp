@@ -20,8 +20,11 @@ package sandboxv1alpha1
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -34,8 +37,7 @@ import (
 
 // ImpSandboxWebhook validates ImpSandbox objects.
 type ImpSandboxWebhook struct {
-	// Client resolves ClusterImpConfig for floor enforcement. May be nil in
-	// unit tests that do not exercise cluster lookups.
+	// Client resolves ClusterImpConfig for floor enforcement.
 	Client client.Client
 
 	// CNIStore exposes startup CNI detection results for fail-closed hard
@@ -103,9 +105,7 @@ func (w *ImpSandboxWebhook) validate(ctx context.Context, sb *sandboxv1alpha1.Im
 	}
 
 	if err := w.validateTenancyAgainstFloor(ctx, sb); err != nil {
-		errs = append(errs, field.Forbidden(
-			field.NewPath("spec", "tenancy"), err.Error(),
-		))
+		errs = append(errs, err)
 	}
 
 	return errs
@@ -113,25 +113,30 @@ func (w *ImpSandboxWebhook) validate(ctx context.Context, sb *sandboxv1alpha1.Im
 
 // validateTenancyAgainstFloor refuses requests below the configured cluster
 // floor and fails closed when hard is requested without Cilium capability.
-func (w *ImpSandboxWebhook) validateTenancyAgainstFloor(ctx context.Context, sb *sandboxv1alpha1.ImpSandbox) error {
+func (w *ImpSandboxWebhook) validateTenancyAgainstFloor(ctx context.Context, sb *sandboxv1alpha1.ImpSandbox) *field.Error {
+	path := field.NewPath("spec", "tenancy")
 	if w.Client == nil {
-		return nil
+		return field.InternalError(path, errFloorUnavailable)
 	}
 
 	requested := effectiveTenancy(sb)
 
 	floor := sandboxv1alpha1.TenancyStandard
 	cfg := &impv1alpha1.ClusterImpConfig{}
-	if err := w.Client.Get(ctx, types.NamespacedName{Name: "cluster"}, cfg); err == nil &&
-		cfg.Spec.Sandbox != nil && cfg.Spec.Sandbox.FloorTenancy != "" {
+	err := w.Client.Get(ctx, types.NamespacedName{Name: "cluster"}, cfg)
+	if err != nil && !apierrors.IsNotFound(err) {
+		// Avoid exposing details of the webhook's API client to tenants.
+		return field.InternalError(path, errFloorUnavailable)
+	}
+	if err == nil && cfg.Spec.Sandbox != nil && cfg.Spec.Sandbox.FloorTenancy != "" {
 		floor = sandboxv1alpha1.TenancyMode(cfg.Spec.Sandbox.FloorTenancy)
 	}
 	if rank(floor) > rank(requested) {
-		return &floorError{floor}
+		return field.Forbidden(path, fmt.Sprintf("spec.tenancy is below the cluster floor %q set in ClusterImpConfig.sandbox.floorTenancy", floor))
 	}
 
 	if requested == sandboxv1alpha1.TenancyHard && !ciliumCapable(w.CNIStore) {
-		return &capabilityError{}
+		return field.Forbidden(path, "hard tenancy requires Cilium; no Cilium CRDs detected (fail closed)")
 	}
 	return nil
 }
@@ -163,15 +168,4 @@ func rank(t sandboxv1alpha1.TenancyMode) int {
 	return 1
 }
 
-type floorError struct{ floor sandboxv1alpha1.TenancyMode }
-
-func (e *floorError) Error() string {
-	return "spec.tenancy is below the cluster floor \"" + string(e.floor) +
-		"\" set in ClusterImpConfig.sandbox.floorTenancy"
-}
-
-type capabilityError struct{}
-
-func (e *capabilityError) Error() string {
-	return "hard tenancy requires Cilium; no Cilium CRDs detected (fail closed)"
-}
+var errFloorUnavailable = errors.New("cannot verify cluster tenancy floor")
