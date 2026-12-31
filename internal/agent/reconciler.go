@@ -95,8 +95,22 @@ func (r *ImpVMReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 	log := logf.FromContext(ctx).WithValues("node", r.NodeName)
 
 	vm := &impdevv1alpha1.ImpVM{}
-	if err = r.Get(ctx, req.NamespacedName, vm); err != nil {
+	err = r.Get(ctx, req.NamespacedName, vm)
+	// The cache can still say Suspending after we registered a wake and
+	// stopped the guest. Confirm before clearing a hit or snapshotting again.
+	if err == nil && vm.Spec.NodeName == r.NodeName && vm.Status.Phase == impdevv1alpha1.VMPhaseSuspending && r.APIReader != nil {
+		vm = &impdevv1alpha1.ImpVM{}
+		err = r.APIReader.Get(ctx, req.NamespacedName, vm)
+	}
+	if err != nil {
+		if r.SZ != nil && apierrors.IsNotFound(err) {
+			r.SZ.reg.clear(req.NamespacedName)
+			r.SZ.resetIdle(req.NamespacedName)
+		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	if r.SZ != nil {
+		r.SZ.reg.syncVM(vm, r.NodeName)
 	}
 
 	// Filter: only reconcile VMs assigned to this node.
@@ -392,7 +406,7 @@ func (r *ImpVMReconciler) handleRunning(ctx context.Context, vm *impdevv1alpha1.
 	if vm.Spec.DesiredState == impdevv1alpha1.VMDesiredStateSuspended {
 		base := vm.DeepCopy()
 		vm.Status.Phase = impdevv1alpha1.VMPhaseSuspending
-		if err := r.Status().Patch(ctx, vm, client.MergeFrom(base)); err != nil {
+		if err := r.Status().Patch(ctx, vm, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
 			if apierrors.IsConflict(err) {
 				return ctrl.Result{Requeue: true}, nil
 			}
@@ -404,6 +418,10 @@ func (r *ImpVMReconciler) handleRunning(ctx context.Context, vm *impdevv1alpha1.
 	// ScaleToZero: poll TAP traffic and auto-suspend after idleTimeout of silence.
 	if vm.Spec.DesiredState == impdevv1alpha1.VMDesiredStateScaleToZero && r.SZ != nil {
 		suspended, err := r.maybeSuspendIdle(ctx, vm)
+		if apierrors.IsConflict(err) {
+			// Re-evaluate the current VM before probing liveness or changing its phase.
+			return ctrl.Result{Requeue: true}, nil
+		}
 		if err != nil {
 			log.Error(err, "ScaleToZero idle probe failed; will retry")
 			return ctrl.Result{RequeueAfter: r.SZ.interval}, nil
@@ -509,9 +527,8 @@ func (r *ImpVMReconciler) runningResult(vm *impdevv1alpha1.ImpVM) ctrl.Result {
 // density this feature targets). The field records when the VM last had traffic
 // before suspending; live activity is observable via /metrics.
 func (r *ImpVMReconciler) maybeSuspendIdle(ctx context.Context, vm *impdevv1alpha1.ImpVM) (bool, error) {
-	key := client.ObjectKeyFromObject(vm)
 	tap := network.TAPName(vmKey(vm))
-	idle, lastActivity, err := r.SZ.observe(key, tap, idleTimeoutOrDefault(vm), time.Now())
+	idle, lastActivity, err := r.SZ.observe(vm, tap, idleTimeoutOrDefault(vm), time.Now())
 	if err != nil {
 		return false, err
 	}
@@ -522,10 +539,7 @@ func (r *ImpVMReconciler) maybeSuspendIdle(ctx context.Context, vm *impdevv1alph
 	t := metav1.NewTime(lastActivity)
 	vm.Status.LastActivityTime = &t
 	vm.Status.Phase = impdevv1alpha1.VMPhaseSuspending
-	if err := r.Status().Patch(ctx, vm, client.MergeFrom(base)); err != nil {
-		if apierrors.IsConflict(err) {
-			return false, nil // requeue re-evaluates
-		}
+	if err := r.Status().Patch(ctx, vm, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -636,7 +650,7 @@ func (r *ImpVMReconciler) handleSuspending(ctx context.Context, vm *impdevv1alph
 	// ScaleToZero: register the VM's IP so the activator wakes it on the first
 	// inbound packet. Reset any idle sample so a fresh window applies on resume.
 	if vm.Spec.DesiredState == impdevv1alpha1.VMDesiredStateScaleToZero && r.SZ != nil && vm.Status.IP != "" {
-		r.SZ.reg.register(vm.Status.IP, vm)
+		r.SZ.reg.syncVM(vm, r.NodeName)
 		r.SZ.resetIdle(client.ObjectKeyFromObject(vm))
 	}
 
@@ -829,7 +843,7 @@ func (r *ImpVMReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.SZ != nil {
 		b = b.WatchesRawSource(source.Channel(r.SZ.reg.events, &handler.EnqueueRequestForObject{}))
 		if r.SZ.src != nil {
-			if err := mgr.Add(&activator{src: r.SZ.src, reg: r.SZ.reg}); err != nil {
+			if err := mgr.Add(&activator{src: r.SZ.src, reg: r.SZ.reg, reader: mgr.GetCache(), node: r.NodeName}); err != nil {
 				return err
 			}
 		}
