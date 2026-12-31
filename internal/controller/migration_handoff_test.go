@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -18,14 +17,11 @@ import (
 
 func TestMigrationPreservesSource(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		phase      string
-		target     imp.VMPhase
-		child      bool
-		missing    bool
-		wrongOwner bool
-		profiles   map[string]string
-		noMatch    bool
+		name     string
+		phase    string
+		target   imp.VMPhase
+		profiles map[string]string
+		noMatch  bool
 	}{
 		{name: "new request", phase: "Pending"},
 		{name: "automatic drain placement", phase: "Pending", profiles: map[string]string{"node-a": "cpu", "node-b": "cpu"}},
@@ -34,10 +30,7 @@ func TestMigrationPreservesSource(t *testing.T) {
 		{name: "blank models", phase: "Pending", profiles: map[string]string{"node-a": " ", "node-b": " "}, noMatch: true},
 		{name: "unknown target CPU", phase: "Pending", profiles: map[string]string{"node-a": "cpu", "node-b": ""}, noMatch: true},
 		{name: "different models", phase: "Pending", profiles: map[string]string{"node-a": "cpu", "node-b": "other"}, noMatch: true},
-		{name: "deleted execution", phase: "Snapshotting", child: true, missing: true},
-		{name: "foreign execution", phase: "Snapshotting", child: true, wrongOwner: true},
-		{name: "node local execution", phase: "Snapshotting"},
-		{name: "completed child of pending parent", phase: "Snapshotting", child: true},
+		{name: "legacy snapshotting", phase: "Snapshotting"},
 		{name: "previous target running", phase: "Restoring", target: imp.VMPhaseRunning},
 		{name: "previous target failed", phase: "Restoring", target: imp.VMPhaseFailed},
 		{name: "previous target gone", phase: "Restoring"},
@@ -72,30 +65,6 @@ func TestMigrationPreservesSource(t *testing.T) {
 			if tc.phase != "Pending" {
 				mig.Status.SelectedNode = "node-b"
 				mig.Status.SnapshotRef = "mig-move"
-				snap := &imp.ImpVMSnapshot{}
-				snap.Name, snap.Namespace, snap.UID = mig.Status.SnapshotRef, mig.Namespace, "snap-uid"
-				snap.Spec.Storage.Type = "node-local"
-				snap.Spec.SourceVMNamespace, snap.Spec.SourceVMName = source.Namespace, source.Name
-				objs = append(objs, snap)
-				if tc.child {
-					child := snap.DeepCopy()
-					child.Name, child.UID = "execution", "execution-uid"
-					child.Labels = map[string]string{imp.LabelSnapshotParent: snap.Name}
-					child.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(snap, imp.GroupVersion.WithKind("ImpVMSnapshot"))}
-					snap.Status.Phase = "Pending"
-					snap.Status.LastExecutionRef = &corev1.LocalObjectReference{Name: child.Name}
-					if tc.wrongOwner {
-						child.OwnerReferences[0].UID = "other"
-					}
-					if !tc.missing {
-						objs = append(objs, child)
-					}
-					snap = child
-				}
-				now := metav1.Now()
-				snap.Status.TerminatedAt = &now
-				snap.Status.Phase = "Succeeded"
-				snap.Status.SnapshotPath = "/var/lib/imp/snapshots/source"
 			}
 			if tc.phase == "Restoring" {
 				mig.Status.TargetVMName = "mig-move-target"
@@ -124,11 +93,8 @@ func TestMigrationPreservesSource(t *testing.T) {
 			require.Equal(t, "Failed", updated.Status.Phase)
 			require.NotNil(t, updated.Status.CompletedAt)
 			require.Contains(t, updated.Status.Message, "source")
-			if tc.wrongOwner {
-				require.Contains(t, updated.Status.Message, "owner mismatch")
-			}
-			if tc.missing {
-				require.Contains(t, updated.Status.Message, "execution missing")
+			if tc.phase == "Snapshotting" {
+				require.Equal(t, unsupportedHandoff, updated.Status.Message)
 			}
 			if tc.noMatch {
 				require.Contains(t, updated.Status.Message, "NoCPUCompatibleNode")

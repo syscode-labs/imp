@@ -3,17 +3,14 @@ package controller
 import (
 	"context"
 	"testing"
-	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
-	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -29,134 +26,27 @@ func newMigrationTestScheme(t *testing.T) *runtime.Scheme {
 	return s
 }
 
-// TestMigrationReconciler_snapshotting_waitForSnapshot verifies that the reconciler
-// requeues when the child snapshot has not yet reached a terminal state.
-func TestMigrationReconciler_snapshotting_waitForSnapshot(t *testing.T) {
+func TestMigrationReconciler_snapshottingFailsWithoutWaiting(t *testing.T) {
+	ctx := t.Context()
 	scheme := newMigrationTestScheme(t)
+	mig := &impv1alpha1.ImpVMMigration{}
+	mig.Name, mig.Namespace = "mig-1", "default"
+	mig.Status.Phase, mig.Status.SnapshotRef = "Snapshotting", "mig-1-snap"
+	snap := &impv1alpha1.ImpVMSnapshot{}
+	snap.Name, snap.Namespace = mig.Status.SnapshotRef, mig.Namespace
+	snap.Status.Phase = "Running"
 
-	now := metav1.Now()
-	mig := &impv1alpha1.ImpVMMigration{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "mig-1",
-			Namespace: "default",
-		},
-		Spec: impv1alpha1.ImpVMMigrationSpec{
-			SourceVMName:      "src-vm",
-			SourceVMNamespace: "default",
-			TargetNode:        "node-2",
-		},
-		Status: impv1alpha1.ImpVMMigrationStatus{
-			Phase:        "Snapshotting",
-			SnapshotRef:  "mig-1-snap",
-			SelectedNode: "node-2",
-		},
-	}
-	_ = now
-
-	// Snapshot exists but TerminatedAt is nil — still in progress.
-	snap := &impv1alpha1.ImpVMSnapshot{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "mig-1-snap",
-			Namespace: "default",
-		},
-		Spec: impv1alpha1.ImpVMSnapshotSpec{
-			SourceVMName:      "src-vm",
-			SourceVMNamespace: "default",
-			Storage:           impv1alpha1.SnapshotStorageSpec{Type: "node-local"},
-		},
-		Status: impv1alpha1.ImpVMSnapshotStatus{
-			Phase:        "Running",
-			TerminatedAt: nil,
-		},
-	}
-
-	fakeClient := fake.NewClientBuilder().
-		WithScheme(scheme).
-		WithStatusSubresource(&impv1alpha1.ImpVMMigration{}).
-		WithObjects(mig, snap).
-		Build()
-
-	// Manually set the status (fake client requires WithStatusSubresource for Status().Patch).
-	migWithStatus := mig.DeepCopy()
-	migWithStatus.Status = mig.Status
-	require.NoError(t, fakeClient.Status().Update(context.Background(), migWithStatus))
-
-	r := &ImpVMMigrationReconciler{
-		Client: fakeClient,
-		Scheme: scheme,
-	}
-
-	result, err := r.Reconcile(context.Background(), ctrl.Request{
-		NamespacedName: client.ObjectKey{Namespace: "default", Name: "mig-1"},
-	})
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(mig, snap).WithStatusSubresource(mig).Build()
+	r := &ImpVMMigrationReconciler{Client: c, Scheme: scheme}
+	key := client.ObjectKeyFromObject(mig)
+	result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
 	require.NoError(t, err)
-	assert.Greater(t, result.RequeueAfter, time.Duration(0), "should requeue while snapshot is in progress")
-}
+	require.Zero(t, result)
 
-// TestMigrationReconciler_snapshotFailed_setsFailedPhase verifies that a failed snapshot
-// causes the migration to transition to Phase="Failed".
-func TestMigrationReconciler_snapshotFailed_setsFailedPhase(t *testing.T) {
-	scheme := newMigrationTestScheme(t)
-
-	mig := &impv1alpha1.ImpVMMigration{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "mig-2",
-			Namespace: "default",
-		},
-		Spec: impv1alpha1.ImpVMMigrationSpec{
-			SourceVMName:      "src-vm",
-			SourceVMNamespace: "default",
-			TargetNode:        "node-2",
-		},
-		Status: impv1alpha1.ImpVMMigrationStatus{
-			Phase:        "Snapshotting",
-			SnapshotRef:  "mig-2-snap",
-			SelectedNode: "node-2",
-		},
-	}
-
-	terminated := metav1.Now()
-	snap := &impv1alpha1.ImpVMSnapshot{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "mig-2-snap",
-			Namespace: "default",
-		},
-		Spec: impv1alpha1.ImpVMSnapshotSpec{
-			SourceVMName:      "src-vm",
-			SourceVMNamespace: "default",
-			Storage:           impv1alpha1.SnapshotStorageSpec{Type: "node-local"},
-		},
-		Status: impv1alpha1.ImpVMSnapshotStatus{
-			Phase:        "Failed",
-			TerminatedAt: &terminated,
-		},
-	}
-
-	fakeClient := fake.NewClientBuilder().
-		WithScheme(scheme).
-		WithStatusSubresource(&impv1alpha1.ImpVMMigration{}, &impv1alpha1.ImpVMSnapshot{}).
-		WithObjects(mig, snap).
-		Build()
-
-	// Push status into the fake store.
-	migWithStatus := mig.DeepCopy()
-	require.NoError(t, fakeClient.Status().Update(context.Background(), migWithStatus))
-	snapWithStatus := snap.DeepCopy()
-	require.NoError(t, fakeClient.Status().Update(context.Background(), snapWithStatus))
-
-	r := &ImpVMMigrationReconciler{
-		Client: fakeClient,
-		Scheme: scheme,
-	}
-
-	_, err := r.Reconcile(context.Background(), ctrl.Request{
-		NamespacedName: client.ObjectKey{Namespace: "default", Name: "mig-2"},
-	})
-	require.NoError(t, err)
-
-	updated := &impv1alpha1.ImpVMMigration{}
-	require.NoError(t, fakeClient.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: "mig-2"}, updated))
-	assert.Equal(t, "Failed", updated.Status.Phase)
+	var updated impv1alpha1.ImpVMMigration
+	require.NoError(t, c.Get(ctx, key, &updated))
+	require.Equal(t, "Failed", updated.Status.Phase)
+	require.Equal(t, unsupportedHandoff, updated.Status.Message)
 }
 
 func TestMigrationReconciler_requeueWhenSourceVMUnscheduled(t *testing.T) {

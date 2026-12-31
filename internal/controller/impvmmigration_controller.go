@@ -55,7 +55,7 @@ func (r *ImpVMMigrationReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	case "Pending":
 		return r.handlePending(ctx, mig)
 	case "Snapshotting":
-		return r.handleSnapshotting(ctx, mig)
+		return r.failMigration(ctx, mig, unsupportedHandoff)
 	case "Restoring":
 		// A previous controller may already have created a target. The
 		// status has no continuity proof or original source UID. Never
@@ -125,56 +125,6 @@ func (r *ImpVMMigrationReconciler) handlePending(ctx context.Context, mig *impv1
 }
 
 const unsupportedHandoff = "stateful migration requires disk transfer and device remapping, source VM left untouched"
-
-// handleSnapshotting observes snapshots started by an older controller.
-// The parent records the execution reference. Its child owns terminal status.
-func (r *ImpVMMigrationReconciler) handleSnapshotting(ctx context.Context, mig *impv1alpha1.ImpVMMigration) (result ctrl.Result, err error) {
-	ctx, span := otel.Tracer("imp.operator").Start(ctx, "operator.impvmmigration.snapshotting",
-		trace.WithAttributes(
-			attribute.String("mig.name", mig.Name),
-			attribute.String("mig.namespace", mig.Namespace),
-		))
-	defer func() { tracing.RecordError(span, err); span.End() }()
-
-	if mig.Status.SnapshotRef == "" {
-		return r.failMigration(ctx, mig, "internal error: Snapshotting phase without SnapshotRef")
-	}
-
-	snap := &impv1alpha1.ImpVMSnapshot{}
-	if err := r.Get(ctx, client.ObjectKey{
-		Namespace: mig.Namespace,
-		Name:      mig.Status.SnapshotRef,
-	}, snap); err != nil {
-		if apierrors.IsNotFound(err) {
-			return r.failMigration(ctx, mig, "snapshot missing, source VM left untouched")
-		}
-		return ctrl.Result{}, err
-	}
-
-	if ref := snap.Status.LastExecutionRef; ref != nil {
-		child := &impv1alpha1.ImpVMSnapshot{}
-		if err := r.Get(ctx, client.ObjectKey{Namespace: mig.Namespace, Name: ref.Name}, child); err != nil {
-			if apierrors.IsNotFound(err) {
-				return r.failMigration(ctx, mig, "snapshot execution missing, source VM left untouched")
-			}
-			return ctrl.Result{}, err
-		}
-		if !metav1.IsControlledBy(child, snap) {
-			return r.failMigration(ctx, mig, "snapshot execution owner mismatch, source VM left untouched")
-		}
-		snap = child
-	}
-	if snap.Status.TerminatedAt == nil {
-		// Snapshot still in progress.
-		return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
-	}
-
-	if snap.Status.Phase != "Succeeded" {
-		return r.failMigration(ctx, mig, "snapshot failed: phase="+snap.Status.Phase)
-	}
-
-	return r.failMigration(ctx, mig, unsupportedHandoff)
-}
 
 // failMigration records the failure against the revision we read.
 func (r *ImpVMMigrationReconciler) failMigration(ctx context.Context, mig *impv1alpha1.ImpVMMigration, msg string) (ctrl.Result, error) {
