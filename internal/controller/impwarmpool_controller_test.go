@@ -292,6 +292,37 @@ func TestWarmPoolReconciler_accounting(t *testing.T) {
 		}, 0, 0},
 		{"deleting", func(vm *vmType) { vm.DeletionTimestamp = &past; vm.Finalizers = []string{"test.imp.dev/pending"} }, 0, 0},
 		{"failed", func(vm *vmType) { vm.Status.Phase = impdevv1alpha1.VMPhaseFailed }, 0, 1},
+		{"automatic restart", func(vm *vmType) {
+			vm.Status.Phase = impdevv1alpha1.VMPhaseFailed
+			vm.Spec.RestartPolicy = &impdevv1alpha1.RestartPolicy{Mode: "in-place"}
+		}, 0, 0},
+		{"retry pending", func(vm *vmType) {
+			vm.Status.Phase = impdevv1alpha1.VMPhaseFailed
+			vm.Spec.RestartPolicy = &impdevv1alpha1.RestartPolicy{Mode: "reschedule"}
+			vm.Status.RestartCount = 1
+			next := metav1.NewTime(time.Now().Add(time.Hour))
+			vm.Status.NextRetryAfter = &next
+		}, 0, 0},
+		{"cool down", func(vm *vmType) {
+			vm.Status.Phase = impdevv1alpha1.VMPhaseFailed
+			vm.Spec.RestartPolicy = &impdevv1alpha1.RestartPolicy{OnExhaustion: "cool-down"}
+			vm.Status.RestartCount = 5
+		}, 0, 0},
+		{"manual reset pending", func(vm *vmType) {
+			vm.Status.Phase = impdevv1alpha1.VMPhaseFailed
+			vm.Spec.RestartPolicy = &impdevv1alpha1.RestartPolicy{OnExhaustion: "manual-reset"}
+			vm.Status.RestartCount = 5
+		}, 0, 0},
+		{"manual reset required", func(vm *vmType) {
+			vm.Status.Phase = impdevv1alpha1.VMPhaseRetryExhausted
+			vm.Spec.RestartPolicy = &impdevv1alpha1.RestartPolicy{OnExhaustion: "manual-reset"}
+			vm.Status.RestartCount = 5
+		}, 0, 0},
+		{"terminal after retries", func(vm *vmType) {
+			vm.Status.Phase = impdevv1alpha1.VMPhaseFailed
+			vm.Spec.RestartPolicy = &impdevv1alpha1.RestartPolicy{OnExhaustion: "fail"}
+			vm.Status.RestartCount = 5
+		}, 0, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			scheme := newWarmPoolTestScheme(t)

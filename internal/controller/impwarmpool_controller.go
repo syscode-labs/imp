@@ -124,17 +124,23 @@ func (r *ImpWarmPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			continue
 		}
 		switch vm.Status.Phase {
+		case impv1alpha1.VMPhaseSucceeded:
+			continue
+		case impv1alpha1.VMPhaseFailed:
+			// The VM controller can restart this member. Refilling now
+			// would give one slot to both the original and its replacement.
+			policy := vm.Spec.RestartPolicy
+			awaitingReset := policy != nil && (policy.OnExhaustion == "cool-down" || policy.OnExhaustion == "manual-reset")
+			if !awaitingReset && !shouldRestart(policy, vm.Status.RestartCount) {
+				continue
+			}
 		case impv1alpha1.VMPhaseRunning:
 			if currentPoolMember(vm, tpl, baseSnapshot, now) {
 				readyCount++
 			}
-			activeCount++
-		case impv1alpha1.VMPhaseFailed, impv1alpha1.VMPhaseRetryExhausted, impv1alpha1.VMPhaseSucceeded:
-			// terminal — do not count as active
-		default:
-			// Pending, Scheduled, Starting, Terminating — count as active
-			activeCount++
 		}
+		// RetryExhausted waits for a manual reset or removal.
+		activeCount++
 	}
 
 	// Create missing VMs to reach spec.size.
