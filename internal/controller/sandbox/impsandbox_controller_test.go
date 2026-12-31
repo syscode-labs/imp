@@ -73,7 +73,10 @@ func newFixture(t *testing.T, objs ...client.Object) *reconcilerFixture {
 	builder := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithStatusSubresource(&sandboxv1alpha1.ImpSandbox{}).
-		WithObjects(objs...)
+		WithObjects(&corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "kubernetes"},
+			Spec:       corev1.ServiceSpec{ClusterIP: "192.0.2.1"},
+		}).WithObjects(objs...)
 	return &reconcilerFixture{
 		scheme:   scheme,
 		cniStore: cniStore,
@@ -258,6 +261,54 @@ func TestAllocateSubnet_ignoresOutOfRangeNetworks(t *testing.T) {
 	assert.Equal(t, "10.214.0.0/30", got.cidr)
 }
 
+type brokenNodeDiscovery struct{ client.Client }
+
+func (c brokenNodeDiscovery) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if _, ok := list.(*corev1.NodeList); ok {
+		return context.DeadlineExceeded
+	}
+	return c.Client.List(ctx, list, opts...)
+}
+
+func TestNetworkDiscovery(t *testing.T) {
+	for _, failure := range []string{"nodes", "service", "headless"} {
+		t.Run(failure, func(t *testing.T) {
+			ctx := t.Context()
+			sb := newTestSandbox()
+			sb.UID = "owner"
+			node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n1"}, Spec: corev1.NodeSpec{PodCIDRs: []string{"198.51.100.0/24"}}}
+			f := newFixture(t, sb, node)
+			key := client.ObjectKey{Namespace: sb.Namespace, Name: sb.Name + "-net"}
+			require.NoError(t, f.r.ensureNetwork(ctx, sb, key.Name))
+			before := &impv1alpha1.ImpNetwork{}
+			require.NoError(t, f.r.Get(ctx, key, before))
+			require.Contains(t, before.Spec.Firewall.DenyCIDRs, "198.51.100.0/24")
+			require.Contains(t, before.Spec.Firewall.DenyCIDRs, "192.0.2.1/32")
+
+			svc := &corev1.Service{}
+			require.NoError(t, f.r.Get(ctx, client.ObjectKey{Namespace: "default", Name: "kubernetes"}, svc))
+			switch failure {
+			case "nodes":
+				f.r.Client = brokenNodeDiscovery{f.r.Client}
+			case "service":
+				require.NoError(t, f.r.Delete(ctx, svc))
+			case "headless":
+				svc.Spec.ClusterIP = corev1.ClusterIPNone
+				require.NoError(t, f.r.Update(ctx, svc))
+			}
+
+			after := &impv1alpha1.ImpNetwork{}
+			assert.Error(t, f.r.ensureNetwork(ctx, sb, key.Name))
+			require.NoError(t, f.r.Get(ctx, key, after))
+			assert.Equal(t, before, after)
+
+			require.NoError(t, f.r.Delete(ctx, after))
+			assert.Error(t, f.r.ensureNetwork(ctx, sb, key.Name))
+			assert.True(t, apierrors.IsNotFound(f.r.Get(ctx, key, after)))
+		})
+	}
+}
+
 func TestGeneratedServiceRanges(t *testing.T) {
 	sb := newTestSandbox()
 	sb.UID = "test-owner"
@@ -276,11 +327,11 @@ func TestGeneratedServiceRanges(t *testing.T) {
 	require.NoError(t, f.r.ServiceCIDRs.Add("192.0.2.0/24"))
 	require.NoError(t, f.r.ServiceCIDRs.Add("198.51.100.0/24"))
 	created := getPolicy()
-	require.ElementsMatch(t, []string{metadataCIDR, "192.0.2.0/24", "198.51.100.0/24"}, created)
+	require.ElementsMatch(t, []string{metadataCIDR, "192.0.2.1/32", "192.0.2.0/24", "198.51.100.0/24"}, created)
 	require.Equal(t, created, getPolicy())
 	f.r.ServiceCIDRs = nil
 	require.NoError(t, f.r.ServiceCIDRs.Add("203.0.113.0/24"))
-	require.ElementsMatch(t, []string{metadataCIDR, "203.0.113.0/24"}, getPolicy())
+	require.ElementsMatch(t, []string{metadataCIDR, "192.0.2.1/32", "203.0.113.0/24"}, getPolicy())
 }
 
 func TestServiceRangesRejectInvalidInput(t *testing.T) {
@@ -310,17 +361,14 @@ func TestGeneratedPolicyDoesNotModifyForeignNetwork(t *testing.T) {
 func TestBaselineDenyCIDRs_discoversTopology(t *testing.T) {
 	node1 := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n1"}, Spec: corev1.NodeSpec{PodCIDRs: []string{"10.244.0.0/24"}}}
 	node2 := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n2"}, Spec: corev1.NodeSpec{PodCIDRs: []string{"10.244.1.0/24"}}}
-	svc := &corev1.Service{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "kubernetes"},
-		Spec:       corev1.ServiceSpec{ClusterIP: "10.96.0.1"},
-	}
-	f := newFixture(t, node1, node2, svc)
+	f := newFixture(t, node1, node2)
 
-	deny := f.r.baselineDenyCIDRs(context.Background())
+	deny, err := f.r.baselineDenyCIDRs(context.Background())
+	require.NoError(t, err)
 	assert.Contains(t, deny, "169.254.169.254/32")
 	assert.Contains(t, deny, "10.244.0.0/24")
 	assert.Contains(t, deny, "10.244.1.0/24")
-	assert.Contains(t, deny, "10.96.0.1/32")
+	assert.Contains(t, deny, "192.0.2.1/32")
 	assert.Len(t, deny, 4, "no duplicates expected")
 }
 

@@ -341,12 +341,20 @@ func (r *ImpSandboxReconciler) ensureNetwork(ctx context.Context, sb *sandboxv1a
 
 	existing := &impv1alpha1.ImpNetwork{}
 	err := r.Get(ctx, client.ObjectKey{Namespace: sb.Namespace, Name: name}, existing)
-	if err == nil {
-		if !metav1.IsControlledBy(existing, sb) {
-			return fmt.Errorf("generated network %s is not owned by this sandbox", name)
-		}
+	if err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
+	found := err == nil
+	if found && !metav1.IsControlledBy(existing, sb) {
+		return fmt.Errorf("generated network %s is not owned by this sandbox", name)
+	}
+	// Never create or replace a firewall from a partial view of the cluster.
+	desired, err := r.baselineDenyCIDRs(ctx)
+	if err != nil {
+		return err
+	}
+	if found {
 		before := existing.DeepCopy()
-		desired := r.baselineDenyCIDRs(ctx)
 		if existing.Spec.Firewall != nil && slices.Equal(existing.Spec.Firewall.DenyCIDRs, desired) {
 			return nil
 		}
@@ -356,9 +364,6 @@ func (r *ImpSandboxReconciler) ensureNetwork(ctx context.Context, sb *sandboxv1a
 			existing.Spec.Firewall.DenyCIDRs = desired
 		}
 		return r.Patch(ctx, existing, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
-	}
-	if !apierrors.IsNotFound(err) {
-		return err
 	}
 
 	subnet, err := r.allocateSubnet(ctx)
@@ -377,7 +382,7 @@ func (r *ImpSandboxReconciler) ensureNetwork(ctx context.Context, sb *sandboxv1a
 			Subnet: subnet.cidr,
 			NAT:    impv1alpha1.NATSpec{Enabled: true},
 			Firewall: &impv1alpha1.FirewallSpec{
-				DenyCIDRs: r.baselineDenyCIDRs(ctx),
+				DenyCIDRs: desired,
 			},
 		},
 	}
@@ -459,7 +464,7 @@ const metadataCIDR = "169.254.169.254/32"
 
 // baselineDenyCIDRs combines configured Service ranges with metadata, node
 // Pod CIDRs and the API Service IP. Never infer a range from a single IP.
-func (r *ImpSandboxReconciler) baselineDenyCIDRs(ctx context.Context) []string {
+func (r *ImpSandboxReconciler) baselineDenyCIDRs(ctx context.Context) ([]string, error) {
 	deny := []string{metadataCIDR}
 	seen := map[string]bool{metadataCIDR: true}
 	for _, service := range r.ServiceCIDRs {
@@ -470,28 +475,31 @@ func (r *ImpSandboxReconciler) baselineDenyCIDRs(ctx context.Context) []string {
 	}
 
 	nodes := &corev1.NodeList{}
-	if err := r.List(ctx, nodes); err == nil {
-		for i := range nodes.Items {
-			for _, cidr := range nodes.Items[i].Spec.PodCIDRs {
-				if !seen[cidr] {
-					seen[cidr] = true
-					deny = append(deny, cidr)
-				}
+	if err := r.List(ctx, nodes); err != nil {
+		return nil, fmt.Errorf("list nodes for sandbox deny policy: %w", err)
+	}
+	for i := range nodes.Items {
+		for _, cidr := range nodes.Items[i].Spec.PodCIDRs {
+			if !seen[cidr] {
+				seen[cidr] = true
+				deny = append(deny, cidr)
 			}
 		}
-	} else {
-		logf.FromContext(ctx).Error(err, "Could not list nodes for baseline deny discovery")
 	}
 
 	svc := &corev1.Service{}
-	if err := r.Get(ctx, types.NamespacedName{Namespace: "default", Name: "kubernetes"}, svc); err == nil && svc.Spec.ClusterIP != "" {
-		clusterIP := svc.Spec.ClusterIP + "/32"
-		if !seen[clusterIP] {
-			deny = append(deny, clusterIP)
-		}
+	if err := r.Get(ctx, types.NamespacedName{Namespace: "default", Name: "kubernetes"}, svc); err != nil {
+		return nil, fmt.Errorf("get API Service for sandbox deny policy: %w", err)
+	}
+	ip, err := netip.ParseAddr(svc.Spec.ClusterIP)
+	if err != nil || !ip.Is4() {
+		return nil, fmt.Errorf("API Service has no valid IPv4 ClusterIP for sandbox deny policy")
+	}
+	if clusterIP := ip.String() + "/32"; !seen[clusterIP] {
+		deny = append(deny, clusterIP)
 	}
 	slices.Sort(deny[1:])
-	return deny
+	return deny, nil
 }
 
 func (r *ImpSandboxReconciler) updateStatus(ctx context.Context, sb *sandboxv1alpha1.ImpSandbox, mutate func(*sandboxv1alpha1.ImpSandboxStatus)) {
