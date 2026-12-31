@@ -173,6 +173,9 @@ func (r *ImpSandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	if err := r.Get(ctx, types.NamespacedName{Namespace: sb.Namespace, Name: vmName}, vm); err != nil {
 		return ctrl.Result{}, err
 	}
+	if err := r.checkVMOwner(ctx, sb, vm); err != nil {
+		return ctrl.Result{}, err
+	}
 	if vm.Status.Phase == "" && vm.Generation == 1 {
 		r.Recorder.Event(sb, corev1.EventTypeNormal, EventReasonVMCreated,
 			fmt.Sprintf("Created ImpVM %s/%s on network %s", sb.Namespace, vmName, networkName))
@@ -258,19 +261,18 @@ func (r *ImpSandboxReconciler) reconcileDelete(ctx context.Context, sb *sandboxv
 	// owner-reference GC is delayed.
 	vm := &impv1alpha1.ImpVM{}
 	err := r.Get(ctx, types.NamespacedName{Namespace: sb.Namespace, Name: sb.Name}, vm)
-	switch {
-	case err == nil:
+	if err != nil && !apierrors.IsNotFound(err) {
+		return ctrl.Result{}, err
+	}
+	if err == nil && metav1.IsControlledBy(vm, sb) {
 		if vm.DeletionTimestamp.IsZero() {
-			if delErr := r.Delete(ctx, vm); delErr != nil && !apierrors.IsNotFound(delErr) {
+			pre := client.Preconditions{UID: &vm.UID, ResourceVersion: &vm.ResourceVersion}
+			if delErr := r.Delete(ctx, vm, pre); delErr != nil && !apierrors.IsNotFound(delErr) {
 				return ctrl.Result{}, delErr
 			}
 		}
 		log.Info("Waiting for backing ImpVM to terminate before releasing sandbox")
 		return ctrl.Result{RequeueAfter: retryInterval}, nil
-	case apierrors.IsNotFound(err):
-		// proceed
-	default:
-		return ctrl.Result{}, err
 	}
 
 	if controllerutil.ContainsFinalizer(sb, sandboxFinalizer) {
@@ -421,12 +423,25 @@ func (r *ImpSandboxReconciler) ensureVM(ctx context.Context, sb *sandboxv1alpha1
 		return err
 	}
 
-	before := existing.DeepCopy()
-	desired(existing)
-	if err := controllerutil.SetControllerReference(sb, existing, r.Scheme); err != nil {
+	if err := r.checkVMOwner(ctx, sb, existing); err != nil {
 		return err
 	}
-	return r.Patch(ctx, existing, client.MergeFrom(before))
+	before := existing.DeepCopy()
+	desired(existing)
+	return r.Patch(ctx, existing, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
+}
+
+// A sandbox can be recreated while its previous VM still occupies the name.
+func (r *ImpSandboxReconciler) checkVMOwner(ctx context.Context, sb *sandboxv1alpha1.ImpSandbox, vm *impv1alpha1.ImpVM) error {
+	if metav1.IsControlledBy(vm, sb) {
+		return nil
+	}
+	err := fmt.Errorf("ImpVM %s/%s is not owned by this sandbox", vm.Namespace, vm.Name)
+	r.updateStatus(ctx, sb, func(s *sandboxv1alpha1.ImpSandboxStatus) {
+		s.VMName = ""
+		setReadyCondition(s, metav1.ConditionFalse, "VMOwnershipConflict", err.Error())
+	})
+	return err
 }
 
 // metadataCIDR is the cloud-metadata endpoint every sandbox must never reach,
