@@ -11,7 +11,13 @@ on:
 jobs:
   service-egress:
     if: inputs.egress_only
-    name: Guest Service egress (Kind, real agent)
+    name: Guest Service egress (${{ matrix.backend }}, Kind, real agent)
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [iptables, nftables]
+    env:
+      IMP_E2E_EGRESS_BACKEND: ${{ matrix.backend }}
     timeout-minutes: 35
     runs-on: ubuntu-latest
     steps:
@@ -43,7 +49,7 @@ jobs:
 
       - name: Install the latest version of kind
         run: |
-          curl -Lo ./kind https://kind.sigs.k8s.io/dl/latest/kind-linux-$(go env GOARCH)
+          curl -Lo ./kind "https://kind.sigs.k8s.io/dl/latest/kind-linux-$(go env GOARCH)"
           chmod +x ./kind
           sudo mv ./kind /usr/local/bin/kind
 
@@ -65,8 +71,10 @@ jobs:
           docker exec "$node" test -c /dev/kvm
           # Keep the metadata fixture inside the disposable node, even for the control VM.
           test "$(docker inspect -f '{{.HostConfig.NetworkMode}}' "$node")" = kind
-          docker exec "$node" ip -4 addr add 169.254.169.254/32 dev lo
-          docker exec "$node" ip -4 route get 169.254.169.254 | grep -F "local 169.254.169.254 dev lo "
+          for ip in 169.254.169.254 192.0.2.42; do
+            docker exec "$node" ip -4 addr add "$ip/32" dev lo
+            docker exec "$node" ip -4 route get "$ip" | grep -F "local $ip dev lo "
+          done
           curl -fsSL --retry 3 "https://github.com/firecracker-microvm/firecracker/releases/download/${FIRECRACKER_VERSION}/firecracker-${FIRECRACKER_VERSION}-x86_64.tgz" -o /tmp/firecracker.tgz
           echo '00cadf7f21e709e939dc0c8d16e2d2ce7b975a62bec6c50f74b421cc8ab3cab4  /tmp/firecracker.tgz' | sha256sum -c -
           tar -xzf /tmp/firecracker.tgz -C /tmp
@@ -82,6 +90,13 @@ jobs:
         run: |
           set -euo pipefail
           make load-test-images KIND_CLUSTER=imp-e2e
+          if [[ "$IMP_E2E_EGRESS_BACKEND" == nftables ]]; then
+            # Add nft only to the disposable runtime. Leave the shipped image and agent unchanged.
+            sed 's/^RUN apk add --no-cache e2fsprogs iptables$/& nftables/' Dockerfile.agent |
+              docker build -f - -t local/imp-agent:e2e-nft .
+            kind load docker-image local/imp-agent:e2e-nft --name imp-e2e
+            export IMP_E2E_RUNTIME_IMAGE_TAG=e2e-nft
+          fi
           IMP_E2E_REAL_AGENT=true IMP_E2E_SERVICE_EGRESS=true go test -count=1 -tags e2e ./test/e2e/... -v -timeout 25m -ginkgo.v -ginkgo.label-filter="service-egress" -ginkgo.fail-on-empty
 
       - name: Remove the egress cluster

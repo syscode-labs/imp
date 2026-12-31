@@ -26,7 +26,7 @@ esac
 case "$*" in
  "-a list chain ip imp_sandbox_fw sb_"*)
    if [ "$PRESENT" = yes ]; then
-     echo "ip daddr 192.0.2.1 drop # handle 12"
+     echo "ip daddr 192.0.2.1 counter packets 3 bytes 144 drop # handle 12"
      echo "ip daddr 198.51.100.0/24 drop # handle 13"
    fi ;;
  "-a list chain ip imp_sandbox_fw "*)
@@ -93,7 +93,7 @@ func TestEgressDenyBeforeAndAfterDNAT(t *testing.T) {
 					once("add rule " + table + hook + " ip saddr 192.0.2.0/24 jump sb_192_0_2_0_24")
 					once("delete rule " + table + hook + " handle 3")
 				}
-				once("add rule " + table + "sb_192_0_2_0_24 ip daddr 192.0.2.1/32 drop")
+				once("add rule " + table + "sb_192_0_2_0_24 ip daddr 192.0.2.1/32 counter drop")
 				if strings.Contains(got, "handle 12") {
 					t.Error("reconciliation removed the desired host drop")
 				}

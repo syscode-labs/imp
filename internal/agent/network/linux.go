@@ -335,7 +335,7 @@ func ensureEgressDenyNftables(subnet string, denyCIDRs []string) error {
 	for _, cidr := range denyCIDRs {
 		desired[cidr] = true
 		if existing[cidr] == "" {
-			rule := fmt.Sprintf("ip daddr %s drop", cidr)
+			rule := fmt.Sprintf("ip daddr %s counter drop", cidr)
 			//nolint:gosec // G204: controlled inputs
 			if out, err := exec.Command("nft", "add", "rule", "ip", nftSandboxTable, chain, rule).CombinedOutput(); err != nil {
 				return fmt.Errorf("nft add drop %s: %w: %s", cidr, err, out)
