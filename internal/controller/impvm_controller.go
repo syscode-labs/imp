@@ -203,7 +203,7 @@ func (r *ImpVMReconciler) reconcileExpiry(ctx context.Context, vm *impdevv1alpha
 		}
 		base := vm.DeepCopy()
 		vm.Status.ExpiresAt = nil
-		if err := r.Status().Patch(ctx, vm, client.MergeFrom(base)); err != nil {
+		if err := r.Status().Patch(ctx, vm, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
 			return 0, false, err
 		}
 		return 0, false, nil
@@ -218,14 +218,15 @@ func (r *ImpVMReconciler) reconcileExpiry(ctx context.Context, vm *impdevv1alpha
 		base := vm.DeepCopy()
 		exp := metav1.NewTime(vm.Status.RunningAt.Add(vm.Spec.ExpireAfter.Duration))
 		vm.Status.ExpiresAt = &exp
-		if err := r.Status().Patch(ctx, vm, client.MergeFrom(base)); err != nil {
+		if err := r.Status().Patch(ctx, vm, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
 			return 0, false, err
 		}
 	}
 
 	remaining := time.Until(vm.Status.ExpiresAt.Time)
 	if remaining <= 0 {
-		if err := r.Delete(ctx, vm); err != nil && !apierrors.IsNotFound(err) {
+		pre := client.Preconditions{UID: &vm.UID, ResourceVersion: &vm.ResourceVersion}
+		if err := r.Delete(ctx, vm, pre); err != nil && !apierrors.IsNotFound(err) {
 			return 0, true, err
 		}
 		r.Recorder.Event(vm, corev1.EventTypeNormal, EventReasonExpired,
