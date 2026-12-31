@@ -1,8 +1,8 @@
 # Imp TypeScript client preview
 
-This private module exercises sandbox placement and streaming `Exec` from
-the Imp source tree. It has no published package or supported cluster
-quickstart. See the [gateway contract](../../docs/sandbox/gateway-api.md).
+This private source module covers the eleven [gateway RPCs](../../docs/sandbox/gateway-api.md).
+It has no published package or supported cluster quickstart. The installed
+gateway still requires verified guest socket access.
 
 ## Run the tests
 
@@ -13,25 +13,50 @@ Kubernetes objects and a local TLS server. No kubeconfig is needed.
 
 ## Client boundary
 
-`exec` in `gateway.ts` takes the sandbox namespace and name, the trusted
-gateway CA as a Buffer, its DNS authority, and an optional port (default
-9443). Supply an authenticated `get(path, signal)` function that reads the
-named Kubernetes object as JSON, rejects failed requests and honors the
-abort signal. Bind it to one trusted API server. It needs individual reads
-of the sandbox, VM, assigned Node and session Secret. It never needs to
-list Secrets. Do not log responses or authorization metadata.
+Each function in `gateway.ts` takes one options object. Include the sandbox
+namespace and name, trusted gateway CA as a Buffer, DNS authority and
+optional port (default 9443). Supply an authenticated `get(path, signal)`
+function that reads the named Kubernetes object as JSON, rejects failed
+requests and honors the abort signal. Bind it to one trusted API server.
+It needs individual reads of the sandbox, VM, assigned Node and session
+Secret. It never needs to list Secrets. Do not log responses or
+authorization metadata.
 
-Pass a command vector, a synchronous `onOutput(channel, text)` callback
-and optionally an AbortSignal and a timeout of 1–60 seconds (default 60).
-The budget includes discovery. Each call checks placement and reads a
-fresh session. It connects to the Node's InternalIP with TLS 1.3, verifies
-the configured authority and closes the channel after the call.
+Each call checks placement and reads a fresh session. It connects to the
+Node's InternalIP with TLS 1.3, verifies the configured authority and
+closes its channel when the operation ends. Set `signal` to abort a call.
+The 1–60 second `timeoutSeconds` budget (default 60) includes discovery.
+Aborting cannot undo changes already made. Inspect effects before retrying.
 
-A successful RPC returns the command's exit code, including nonzero
-codes. The client rejects a missing final frame, output after exit and
-RPC failures. Output can be partial. Inspect effects before retrying.
-Aborting a call cannot undo a command that already ran.
+## Commands
 
-Only streaming execution is exposed here. Generated bindings for other
-methods are internal. The installed gateway still requires verified guest
-socket access.
+- `exec` takes a command vector and synchronous `onOutput(channel, text)`
+  callback. It returns the exit code after a final frame and successful RPC.
+- `terminal` takes a command, `rows`, `cols`, `onOutput(buffer)` and
+  `onReady(input)`. The input writer is available once the client sends
+  the start request. This does not confirm guest launch. Use
+  `input.write(buffer)` for 1–16,384 bytes or `input.resize(rows, cols)`
+  for dimensions of 1–65,535. The client keeps input open until exit.
+  Treat terminal output as untrusted bytes. It can contain control sequences.
+- `runProcess` reports a live handle through `onStart(handle)`. Keep its
+  promise pending while the command runs. `cancelProcess` takes that
+  handle and independently checks the current session. Its success confirms
+  acceptance. Await the original promise for `handle`, `exitCode` and
+  `canceled`. There is no reattachment or captured output.
+
+## Guest files
+
+Use `path` on each operation. Make sure results belong to the expected
+sandbox before using them.
+
+- `readFile` returns a Buffer in `content`, the full `size` and a
+  `truncated` flag. `writeFile` takes a Buffer, optional `append` and
+  `mode`, and checks the byte count. Both use the 1 MiB unary limit.
+- `listDir` returns entries and `stat` returns file metadata. The wire's
+  64-bit sizes and modification times stay decimal strings. `remove`
+  requires explicit `recursive: true` for recursive removal.
+- `uploadFile` sends a Buffer in 64 KiB chunks and checks the receipt.
+  The guest creates a new file only. `downloadFile` returns a Buffer
+  after verifying every frame and successful completion. Both require
+  a clean absolute path and keep the entire payload in client memory.
+  Allow up to 64 MiB per transfer plus transport buffers.

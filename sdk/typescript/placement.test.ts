@@ -2,46 +2,11 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { resolvePlacement } from './placement.ts'
 
-const sandbox = '/apis/sandbox.imp.dev/v1alpha1/namespaces/demo/impsandboxes/build'
-const vm = '/apis/imp.dev/v1alpha1/namespaces/demo/impvms/guest'
-const node = '/api/v1/nodes/worker'
-const session = '/api/v1/namespaces/demo/secrets/access'
-const target = { namespace: 'demo', name: 'build' }
+import { fixture, sandbox, vm, node, session, target } from './fixture.ts'
 const signal = new AbortController().signal
 
-function fixture() {
-  const owner = { kind: 'ImpSandbox', apiVersion: 'sandbox.imp.dev/v1alpha1', name: 'build', uid: 'id1', controller: true }
-  const ready = { type: 'Ready', status: 'True' }
-  const objects = {
-    [sandbox]: {
-      metadata: { ...target, uid: 'id1' },
-      status: { conditions: [ready], vmName: 'guest', sessionSecretRef: { name: 'access' } },
-    },
-    [vm]: {
-      metadata: { namespace: 'demo', name: 'guest', ownerReferences: [{ ...owner }] },
-      spec: { nodeName: 'worker' },
-      status: { nodeName: 'worker', phase: 'Running', conditions: [ready, { type: 'NodeHealthy', status: 'True' }] },
-    },
-    [node]: {
-      metadata: { name: 'worker' },
-      status: { conditions: [ready], addresses: [{ type: 'ExternalIP', address: '192.0.2.1' }, { type: 'InternalIP', address: '2001:db8::1' }] },
-    },
-    [session]: {
-      metadata: { namespace: 'demo', name: 'access', ownerReferences: [{ ...owner }] },
-      data: { token: Buffer.from('synthetic').toString('base64') },
-    },
-  }
-  const reads: string[] = []
-  async function get(path: string, received: AbortSignal) {
-    assert.equal(received, signal)
-    reads.push(path)
-    return objects[path as keyof typeof objects]
-  }
-  return { get, reads, box: objects[sandbox], machine: objects[vm], host: objects[node], secret: objects[session] }
-}
-
 test('reads only named objects, prefers InternalIP and refreshes placement and token', async () => {
-  const f = fixture()
+  const f = fixture(signal)
   const first = await resolvePlacement(f.get, target, signal)
   assert.deepEqual(f.reads, [sandbox, vm, node, session])
   assert.deepEqual(first, { namespace: 'demo', uid: 'id1', vmName: 'guest', ip: '2001:db8::1', token: 'synthetic' })
@@ -75,7 +40,7 @@ const bad: Record<string, (f: ReturnType<typeof fixture>) => void> = {
 }
 for (const [reason, change] of Object.entries(bad)) {
   test(reason + ' prevents reading credentials', async () => {
-    const f = fixture()
+    const f = fixture(signal)
     change(f)
     await assert.rejects(resolvePlacement(f.get, target, signal))
     assert(!f.reads.some(path => path.includes('/secrets/')))
@@ -92,7 +57,7 @@ const invalidSession: Record<string, (f: ReturnType<typeof fixture>) => void> = 
 }
 for (const [reason, change] of Object.entries(invalidSession)) {
   test('session rejected for ' + reason, async () => {
-    const f = fixture()
+    const f = fixture(signal)
     change(f)
     await assert.rejects(resolvePlacement(f.get, target, signal), (err: Error) => {
       assert.match(err.message, /session|secret/i)
@@ -104,7 +69,7 @@ for (const [reason, change] of Object.entries(invalidSession)) {
 }
 
 test('invalid input and prior cancellation perform no reads', async () => {
-  const f = fixture()
+  const f = fixture(signal)
   await assert.rejects(resolvePlacement(f.get, { ...target, name: '..' }, signal))
   await assert.rejects(resolvePlacement(f.get, target, AbortSignal.abort()))
   assert.deepEqual(f.reads, [])

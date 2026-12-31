@@ -19,9 +19,10 @@ a separate guest credential bound to each sandbox. The caller authenticates
 with a VM-scoped bearer token. Keep the host port on a trusted network.
 
 The internal Go and TypeScript clients resolve placement. The TypeScript
-client takes an authenticated Kubernetes reader, looks up the endpoint and
-session for each command, and streams `Exec` output. It requires a trusted
-CA and DNS authority. A supported release still requires
+preview covers all eleven RPCs. It takes an authenticated Kubernetes reader
+and checks placement and session ownership on each call, including process
+cancellation. It requires a trusted CA and DNS authority. File streams use
+bounded in-memory Buffers in this client. A supported release still requires
 execution against a chart-installed gateway and a real guest, plus a versioned
 TypeScript SDK with a tested quickstart. The guestless Kind smoke test covers
 transport, authorization and the handover between expiring credentials.
