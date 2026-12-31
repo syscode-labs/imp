@@ -219,3 +219,22 @@ func TestNodeLossDoesNotDisableExpiry(t *testing.T) {
 	require.NoError(t, r.Get(t.Context(), req.NamespacedName, current))
 	require.False(t, current.DeletionTimestamp.IsZero())
 }
+
+func TestNodeLossInterruptedRescheduleCountsOnce(t *testing.T) {
+	vm := localSleepVM()
+	vm.Spec.RestartPolicy = &imp.RestartPolicy{Mode: "reschedule"}
+	vm.Status = imp.ImpVMStatus{Phase: imp.VMPhaseFailed, NodeName: vm.Spec.NodeName}
+	// Placement was cleared but the retry status write never reached the API.
+	vm.Spec.NodeName = ""
+	r := nodeLossFixture(t, vm)
+	req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(vm)}
+	for range 2 {
+		_, err := r.Reconcile(t.Context(), req)
+		require.NoError(t, err)
+	}
+	got := &imp.ImpVM{}
+	require.NoError(t, r.Get(t.Context(), req.NamespacedName, got))
+	require.Equal(t, imp.VMPhasePending, got.Status.Phase)
+	require.Equal(t, int32(1), got.Status.RestartCount)
+	require.NotNil(t, got.Status.NextRetryAfter)
+}

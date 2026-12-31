@@ -79,9 +79,6 @@ func parseDurationOrDefault(s string, def time.Duration) time.Duration {
 }
 
 // handleFailed processes a VM in the Failed phase, applying restart policy if set.
-//
-// Note: VMPhaseFailed is only reachable after a node was assigned and the VM started.
-// Spec.NodeName is therefore always set when this function is called.
 func (r *ImpVMReconciler) handleFailed(ctx context.Context, vm *impdevv1alpha1.ImpVM) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 	policy := vm.Spec.RestartPolicy
@@ -149,7 +146,7 @@ func (r *ImpVMReconciler) handleFailed(ctx context.Context, vm *impdevv1alpha1.I
 
 	// Clear placement before spending a retry. A rejected assignment change
 	// must leave the VM Failed so the controller can reconsider it.
-	if policy.Mode == "reschedule" {
+	if policy.Mode == "reschedule" && vm.Spec.NodeName != "" {
 		vm.Spec.NodeName = ""
 		if err := r.Patch(ctx, vm, patch); err != nil {
 			return ctrl.Result{}, err

@@ -123,8 +123,11 @@ func (r *ImpVMReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 		return ctrl.Result{}, nil
 	}
 
-	// 5. A lost assignment cannot make a node-local restore portable.
-	if vm.Spec.NodeName == "" && !requiresSuspendNode(vm) {
+	// 5. Clearing placement can succeed before the retry status is written.
+	// Let handleFailed finish that retry before scheduling a replacement.
+	retrying := vm.Status.Phase == impdevv1alpha1.VMPhaseFailed &&
+		vm.Spec.RestartPolicy != nil && vm.Spec.RestartPolicy.Mode == "reschedule"
+	if vm.Spec.NodeName == "" && !requiresSuspendNode(vm) && !retrying {
 		nodeName, err := r.schedule(ctx, vm)
 		if err != nil {
 			return ctrl.Result{}, err
