@@ -9,8 +9,12 @@ The elected operator checks the original node using the same capacity
 limits as a new placement. It serializes both decisions and reads current
 assignments directly from the API server. A node marked for deletion or
 reporting `NetworkUnavailable=True` cannot receive a new placement or a
-resume grant, even if it still reports `Ready=True`. The pending request
-stays on its original node. The operator checks again after two seconds
+resume grant, even if it still reports `Ready=True`. Every label in
+`spec.nodeSelector` must exist and match its requested value. For example,
+`node-role.kubernetes.io/worker: ""` requires the label with an empty value.
+
+If a required label disappears during suspension, the request stays on
+the original node. The operator checks again after two seconds
 when the node is full or ineligible. A status update to `Resuming` reserves
 capacity before the agent can start the guest. A stale write conflicts
 and must be reconciled again. The agent checks the live VM identity, node,

@@ -356,7 +356,7 @@ func filterByNodeSelector(nodes []corev1.Node, selector map[string]string) []cor
 	for _, node := range nodes {
 		match := true
 		for k, v := range selector {
-			if node.Labels[k] != v {
+			if value, ok := node.Labels[k]; !ok || value != v {
 				match = false
 				break
 			}

@@ -167,22 +167,28 @@ func TestAdmissionStaleWriteAndRetry(t *testing.T) {
 }
 
 func TestAdmissionWaitsForUsableNode(t *testing.T) {
-	for _, state := range []string{"network unavailable", "deleting"} {
+	for _, state := range []string{"network unavailable", "deleting", "missing label"} {
 		t.Run(state, func(t *testing.T) {
 			ctx := t.Context()
 			r, c, vms := admissionFixture(t, 1)
 			node := &core.Node{}
 			require.NoError(t, c.Get(ctx, client.ObjectKey{Name: "home"}, node))
-			if state == "deleting" {
+			const role = "node-role.kubernetes.io/worker"
+			switch state {
+			case "missing label":
+				require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(vms[0]), vms[0]))
+				vms[0].Spec.NodeSelector = map[string]string{role: ""}
+				require.NoError(t, c.Update(ctx, vms[0]))
+			case "deleting":
 				node.Finalizers = []string{"test.imp.dev/hold"}
 				require.NoError(t, c.Update(ctx, node))
 				require.NoError(t, c.Delete(ctx, node))
-			} else {
+			case "network unavailable":
 				node.Status.Conditions = append(node.Status.Conditions, core.NodeCondition{Type: core.NodeNetworkUnavailable, Status: core.ConditionTrue})
 				require.NoError(t, c.Status().Update(ctx, node))
 			}
 
-			cold := &imp.ImpVM{Spec: imp.ImpVMSpec{ClassRef: vms[0].Spec.ClassRef}}
+			cold := &imp.ImpVM{Spec: imp.ImpVMSpec{ClassRef: vms[0].Spec.ClassRef, NodeSelector: vms[0].Spec.NodeSelector}}
 			placement, err := r.schedule(ctx, cold)
 			require.NoError(t, err)
 			if placement != "" {
@@ -200,14 +206,23 @@ func TestAdmissionWaitsForUsableNode(t *testing.T) {
 			require.Equal(t, vms[0].Status.SuspendSnapshotPath, vm.Status.SuspendSnapshotPath)
 			require.Equal(t, "home", vm.Spec.NodeName)
 
-			if state == "network unavailable" {
+			switch state {
+			case "deleting":
+				return
+			case "missing label":
+				node.Labels[role] = ""
+				require.NoError(t, c.Update(ctx, node))
+			case "network unavailable":
 				node.Status.Conditions[1].Status = core.ConditionFalse
 				require.NoError(t, c.Status().Update(ctx, node))
-				_, err = r.Reconcile(ctx, req)
-				require.NoError(t, err)
-				require.NoError(t, c.Get(ctx, req.NamespacedName, vm))
-				require.Equal(t, imp.VMPhaseResuming, vm.Status.Phase)
 			}
+			placement, err = r.schedule(ctx, cold)
+			require.NoError(t, err)
+			require.Equal(t, "home", placement)
+			_, err = r.Reconcile(ctx, req)
+			require.NoError(t, err)
+			require.NoError(t, c.Get(ctx, req.NamespacedName, vm))
+			require.Equal(t, imp.VMPhaseResuming, vm.Status.Phase)
 		})
 	}
 }
