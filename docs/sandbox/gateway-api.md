@@ -218,7 +218,7 @@ The guest holds the file open but does not snapshot concurrent changes.
 | --- | --- |
 | Unary file payload | Reads return up to 1 MiB and set `truncated` for larger files. Larger writes return `ResourceExhausted`. |
 | Guest setup | After checking identity and VM, each gateway waits up to 5 seconds for transport readiness and a guest session. An earlier caller deadline takes precedence. The connection wait also ends at bearer expiry. |
-| Waiting requests | Up to 32 concurrent requests and 8 MiB total encoded protobuf size per gateway during setup. These limits exclude active operations and gRPC transport buffers. |
+| Waiting requests | Up to 32 concurrent requests and 8 MiB total encoded protobuf size per gateway during setup. An upload waiting for its first frame occupies one slot. Guest setup charges the encoded header size. These limits exclude active operations and gRPC transport buffers. |
 | Exec timeout | `timeout_seconds` includes guest setup. The default and maximum are 60 seconds. Zero or out-of-range values use the maximum. An earlier caller deadline wins. |
 | Exec output | 1 MiB of UTF-8 text across stdout and stderr combined. The updated guest enforces the limit while running. The gateway can check an older guest's output only after execution. |
 | File transfer | 64 MiB per stream, 64 KiB per chunk. A caller deadline of at most 60 seconds is required. |

@@ -17,7 +17,13 @@ func (s *Server) UploadFile(stream gwpb.SandboxGateway_UploadFileServer) error {
 	if err := sandboxfile.CheckDeadline(ctx); err != nil {
 		return err
 	}
+	// A client can open the stream without sending its first frame. Count
+	// that wait until connectGuest can charge the decoded header by size.
+	if !s.waiting.reserve(0) {
+		return status.Error(codes.ResourceExhausted, "gateway upload wait limit reached")
+	}
 	header, err := stream.Recv()
+	s.waiting.release(0)
 	if err = sandboxfile.CheckHeader(header.GetSize(), header.GetContent(), err); err != nil {
 		return err
 	}

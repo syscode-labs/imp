@@ -15,6 +15,42 @@ import (
 	gw "github.com/syscode-labs/imp/internal/proto/sandboxgateway"
 )
 
+func TestTransferHeaderWaitBounds(t *testing.T) {
+	s, _, _, vm := waitFixture(t)
+	client := gatewayClient(t, s)
+	ctx, stop := context.WithTimeout(t.Context(), 20*time.Second)
+	defer stop()
+	ctx = authed(ctx, "uid1", vm.Namespace, vm.VmName)
+	waitFor := func(count int) {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			s.waiting.mu.Lock()
+			defer s.waiting.mu.Unlock()
+			return s.waiting.count == count && s.waiting.bytes == 0
+		}, 3*time.Second, time.Millisecond)
+	}
+	pending, cancel := context.WithCancel(ctx)
+	defer cancel()
+	for range maxWaitingRequests {
+		_, err := client.UploadFile(pending)
+		require.NoError(t, err)
+	}
+	waitFor(maxWaitingRequests)
+	_, err := client.Stat(ctx, &gw.StatRequest{Vm: vm, Path: "/file"})
+	require.Equal(t, codes.ResourceExhausted, status.Code(err))
+	probe := func() codes.Code {
+		stream, err := client.UploadFile(ctx)
+		require.NoError(t, err)
+		_, err = stream.CloseAndRecv()
+		return status.Code(err)
+	}
+	require.Equal(t, codes.ResourceExhausted, probe())
+	cancel()
+	waitFor(0)
+	require.Equal(t, codes.InvalidArgument, probe()) // Empty header now reaches validation.
+	waitFor(0)
+}
+
 type legacyFileGuest struct {
 	pb.UnimplementedSandboxControlServer
 	opened atomic.Int32
