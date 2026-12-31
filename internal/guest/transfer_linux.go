@@ -18,10 +18,12 @@ import (
 	"github.com/syscode-labs/imp/internal/sandboxfile"
 )
 
-func transferError(err error) error {
+func fileError(err error) error {
 	switch {
 	case errors.Is(err, unix.ENOENT):
 		return status.Error(codes.NotFound, "file or parent directory not found")
+	case errors.Is(err, unix.EISDIR), errors.Is(err, unix.ENOTDIR), errors.Is(err, unix.ENOTEMPTY):
+		return status.Error(codes.FailedPrecondition, "operation does not match file or directory state")
 	case errors.Is(err, unix.EEXIST):
 		return status.Error(codes.AlreadyExists, "upload destination exists")
 	case errors.Is(err, unix.EACCES), errors.Is(err, unix.EPERM), errors.Is(err, unix.ELOOP):
@@ -46,7 +48,7 @@ func transferParent(path string) (int, string, error) {
 		Flags: unix.O_DIRECTORY | unix.O_CLOEXEC | unix.O_PATH, Resolve: unix.RESOLVE_NO_SYMLINKS,
 	})
 	if err != nil {
-		return -1, "", transferError(err)
+		return -1, "", fileError(err)
 	}
 	return dir, filepath.Base(path), nil
 }
@@ -72,7 +74,7 @@ func (s *SandboxServer) UploadFile(stream pb.SandboxControl_UploadFileServer) er
 	tmp := ".imp-upload-" + rand.Text()
 	fd, err := unix.Openat(dir, tmp, unix.O_WRONLY|unix.O_CLOEXEC|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW, 0600)
 	if err != nil {
-		return transferError(err)
+		return fileError(err)
 	}
 	file := os.NewFile(uintptr(fd), tmp)
 	defer func() {
@@ -91,7 +93,7 @@ func (s *SandboxServer) UploadFile(stream pb.SandboxControl_UploadFileServer) er
 		return chunk.Content, nil
 	}, func(data []byte) error {
 		if _, err := file.Write(data); err != nil {
-			return transferError(err)
+			return fileError(err)
 		}
 		return nil
 	})
@@ -100,7 +102,7 @@ func (s *SandboxServer) UploadFile(stream pb.SandboxControl_UploadFileServer) er
 		return err
 	}
 	if closeErr != nil {
-		return transferError(closeErr)
+		return fileError(closeErr)
 	}
 	if err = s.verifySession(header.SessionId); err != nil {
 		return err
@@ -109,7 +111,7 @@ func (s *SandboxServer) UploadFile(stream pb.SandboxControl_UploadFileServer) er
 		return status.FromContextError(err).Err()
 	}
 	if err = unix.Renameat2(dir, tmp, dir, name, unix.RENAME_NOREPLACE); err != nil {
-		return transferError(err)
+		return fileError(err)
 	}
 	tmp = ""
 	return stream.SendAndClose(&pb.WriteFileResponse{BytesWritten: header.Size})
@@ -129,13 +131,13 @@ func (s *SandboxServer) DownloadFile(req *pb.ReadFileRequest, stream pb.SandboxC
 	defer unix.Close(dir) //nolint:errcheck
 	fd, err := unix.Openat(dir, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
 	if err != nil {
-		return transferError(err)
+		return fileError(err)
 	}
 	file := os.NewFile(uintptr(fd), name)
 	defer file.Close() //nolint:errcheck
 	info, err := file.Stat()
 	if err != nil {
-		return transferError(err)
+		return fileError(err)
 	}
 	if !info.Mode().IsRegular() {
 		return status.Error(codes.InvalidArgument, "expected a regular file")

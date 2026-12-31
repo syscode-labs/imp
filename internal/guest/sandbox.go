@@ -118,15 +118,15 @@ func (s *SandboxServer) sessionDone(id string) (<-chan struct{}, error) {
 // obviously malformed paths, not containment.
 func safePath(p string) (string, error) {
 	if p == "" {
-		return "", fmt.Errorf("path is required")
+		return "", status.Error(codes.InvalidArgument, "path is required")
 	}
 	if strings.Contains(p, "\x00") {
-		return "", fmt.Errorf("path contains NUL")
+		return "", status.Error(codes.InvalidArgument, "path contains NUL")
 	}
 	clean := filepath.Clean("/" + p)
 	if strings.HasPrefix(clean, "/proc/") || strings.HasPrefix(clean, "/sys/") ||
 		clean == "/proc" || clean == "/sys" {
-		return "", fmt.Errorf("path %q is not accessible", p)
+		return "", status.Error(codes.PermissionDenied, "file path is not accessible")
 	}
 	return clean, nil
 }
@@ -143,22 +143,22 @@ func (s *SandboxServer) ReadFile(ctx context.Context, req *pb.ReadFileRequest) (
 
 	f, err := os.OpenFile(path, os.O_RDONLY, 0) //nolint:gosec // path cleaned above
 	if err != nil {
-		return nil, err
+		return nil, fileError(err)
 	}
 	defer f.Close() //nolint:errcheck
 
 	info, err := f.Stat()
 	if err != nil {
-		return nil, err
+		return nil, fileError(err)
 	}
 	if info.IsDir() {
-		return nil, fmt.Errorf("%s is a directory", path)
+		return nil, status.Error(codes.FailedPrecondition, "cannot read a directory as a file")
 	}
 
 	content := make([]byte, min64(info.Size(), maxFilePayload))
 	n, err := io.ReadFull(f, content)
 	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
-		return nil, err
+		return nil, fileError(err)
 	}
 	return &pb.ReadFileResponse{
 		Content:   content[:n],
@@ -191,13 +191,13 @@ func (s *SandboxServer) WriteFile(ctx context.Context, req *pb.WriteFileRequest)
 	}
 	f, err := os.OpenFile(path, flags, mode) //nolint:gosec // path cleaned; mode caller-chosen
 	if err != nil {
-		return nil, err
+		return nil, fileError(err)
 	}
 	defer f.Close() //nolint:errcheck
 
 	n, err := f.Write(req.Content)
 	if err != nil {
-		return nil, err
+		return nil, fileError(err)
 	}
 	return &pb.WriteFileResponse{BytesWritten: int64(n)}, nil
 }
@@ -214,7 +214,7 @@ func (s *SandboxServer) ListDir(ctx context.Context, req *pb.ListDirRequest) (*p
 
 	entries, err := os.ReadDir(path)
 	if err != nil {
-		return nil, err
+		return nil, fileError(err)
 	}
 	out := make([]*pb.FileEntry, 0, len(entries))
 	for _, e := range entries {
@@ -240,7 +240,7 @@ func (s *SandboxServer) Stat(ctx context.Context, req *pb.StatRequest) (*pb.Stat
 
 	info, err := os.Stat(path)
 	if err != nil {
-		return nil, err
+		return nil, fileError(err)
 	}
 	return &pb.StatResponse{
 		Size:         info.Size(),
@@ -255,19 +255,24 @@ func (s *SandboxServer) Remove(ctx context.Context, req *pb.RemoveRequest) (*pb.
 	if err := s.verifySession(req.SessionId); err != nil {
 		return nil, err
 	}
-	switch req.Path {
-	case "", "/", "/proc", "/sys", "/usr", "/bin", "/sbin", "/etc", "/var", "/home":
-		return nil, fmt.Errorf("refusing to remove %q", req.Path)
-	}
 	path, err := safePath(req.Path)
 	if err != nil {
 		return nil, err
 	}
-
-	if req.Recursive {
-		return &pb.RemoveResponse{}, os.RemoveAll(path)
+	// Check the same normalized path that the filesystem will receive.
+	switch path {
+	case "/", "/usr", "/bin", "/sbin", "/etc", "/var", "/home":
+		return nil, status.Error(codes.PermissionDenied, "refusing to remove a protected directory")
 	}
-	return &pb.RemoveResponse{}, os.Remove(path)
+	if req.Recursive {
+		err = os.RemoveAll(path)
+	} else {
+		err = os.Remove(path)
+	}
+	if err != nil {
+		return nil, fileError(err)
+	}
+	return &pb.RemoveResponse{}, nil
 }
 
 func min64(a, b int64) int64 {

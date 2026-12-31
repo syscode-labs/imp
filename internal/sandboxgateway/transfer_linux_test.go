@@ -29,6 +29,46 @@ func transferStack(t *testing.T) (gw.SandboxGatewayClient, context.Context, *gw.
 	return c, authed(ctx, "uid1", "ns1", "vm1"), &gw.VMRef{Namespace: "ns1", VmName: "vm1"}
 }
 
+func TestUnaryFileErrors(t *testing.T) {
+	c, ctx, vm := transferStack(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "missing", "file")
+	check := func(err error, want codes.Code) {
+		t.Helper()
+		require.Equal(t, want, status.Code(err))
+		require.NotContains(t, status.Convert(err).Message(), dir)
+	}
+
+	_, err := c.ReadFile(ctx, &gw.ReadFileRequest{Vm: vm, Path: path})
+	check(err, codes.NotFound)
+	_, err = c.WriteFile(ctx, &gw.WriteFileRequest{Vm: vm, Path: path})
+	check(err, codes.NotFound)
+	_, err = c.ListDir(ctx, &gw.ListDirRequest{Vm: vm, Path: path})
+	check(err, codes.NotFound)
+	_, err = c.Stat(ctx, &gw.StatRequest{Vm: vm, Path: path})
+	check(err, codes.NotFound)
+	_, err = c.Remove(ctx, &gw.RemoveRequest{Vm: vm, Path: path})
+	check(err, codes.NotFound)
+	_, err = c.Remove(ctx, &gw.RemoveRequest{Vm: vm, Path: path, Recursive: true})
+	require.NoError(t, err)
+
+	_, err = c.Stat(ctx, &gw.StatRequest{Vm: vm, Path: ""})
+	check(err, codes.InvalidArgument)
+	_, err = c.Stat(ctx, &gw.StatRequest{Vm: vm, Path: "/proc/self"})
+	check(err, codes.PermissionDenied)
+	_, err = c.ReadFile(ctx, &gw.ReadFileRequest{Vm: vm, Path: dir})
+	check(err, codes.FailedPrecondition)
+	_, err = c.WriteFile(ctx, &gw.WriteFileRequest{Vm: vm, Path: dir})
+	check(err, codes.FailedPrecondition)
+	leaf := filepath.Join(dir, "leaf")
+	require.NoError(t, os.WriteFile(leaf, nil, 0o600))
+	_, err = c.ListDir(ctx, &gw.ListDirRequest{Vm: vm, Path: leaf})
+	check(err, codes.FailedPrecondition)
+	_, err = c.Remove(ctx, &gw.RemoveRequest{Vm: vm, Path: dir})
+	check(err, codes.FailedPrecondition)
+	require.FileExists(t, leaf)
+}
+
 func TestTransferRoundTrip(t *testing.T) {
 	c, ctx, vm := transferStack(t)
 	for _, size := range []int{0, 64 << 10, (1 << 20) + 17} {

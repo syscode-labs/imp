@@ -247,6 +247,17 @@ The first frame shares the gateway's 32 waiting slots. The input limit is
 may follow the start. Terminal output has its own 1 MiB limit. A limit
 error can follow partial output.
 
+## Unary file errors
+
+Upgrade the guest agent to get consistent gRPC file errors. Older agents can
+return `Unknown` for filesystem failures. Check the status code instead of
+parsing the server message. A missing file or parent returns `NotFound`.
+A write can create a file in an existing directory. Recursive removal of an
+absent path still succeeds. Reading a directory as a file, listing a file as
+a directory or removing a nonempty directory without recursion returns
+`FailedPrecondition`. A protected directory cannot be removed under a
+different spelling of its path.
+
 ## Streaming files
 
 Upgrade both the gateway and guest agent to use these two methods. An older
@@ -314,11 +325,11 @@ Check whether a write or command ran before deciding to retry.
 | Code | Meaning | Caller action |
 | --- | --- | --- |
 | `Unauthenticated` | Missing, invalid or expired bearer metadata. | Refresh credentials and verify all metadata values. |
-| `PermissionDenied` | `VMRef` does not match the authenticated sandbox scope. | Do not retry; correct the target sandbox. |
+| `PermissionDenied` | The VM is outside the authenticated sandbox or the guest denied the path. | Check the target and path before retrying. |
 | `InvalidArgument` | Missing VM identity, command, or other malformed request data. | Correct the request. |
 | `Unavailable` | The socket is missing or guest transport is unavailable. | Re-resolve placement. Retry only safe operations with bounded backoff. |
-| `FailedPrecondition` | The gateway lacks socket access or the guest rejected session setup. | Check the gateway identity, socket access and guest configuration before retrying. |
-| `ResourceExhausted` | The gateway queue or guest process limit is full, a unary write exceeds 1 MiB, a stream exceeds 64 MiB or command output exceeds 1 MiB. | Back off on overload. Reduce file size or command output. Check command effects before retrying. |
+| `FailedPrecondition` | The gateway lacks socket access, the guest rejected setup or a file operation is incompatible with the target. | Check access, setup and the target file type. |
+| `ResourceExhausted` | The guest filesystem, gateway queue or guest process limit is full, a unary write exceeds 1 MiB, a stream exceeds 64 MiB or command output exceeds 1 MiB. | Back off on overload. Reduce file size or command output. Check command effects before retrying. |
 | `NotFound` | No active process matches the handle or a file path is missing. | Check the original stream or verify the path. |
 | `AlreadyExists` | The upload destination exists. | Check its contents before choosing another path. |
 | `Canceled` | The caller canceled or closed terminal input. | Inspect the result before restarting. |
