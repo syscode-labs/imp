@@ -121,7 +121,7 @@ func TestScaleToZeroRuntimeWakeSourceWakesOnRuntimeObservedFrame(t *testing.T) {
 	t.Cleanup(func() { _ = server.Close() })
 
 	a := activator{reg: reg, src: source.src, reader: cache, node: "local"}
-	if _, _, err = source.observe(key, "imptap-x", time.Minute, time.Now()); err != nil {
+	if _, _, err = source.observe(sztVM(key.Namespace, key.Name), "imptap-x", time.Minute, time.Now()); err != nil {
 		t.Fatalf("observe() error = %v", err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())

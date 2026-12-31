@@ -41,14 +41,14 @@ func TestScaleToZeroRuntimeLinkStatsUsesRuntimeUnixSocket(t *testing.T) {
 	sz := NewLinuxScaleToZeroWithRuntime(runtimeapi.NewClient(endpoint), 1, time.Second)
 	key := types.NamespacedName{Namespace: "default", Name: "worker"}
 	t0 := time.Now()
-	idle, _, err := sz.observe(key, wantTAP, time.Minute, t0)
+	idle, _, err := sz.observe(sztVM(key.Namespace, key.Name), wantTAP, time.Minute, t0)
 	if err != nil {
 		t.Fatalf("first observe() error = %v", err)
 	}
 	if idle {
 		t.Fatal("first observe() reported idle")
 	}
-	idle, _, err = sz.observe(key, wantTAP, time.Minute, t0.Add(2*time.Minute))
+	idle, _, err = sz.observe(sztVM(key.Namespace, key.Name), wantTAP, time.Minute, t0.Add(2*time.Minute))
 	if err != nil {
 		t.Fatalf("second observe() error = %v", err)
 	}

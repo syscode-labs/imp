@@ -201,8 +201,11 @@ type ScaleToZero struct {
 }
 
 type idleSample struct {
-	bytes uint64
-	since time.Time
+	uid        types.UID
+	pid        int64
+	generation int64
+	bytes      uint64
+	since      time.Time
 }
 
 func newScaleToZero(stats linkStatsFunc, src PacketSource, interval time.Duration, bufSize int) *ScaleToZero {
@@ -227,7 +230,8 @@ func newScaleToZero(stats linkStatsFunc, src PacketSource, interval time.Duratio
 // open connection (long-poll, pooled DB conn), which the resume must transparently
 // re-establish or the connection breaks. Combining with the guest CPU-idle signal
 // is an open design question; not built here.
-func (s *ScaleToZero) observe(key types.NamespacedName, iface string, idleTimeout time.Duration, now time.Time) (idle bool, lastActivity time.Time, err error) {
+func (s *ScaleToZero) observe(vm *impdevv1alpha1.ImpVM, iface string, idleTimeout time.Duration, now time.Time) (idle bool, lastActivity time.Time, err error) {
+	key := client.ObjectKeyFromObject(vm)
 	b, err := s.stats(iface)
 	if err != nil {
 		return false, time.Time{}, err
@@ -235,8 +239,9 @@ func (s *ScaleToZero) observe(key types.NamespacedName, iface string, idleTimeou
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	prev, ok := s.samples[key]
-	if !ok || b != prev.bytes {
-		s.samples[key] = idleSample{bytes: b, since: now}
+	// A name and even a TAP counter can be reused by another process.
+	if !ok || prev.uid != vm.UID || prev.pid != vm.Status.RuntimePID || prev.generation != vm.Generation || b != prev.bytes {
+		s.samples[key] = idleSample{uid: vm.UID, pid: vm.Status.RuntimePID, generation: vm.Generation, bytes: b, since: now}
 		return false, now, nil
 	}
 	return now.Sub(prev.since) >= idleTimeout, prev.since, nil

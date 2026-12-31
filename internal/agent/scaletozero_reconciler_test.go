@@ -65,7 +65,7 @@ var _ = Describe("ImpVM Agent: scale-to-zero", func() {
 
 		// Seed the idle sample as if traffic last moved an hour ago, so the probe
 		// (default 5m idleTimeout) sees the VM as idle immediately.
-		sz.samples[key] = idleSample{bytes: bytes, since: time.Now().Add(-time.Hour)}
+		sz.samples[key] = idleSample{uid: vm.UID, pid: vm.Status.RuntimePID, generation: vm.Generation, bytes: bytes, since: time.Now().Add(-time.Hour)}
 
 		_, err = r.Reconcile(ctx, req)
 		Expect(err).NotTo(HaveOccurred())

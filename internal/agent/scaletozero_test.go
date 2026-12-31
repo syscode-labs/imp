@@ -238,18 +238,18 @@ func TestWakeRegistry_ReregisterDropsOldIP(t *testing.T) {
 func TestObserve_IdleAfterTimeout(t *testing.T) {
 	var bytes uint64 = 100
 	sz := newScaleToZero(func(string) (uint64, error) { return bytes, nil }, nil, time.Second, 8)
-	key := client.ObjectKeyFromObject(sztVM("ns", "web"))
+	vm := sztVM("ns", "web")
 	t0 := time.Now()
 
-	if idle, _, _ := sz.observe(key, "tap0", time.Minute, t0); idle {
+	if idle, _, _ := sz.observe(vm, "tap0", time.Minute, t0); idle {
 		t.Fatal("first sample must never be idle (grace window)")
 	}
 	// Same byte count, within timeout → still not idle.
-	if idle, _, _ := sz.observe(key, "tap0", time.Minute, t0.Add(30*time.Second)); idle {
+	if idle, _, _ := sz.observe(vm, "tap0", time.Minute, t0.Add(30*time.Second)); idle {
 		t.Fatal("within idleTimeout should not be idle")
 	}
 	// Same byte count, past timeout → idle.
-	if idle, _, _ := sz.observe(key, "tap0", time.Minute, t0.Add(90*time.Second)); !idle {
+	if idle, _, _ := sz.observe(vm, "tap0", time.Minute, t0.Add(90*time.Second)); !idle {
 		t.Fatal("past idleTimeout with no traffic should be idle")
 	}
 }
@@ -257,12 +257,12 @@ func TestObserve_IdleAfterTimeout(t *testing.T) {
 func TestObserve_TrafficResetsClock(t *testing.T) {
 	var bytes uint64 = 100
 	sz := newScaleToZero(func(string) (uint64, error) { return bytes, nil }, nil, time.Second, 8)
-	key := client.ObjectKeyFromObject(sztVM("ns", "web"))
+	vm := sztVM("ns", "web")
 	t0 := time.Now()
 
-	sz.observe(key, "tap0", time.Minute, t0)
+	sz.observe(vm, "tap0", time.Minute, t0)
 	bytes = 500 // traffic happened
-	idle, lastActivity, _ := sz.observe(key, "tap0", time.Minute, t0.Add(90*time.Second))
+	idle, lastActivity, _ := sz.observe(vm, "tap0", time.Minute, t0.Add(90*time.Second))
 	if idle {
 		t.Fatal("traffic must reset the idle clock")
 	}
@@ -270,7 +270,7 @@ func TestObserve_TrafficResetsClock(t *testing.T) {
 		t.Fatalf("lastActivity should be the traffic time, got %v", lastActivity)
 	}
 	// Now idle from the reset point.
-	if idle, _, _ := sz.observe(key, "tap0", time.Minute, t0.Add(90*time.Second).Add(2*time.Minute)); !idle {
+	if idle, _, _ := sz.observe(vm, "tap0", time.Minute, t0.Add(90*time.Second).Add(2*time.Minute)); !idle {
 		t.Fatal("should be idle a full timeout after the reset")
 	}
 }
