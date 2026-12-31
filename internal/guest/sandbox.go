@@ -16,7 +16,6 @@ import (
 	"os"
 	"strings"
 	"sync"
-	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -43,7 +42,7 @@ type SandboxServer struct {
 
 	mu       sync.Mutex
 	token    string
-	sessions map[string]time.Time
+	sessions map[string]chan struct{}
 }
 
 // maxFilePayload caps ReadFile/WriteFile payloads (1 MiB). Oversize reads
@@ -55,7 +54,7 @@ const maxFilePayload = 1 << 20
 func NewSandboxServer() *SandboxServer {
 	return &SandboxServer{
 		token:    os.Getenv(envSandboxControlToken),
-		sessions: map[string]time.Time{},
+		sessions: map[string]chan struct{}{},
 	}
 }
 
@@ -77,7 +76,7 @@ func (s *SandboxServer) OpenSession(_ context.Context, req *pb.OpenSessionReques
 	}
 
 	s.mu.Lock()
-	s.sessions[id] = time.Now()
+	s.sessions[id] = make(chan struct{})
 	s.mu.Unlock()
 	return &pb.OpenSessionResponse{SessionId: id, ExecStream: true}, nil
 }
@@ -85,22 +84,30 @@ func (s *SandboxServer) OpenSession(_ context.Context, req *pb.OpenSessionReques
 // CloseSession invalidates a session handle.
 func (s *SandboxServer) CloseSession(_ context.Context, req *pb.CloseSessionRequest) (*pb.CloseSessionResponse, error) {
 	s.mu.Lock()
-	delete(s.sessions, req.SessionId)
+	if done, ok := s.sessions[req.SessionId]; ok {
+		delete(s.sessions, req.SessionId)
+		close(done)
+	}
 	s.mu.Unlock()
 	return &pb.CloseSessionResponse{}, nil
 }
 
 func (s *SandboxServer) verifySession(id string) error {
+	_, err := s.sessionDone(id)
+	return err
+}
+
+func (s *SandboxServer) sessionDone(id string) (<-chan struct{}, error) {
 	if !s.Enabled() {
-		return ErrSandboxDisabled
+		return nil, ErrSandboxDisabled
 	}
 	s.mu.Lock()
-	_, ok := s.sessions[id]
+	done, ok := s.sessions[id]
 	s.mu.Unlock()
 	if !ok {
-		return ErrUnknownSession
+		return nil, ErrUnknownSession
 	}
-	return nil
+	return done, nil
 }
 
 // safePath rejects absolute traversals outside a rooted working tree

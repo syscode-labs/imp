@@ -32,6 +32,7 @@ const (
 	SandboxGateway_Remove_FullMethodName       = "/sandboxgateway.SandboxGateway/Remove"
 	SandboxGateway_UploadFile_FullMethodName   = "/sandboxgateway.SandboxGateway/UploadFile"
 	SandboxGateway_DownloadFile_FullMethodName = "/sandboxgateway.SandboxGateway/DownloadFile"
+	SandboxGateway_Terminal_FullMethodName     = "/sandboxgateway.SandboxGateway/Terminal"
 )
 
 // SandboxGatewayClient is the client API for SandboxGateway service.
@@ -54,6 +55,8 @@ type SandboxGatewayClient interface {
 	UploadFile(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[UploadFileRequest, WriteFileResponse], error)
 	// DownloadFile sends fixed-size chunks with the total size in each response.
 	DownloadFile(ctx context.Context, in *ReadFileRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[ReadFileResponse], error)
+	// Terminal runs one command on a foreground Linux pseudo-terminal.
+	Terminal(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[TerminalRequest, TerminalFrame], error)
 }
 
 type sandboxGatewayClient struct {
@@ -165,6 +168,19 @@ func (c *sandboxGatewayClient) DownloadFile(ctx context.Context, in *ReadFileReq
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type SandboxGateway_DownloadFileClient = grpc.ServerStreamingClient[ReadFileResponse]
 
+func (c *sandboxGatewayClient) Terminal(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[TerminalRequest, TerminalFrame], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &SandboxGateway_ServiceDesc.Streams[3], SandboxGateway_Terminal_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[TerminalRequest, TerminalFrame]{ClientStream: stream}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type SandboxGateway_TerminalClient = grpc.BidiStreamingClient[TerminalRequest, TerminalFrame]
+
 // SandboxGatewayServer is the server API for SandboxGateway service.
 // All implementations must embed UnimplementedSandboxGatewayServer
 // for forward compatibility.
@@ -185,6 +201,8 @@ type SandboxGatewayServer interface {
 	UploadFile(grpc.ClientStreamingServer[UploadFileRequest, WriteFileResponse]) error
 	// DownloadFile sends fixed-size chunks with the total size in each response.
 	DownloadFile(*ReadFileRequest, grpc.ServerStreamingServer[ReadFileResponse]) error
+	// Terminal runs one command on a foreground Linux pseudo-terminal.
+	Terminal(grpc.BidiStreamingServer[TerminalRequest, TerminalFrame]) error
 	mustEmbedUnimplementedSandboxGatewayServer()
 }
 
@@ -218,6 +236,9 @@ func (UnimplementedSandboxGatewayServer) UploadFile(grpc.ClientStreamingServer[U
 }
 func (UnimplementedSandboxGatewayServer) DownloadFile(*ReadFileRequest, grpc.ServerStreamingServer[ReadFileResponse]) error {
 	return status.Error(codes.Unimplemented, "method DownloadFile not implemented")
+}
+func (UnimplementedSandboxGatewayServer) Terminal(grpc.BidiStreamingServer[TerminalRequest, TerminalFrame]) error {
+	return status.Error(codes.Unimplemented, "method Terminal not implemented")
 }
 func (UnimplementedSandboxGatewayServer) mustEmbedUnimplementedSandboxGatewayServer() {}
 func (UnimplementedSandboxGatewayServer) testEmbeddedByValue()                        {}
@@ -359,6 +380,13 @@ func _SandboxGateway_DownloadFile_Handler(srv interface{}, stream grpc.ServerStr
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type SandboxGateway_DownloadFileServer = grpc.ServerStreamingServer[ReadFileResponse]
 
+func _SandboxGateway_Terminal_Handler(srv interface{}, stream grpc.ServerStream) error {
+	return srv.(SandboxGatewayServer).Terminal(&grpc.GenericServerStream[TerminalRequest, TerminalFrame]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type SandboxGateway_TerminalServer = grpc.BidiStreamingServer[TerminalRequest, TerminalFrame]
+
 // SandboxGateway_ServiceDesc is the grpc.ServiceDesc for SandboxGateway service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -402,6 +430,12 @@ var SandboxGateway_ServiceDesc = grpc.ServiceDesc{
 			StreamName:    "DownloadFile",
 			Handler:       _SandboxGateway_DownloadFile_Handler,
 			ServerStreams: true,
+		},
+		{
+			StreamName:    "Terminal",
+			Handler:       _SandboxGateway_Terminal_Handler,
+			ServerStreams: true,
+			ClientStreams: true,
 		},
 	},
 	Metadata: "sandboxgateway/gateway.proto",

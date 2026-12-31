@@ -25,6 +25,8 @@ service SandboxGateway {
   rpc UploadFile(stream UploadFileRequest) returns (WriteFileResponse);
   // DownloadFile sends fixed-size chunks with the total size in each response.
   rpc DownloadFile(ReadFileRequest) returns (stream ReadFileResponse);
+  // Terminal runs one command on a foreground Linux pseudo-terminal.
+  rpc Terminal(stream TerminalRequest) returns (stream TerminalFrame);
 }
 
 // VMRef identifies the target sandbox's backing VM. Namespace + VM name map
@@ -117,4 +119,20 @@ message UploadFileRequest {
   string path = 2;
   int64 size = 3;
   bytes content = 4;
+}
+
+// Start with a target, command and dimensions. Then send input or a resize.
+message TerminalRequest {
+  VMRef vm = 1;
+  repeated string command = 2;
+  uint32 rows = 3;
+  uint32 cols = 4;
+  bytes input = 5;
+}
+
+// A terminal combines stdout and stderr. Only the final frame has an exit code.
+message TerminalFrame {
+  bytes output = 1;
+  int32 exit_code = 2;
+  bool final = 3;
 }

@@ -150,6 +150,7 @@ message VMRef {
 | RPC | Type | Purpose |
 | --- | --- | --- |
 | `Exec` | Server streaming | Returns stdout and stderr as the command writes them. A completed command ends with `final=true` and `exit_code`. |
+| `Terminal` | Bidirectional streaming | Runs one foreground PTY command with input and resize. |
 | `ReadFile` | Unary | Reads a guest file, returning content, total size, and truncation state. |
 | `WriteFile` | Unary | Writes or appends guest file content; returns bytes written. |
 | `UploadFile` | Client streaming | Creates one new file in the guest. |
@@ -171,6 +172,41 @@ be partial and the command may already have changed state. Check the result
 before running it again. On cancellation or timeout the updated Linux guest
 signals the foreground process group. Processes that start a separate session
 or leave the group can outlive it. Background jobs are unsupported.
+
+## Foreground terminal
+
+`Terminal` runs one command on a Linux pseudo-terminal (PTY) over one
+bidirectional stream. Upgrade both the gateway and guest agent. The guest
+needs `/dev/ptmx` and a mounted devpts filesystem at `/dev/pts`. A missing
+terminal can return `FailedPrecondition`. An older peer can return
+`Unimplemented`. The gateway never retries the command as `Exec`.
+
+1. Authenticate as for `Exec`. Set a deadline of 60 seconds or less before
+   opening the stream. A shorter deadline allows for transport rounding.
+   Send one `TerminalRequest` with `vm`, an argument vector in `command`,
+   and nonzero `rows` and `cols` up to 65,535. Leave `input` empty.
+2. Read continuously while writing. Send either nonempty `input` bytes or
+   a new pair of dimensions in each later frame. Omit `vm` and `command`.
+   The terminal controls echo and line discipline. A program reading a
+   line usually needs a newline.
+3. Treat `output` as bytes. The PTY combines stdout and stderr and can
+   include carriage returns, escape sequences and non-UTF-8 data. Keep
+   the sending side open until the response with `final=true`. Check
+   `exit_code` and the final RPC status. A signal can produce exit code
+   `-1`.
+
+Closing the sending side hangs up the terminal. Cancellation, a lost
+connection, the caller deadline, bearer expiry or guest session closure
+can interrupt the command. The Linux guest stops the original process
+group on interruption and after its leader exits. A program that starts a
+separate process group or session can outlive it. Do not use this RPC to
+manage background jobs. There is no reattachment or automatic replay.
+Check any effects before running a command again.
+
+The first frame shares the gateway's 32 waiting slots. The input limit is
+16 KiB per frame and 1 MiB in total. At most 4,096 input and resize frames
+may follow the start. Terminal output has its own 1 MiB limit. A limit
+error can follow partial output.
 
 ## Streaming files
 
@@ -221,6 +257,7 @@ The guest holds the file open but does not snapshot concurrent changes.
 | Waiting requests | Up to 32 concurrent requests and 8 MiB total encoded protobuf size per gateway during setup. An upload waiting for its first frame occupies one slot. Guest setup charges the encoded header size. These limits exclude active operations and gRPC transport buffers. |
 | Exec timeout | `timeout_seconds` includes guest setup. The default and maximum are 60 seconds. Zero or out-of-range values use the maximum. An earlier caller deadline wins. |
 | Exec output | 1 MiB of UTF-8 text across stdout and stderr combined. The updated guest enforces the limit while running. The gateway can check an older guest's output only after execution. |
+| Terminal | One stream per command. A deadline of at most 60 seconds is required. See [foreground terminal](#foreground-terminal) for input, resize and output limits. |
 | File transfer | 64 MiB per stream, 64 KiB per chunk. A caller deadline of at most 60 seconds is required. |
 | Paths | The guest agent enforces file-operation behavior. The gateway mounts the host socket directory read-only. |
 
@@ -243,6 +280,7 @@ Check whether a write or command ran before deciding to retry.
 | `FailedPrecondition` | The gateway lacks socket access or the guest rejected session setup. | Check the gateway identity, socket access and guest configuration before retrying. |
 | `ResourceExhausted` | The gateway queue is full, a unary write exceeds 1 MiB, a stream exceeds 64 MiB or command output exceeds 1 MiB. | Back off on overload. Reduce file size or command output. Check command effects before retrying. |
 | `AlreadyExists` | The upload destination exists. | Check its contents before choosing another path. |
+| `Canceled` | The caller canceled or closed terminal input. | Inspect the result before restarting. |
 | `Unimplemented` | A peer lacks the streaming RPC. | Upgrade both peers. |
 | `DataLoss` | A file stream was incomplete, output contained invalid UTF-8 or the guest stream ended without an exit status. | Treat the result as incomplete. Check command effects before retrying. |
 | `DeadlineExceeded` | The caller, setup or execution deadline expired. | Determine whether the operation may have completed before retrying. |
