@@ -21,7 +21,7 @@ import (
 const egressServiceRange = "10.96.0.40/29"
 
 var _ = Describe("Guest Service egress", Label("service-egress"), func() {
-	It("checks both Service addresses and translated Pod destinations against guest policy", func() {
+	It("checks Service, translated Pod and local metadata destinations against guest policy", func() {
 		if os.Getenv("IMP_E2E_REAL_AGENT") != "true" || os.Getenv("IMP_E2E_SERVICE_EGRESS") != "true" {
 			Skip("requires the disposable service egress job")
 		}
@@ -125,13 +125,26 @@ spec:
 			return count
 		}
 		request := func(vm, ip string) (int32, string, error) {
-			return execInVM(vm, "/bin/busybox", "wget", "-T", "3", "-q", "-O", "-", "http://"+ip+":8080/health")
+			url := "http://" + ip + ":8080/health"
+			if ip == metadataIP {
+				loopback := kubectl("exec", "-n", namespace, runtimePod, "--", "ip", "-4", "addr", "show", "dev", "lo")
+				var err error
+				url, err = metadataHealthURL(loopback)
+				if err != nil {
+					return 0, "", err
+				}
+			}
+			return execInVM(vm, "/bin/busybox", "wget", "-Y", "off", "-T", "3", "-q", "-O", "-", url)
 		}
 		checkAllowed := func(g Gomega, ip string) {
 			code, out, err := request(name, ip)
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(code).To(BeZero(), out)
-			g.Expect(strings.TrimSpace(out)).To(Equal("OK"))
+			if ip == metadataIP {
+				g.Expect(strings.TrimSpace(out)).To(BeEmpty())
+			} else {
+				g.Expect(strings.TrimSpace(out)).To(Equal("OK"))
+			}
 		}
 		checkDenied := func(vm, ip, table, chain, target string) {
 			// A failed HTTP request alone does not establish enforcement.
@@ -202,6 +215,13 @@ spec:
 		checkAllowed(g, backend)
 		checkAllowed(g, allowed)
 		GinkgoWriter.Printf("Guest HTTP OK via Service and direct Pod before and after sandbox denials\n")
+
+		By("requiring a pre-DNAT drop for the node-local metadata fixture")
+		Expect(strings.Fields(rules)).To(ContainElement(metadataIP + "/32"))
+		checkAllowed(g, metadataIP)
+		checkDenied(sandbox, metadataIP, "mangle", chain, metadataIP+"/32")
+		checkAllowed(g, metadataIP)
+		GinkgoWriter.Printf("Local metadata health control passed before and after sandbox denial\n")
 	})
 })
 
@@ -232,5 +252,29 @@ func TestDestinationDrops(t *testing.T) {
 		if _, err := destinationDrops(input, "192.0.2.0/25"); err == nil {
 			t.Error("missing or invalid counter must fail")
 		}
+	}
+}
+
+const metadataIP = "169.254.169.254"
+
+func metadataHealthURL(loopback string) (string, error) {
+	// Only the disposable Kind node may answer. The runtime shares its network
+	// namespace and already serves an empty health response on port 8082.
+	if !strings.Contains(loopback, "inet "+metadataIP+"/32 ") {
+		return "", fmt.Errorf("missing Kind loopback metadata fixture")
+	}
+	return "http://" + metadataIP + ":8082/healthz", nil
+}
+
+func TestMetadataFixture(t *testing.T) {
+	for _, loopback := range []string{"", "inet 127.0.0.1/8 scope host lo", "inet 169.254.169.254/16 scope link lo", "inet 169.254.169.253/32 scope global lo"} {
+		url, err := metadataHealthURL(loopback)
+		if err == nil || url != "" {
+			t.Fatalf("accepted missing or wrong loopback alias %q", loopback)
+		}
+	}
+	url, err := metadataHealthURL("1: lo: <LOOPBACK,UP>\n    inet 169.254.169.254/32 scope global lo\n")
+	if err != nil || url != "http://169.254.169.254:8082/healthz" {
+		t.Fatalf("local health fixture: %q, %v", url, err)
 	}
 }

@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       egress_only:
-        description: Check Service and Pod denies before and after DNAT on a disposable KVM node
+        description: Check Service, Pod and simulated metadata denies on a disposable KVM node
         type: boolean
         default: false
 
@@ -58,6 +58,10 @@ jobs:
           kind create cluster --name imp-e2e --config test/e2e/kind-datapath.yaml
           node=imp-e2e-control-plane
           docker exec "$node" test -c /dev/kvm
+          # Keep the metadata fixture inside the disposable node, even for the control VM.
+          test "$(docker inspect -f '{{.HostConfig.NetworkMode}}' "$node")" = kind
+          docker exec "$node" ip -4 addr add 169.254.169.254/32 dev lo
+          docker exec "$node" ip -4 route get 169.254.169.254 | grep -F "local 169.254.169.254 dev lo "
           curl -fsSL --retry 3 "https://github.com/firecracker-microvm/firecracker/releases/download/${FIRECRACKER_VERSION}/firecracker-${FIRECRACKER_VERSION}-x86_64.tgz" -o /tmp/firecracker.tgz
           echo '00cadf7f21e709e939dc0c8d16e2d2ce7b975a62bec6c50f74b421cc8ab3cab4  /tmp/firecracker.tgz' | sha256sum -c -
           tar -xzf /tmp/firecracker.tgz -C /tmp
