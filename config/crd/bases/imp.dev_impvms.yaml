@@ -789,6 +789,33 @@ spec:
                   has been restarted.
                 format: int32
                 type: integer
+              resumeRequest:
+                description: |-
+                  ResumeRequest waits for operator admission while phase is Suspended.
+                  Resuming reserves resident capacity until launch or confirmed failure.
+                properties:
+                  generation:
+                    description: Generation binds the request to the current VM specification.
+                    format: int64
+                    type: integer
+                  nodeName:
+                    description: NodeName is the node that holds the suspended guest.
+                    type: string
+                  retryAfter:
+                    description: RetryAfter delays re-admission following a confirmed
+                      failed launch.
+                    format: date-time
+                    type: string
+                  suspendedAt:
+                    description: SuspendedAt identifies the suspend cycle even when
+                      the path is reused.
+                    format: date-time
+                    type: string
+                required:
+                - generation
+                - nodeName
+                - suspendedAt
+                type: object
               runnerExitCode:
                 description: RunnerExitCode is the non-secret exit result returned
                   by the guest runner.

@@ -156,6 +156,28 @@ type UserDataSource struct {
 	ConfigMapRef LocalObjectRef `json:"configMapRef"`
 }
 
+// ResumeRequest identifies one request for compute on a suspended VM.
+// The request belongs to the containing VM UID. A new suspend clears it.
+type ResumeRequest struct {
+	// Generation binds the request to the current VM specification.
+	Generation int64 `json:"generation"`
+	// NodeName is the node that holds the suspended guest.
+	NodeName string `json:"nodeName"`
+	// SuspendedAt identifies the suspend cycle even when the path is reused.
+	SuspendedAt metav1.Time `json:"suspendedAt"`
+	// RetryAfter delays re-admission following a confirmed failed launch.
+	// +optional
+	RetryAfter *metav1.Time `json:"retryAfter,omitempty"`
+}
+
+// CurrentFor checks the VM and suspension that produced this request.
+func (r *ResumeRequest) CurrentFor(vm *ImpVM) bool {
+	return r != nil && vm.UID != "" && vm.DeletionTimestamp.IsZero() && vm.Spec.NodeName != "" &&
+		r.NodeName == vm.Spec.NodeName && r.Generation == vm.Generation &&
+		vm.Status.SuspendSnapshotPath != "" && vm.Status.SuspendedAt != nil && r.SuspendedAt.Equal(vm.Status.SuspendedAt) &&
+		vm.Spec.DesiredState != VMDesiredStateSuspended
+}
+
 // ImpVMStatus reflects the observed state of an ImpVM.
 type ImpVMStatus struct {
 	// Phase is the current lifecycle phase.
@@ -201,6 +223,11 @@ type ImpVMStatus struct {
 	// SuspendedAt is the time the VM last transitioned to phase Suspended.
 	// +optional
 	SuspendedAt *metav1.Time `json:"suspendedAt,omitempty"`
+
+	// ResumeRequest waits for operator admission while phase is Suspended.
+	// Resuming reserves resident capacity until launch or confirmed failure.
+	// +optional
+	ResumeRequest *ResumeRequest `json:"resumeRequest,omitempty"`
 
 	// LastActivityTime is the most recent time the agent observed traffic on the
 	// VM's interface. Used by ScaleToZero idle detection; observability only.

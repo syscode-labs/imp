@@ -172,9 +172,10 @@ func main() {
 	cniStore := &cnidetect.Store{}
 
 	if err = (&controller.ImpVMReconciler{
-		Client:   mgr.GetClient(),
-		Scheme:   mgr.GetScheme(),
-		Recorder: mgr.GetEventRecorderFor("impvm-controller"), //nolint:staticcheck
+		APIReader: mgr.GetAPIReader(),
+		Client:    mgr.GetClient(),
+		Scheme:    mgr.GetScheme(),
+		Recorder:  mgr.GetEventRecorderFor("impvm-controller"), //nolint:staticcheck
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "ImpVM")
 		os.Exit(1)

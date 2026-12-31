@@ -39,37 +39,16 @@ func parseFraction(s string) float64 {
 	return v
 }
 
-// effectiveMaxVMs returns the maximum number of VMs that fit on a node given
-// the node's allocatable resources, the VM's compute requirements, and the
-// capacity fraction.
-//
-//	effectiveMax = min(
-//	  floor(allocCPUMillicores * fraction / vmCPUMillicores),
-//	  floor(allocMemBytes      * fraction / vmMemBytes),
-//	)
-//
-// Returns 0 if either dimension cannot fit even one VM.
-func effectiveMaxVMs(allocCPUMillis, allocMemBytes int64, vcpu, memMiB int32, fraction float64) int32 {
-	vmCPUMillis := int64(vcpu) * 1000
-	cpuMax := int64(float64(allocCPUMillis)*fraction) / vmCPUMillis
-
-	vmMemBytes := int64(memMiB) * 1024 * 1024
-	memMax := int64(float64(allocMemBytes)*fraction) / vmMemBytes
-
-	result := cpuMax
-	if memMax < cpuMax {
-		result = memMax
-	}
-	if result < 0 {
-		return 0
-	}
-	return int32(result) //nolint:gosec
+// fractionalCapacity returns whole vCPUs and MiB after the caller has
+// removed the host reserve. Apply the fraction once, before charging guests.
+func fractionalCapacity(cpuMillis, memoryBytes int64, fraction float64) (int64, int64) {
+	return int64(float64(cpuMillis) * fraction / 1000), int64(float64(memoryBytes) * fraction / (1024 * 1024))
 }
 
 // resolveClassSpec returns the ImpVMClassSpec for vm by following either
 // vm.Spec.ClassRef (direct) or vm.Spec.TemplateRef → template.Spec.ClassRef.
 // Returns an error if neither ref is set or if the referenced objects are missing.
-func resolveClassSpec(ctx context.Context, c client.Client, vm *impdevv1alpha1.ImpVM) (*impdevv1alpha1.ImpVMClassSpec, error) {
+func resolveClassSpec(ctx context.Context, c client.Reader, vm *impdevv1alpha1.ImpVM) (*impdevv1alpha1.ImpVMClassSpec, error) {
 	if vm.Spec.ClassRef != nil {
 		var class impdevv1alpha1.ImpVMClass
 		if err := c.Get(ctx, client.ObjectKey{Name: vm.Spec.ClassRef.Name}, &class); err != nil {

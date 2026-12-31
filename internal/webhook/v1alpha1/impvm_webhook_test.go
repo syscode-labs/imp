@@ -272,6 +272,28 @@ func TestImpVMWebhook_ValidateCreate_TooShortExpireAfterRejected(t *testing.T) {
 
 // --- ValidateUpdate tests --------------------------------------------------
 
+func TestAdmissionProtectsRestoreGeneration(t *testing.T) {
+	wh := &ImpVMWebhook{}
+	vm := newVM("", "small", "test")
+	vm.Spec.DesiredState = impdevv1alpha1.VMDesiredStateScaleToZero
+	vm.Status.Phase = impdevv1alpha1.VMPhaseResuming
+	next := vm.DeepCopy()
+	next.Spec.DesiredState = impdevv1alpha1.VMDesiredStateRunning
+	if _, err := wh.ValidateUpdate(t.Context(), vm, next); err == nil {
+		t.Error("spec edit invalidated an in-flight restore")
+	}
+	labels := vm.DeepCopy()
+	labels.Labels = map[string]string{"owner": "example"}
+	if _, err := wh.ValidateUpdate(t.Context(), vm, labels); err != nil {
+		t.Fatal(err)
+	}
+	vm.Status.Phase = impdevv1alpha1.VMPhaseSuspended
+	next.Status.Phase = vm.Status.Phase
+	if _, err := wh.ValidateUpdate(t.Context(), vm, next); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestImpVMWebhook_ValidateUpdate_NodeNameImmutable(t *testing.T) {
 	wh := &ImpVMWebhook{}
 	oldVM := newVM("my-template", "", "")
