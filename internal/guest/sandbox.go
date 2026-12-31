@@ -40,9 +40,10 @@ var ErrUnknownSession = errors.New("unknown sandbox session")
 type SandboxServer struct {
 	pb.UnimplementedSandboxControlServer
 
-	mu       sync.Mutex
-	token    string
-	sessions map[string]chan struct{}
+	mu        sync.Mutex
+	token     string
+	sessions  map[string]chan struct{}
+	processes map[string]context.CancelCauseFunc
 }
 
 // maxFilePayload caps ReadFile/WriteFile payloads (1 MiB). Oversize reads
@@ -53,8 +54,9 @@ const maxFilePayload = 1 << 20
 // environment at construction time.
 func NewSandboxServer() *SandboxServer {
 	return &SandboxServer{
-		token:    os.Getenv(envSandboxControlToken),
-		sessions: map[string]chan struct{}{},
+		token:     os.Getenv(envSandboxControlToken),
+		sessions:  map[string]chan struct{}{},
+		processes: map[string]context.CancelCauseFunc{},
 	}
 }
 

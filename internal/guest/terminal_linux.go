@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
-	"sync"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -61,51 +60,16 @@ func (s *SandboxServer) Terminal(stream pb.SandboxControl_TerminalServer) error 
 		return status.Error(codes.FailedPrecondition, "cannot start terminal command")
 	}
 
-	// A closed session can otherwise leave an idle command blocked on stdin.
-	go func() {
-		select {
-		case <-closed:
-			stop(status.Error(codes.Unauthenticated, "terminal session closed"))
-		case <-ctx.Done():
-		}
-	}()
-	// Wait without reaping so the group ID cannot be reused before its final
-	// signal. A disconnect also interrupts blocked terminal I/O immediately.
-	killGroup := sync.OnceFunc(func() { _ = unix.Kill(-cmd.Process.Pid, unix.SIGKILL) })
-	closeOnCancel := context.AfterFunc(ctx, func() {
-		killGroup()
-		_ = master.Close()
-	})
+	closeOnCancel := context.AfterFunc(ctx, func() { _ = master.Close() })
 	defer closeOnCancel()
 	go func() { stop(s.terminalInput(stream, master, start.SessionId)) }()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		for {
-			err := unix.Waitid(unix.P_PID, cmd.Process.Pid, &unix.Siginfo{}, unix.WEXITED|unix.WNOWAIT, nil)
-			if err == unix.EINTR {
-				continue
-			}
-			if err != nil {
-				stop(status.Error(codes.Internal, "cannot observe terminal exit"))
-			}
-			killGroup()
-			return
-		}
-	}()
-	if err = s.terminalOutput(stream, master, start.SessionId); err != nil {
-		stop(err)
+	code, err := waitProcessGroup(ctx, stop, closed, cmd, func() error {
+		return s.terminalOutput(stream, master, start.SessionId)
+	})
+	if err != nil {
+		return err
 	}
-	<-done
-	err = cmd.Wait()
-	if cause := context.Cause(ctx); cause != nil {
-		return cause
-	}
-	var exit *exec.ExitError
-	if err != nil && !errors.As(err, &exit) {
-		return status.Error(codes.Internal, "cannot wait for terminal command")
-	}
-	return stream.Send(&pb.TerminalFrame{Final: true, ExitCode: intToInt32Safe(cmd.ProcessState.ExitCode())})
+	return stream.Send(&pb.TerminalFrame{Final: true, ExitCode: code})
 }
 
 func openTerminal(rows, cols uint32) (*os.File, *os.File, error) {

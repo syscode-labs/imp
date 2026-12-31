@@ -27,6 +27,10 @@ service SandboxGateway {
   rpc DownloadFile(ReadFileRequest) returns (stream ReadFileResponse);
   // Terminal runs one command on a foreground Linux pseudo-terminal.
   rpc Terminal(stream TerminalRequest) returns (stream TerminalFrame);
+  // RunProcess reports a handle at start and an exit result on completion.
+  rpc RunProcess(ExecRequest) returns (stream ProcessEvent);
+  // CancelProcess requests cancellation of an active handle in this sandbox.
+  rpc CancelProcess(CancelProcessRequest) returns (CancelProcessResponse);
 }
 
 // VMRef identifies the target sandbox's backing VM. Namespace + VM name map
@@ -136,3 +140,18 @@ message TerminalFrame {
   int32 exit_code = 2;
   bool final = 3;
 }
+
+// Keep the owning stream open. A final event also reports cancellation.
+message ProcessEvent {
+  string handle = 1;
+  bool final = 2;
+  int32 exit_code = 3;
+  bool canceled = 4;
+}
+
+message CancelProcessRequest {
+  VMRef vm = 1;
+  string handle = 2;
+}
+
+message CancelProcessResponse {}
