@@ -7,10 +7,10 @@ managing files in an `ImpSandbox` guest. It is implemented as a node-local
 gRPC service that proxies requests to the guest agent over the host's VSOCK
 socket.
 
-This page records the current wire contract and its safety requirements. It is
-not a TypeScript SDK guide: `sdk/typescript/` does not exist yet. A supported
-SDK quickstart will be published only after the production-readiness work in
-OpenSpec task B.1.1 is complete.
+This page records the current wire contract and its safety requirements.
+The [TypeScript preview](../../sdk/typescript/README.md) is a private,
+source-only module. The installed guest path still needs verification
+before a supported SDK quickstart can be published.
 
 ## Release Status
 
@@ -18,7 +18,10 @@ The chart requires TLS 1.3 for the gateway. The controller and gateway derive
 a separate guest credential bound to each sandbox. The caller authenticates
 with a VM-scoped bearer token. Keep the host port on a trusted network.
 
-An internal Go client resolves placement. A supported release still requires
+The internal Go and TypeScript clients resolve placement. The TypeScript
+client takes an authenticated Kubernetes reader, looks up the endpoint and
+session for each command, and streams `Exec` output. It requires a trusted
+CA and DNS authority. A supported release still requires
 execution against a chart-installed gateway and a real guest, plus a versioned
 TypeScript SDK with a tested quickstart. The guestless Kind smoke test covers
 transport, authorization and the handover between expiring credentials.
@@ -358,7 +361,7 @@ The proto package is internal and may change without compatibility guarantees
 until an SDK release declares a versioned public surface. The following are
 not available in this preview:
 
-- TypeScript or Go SDK packages.
+- Published TypeScript or Go SDK packages.
 - Public ingress, browser access, REST, JSON, or Connect RPC.
 - Detached jobs, reattachment or process history.
 - Resumable transfers or streaming overwrites.
