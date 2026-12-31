@@ -32,6 +32,8 @@ const (
 	SandboxControl_ListDir_FullMethodName      = "/sandbox.SandboxControl/ListDir"
 	SandboxControl_Stat_FullMethodName         = "/sandbox.SandboxControl/Stat"
 	SandboxControl_Remove_FullMethodName       = "/sandbox.SandboxControl/Remove"
+	SandboxControl_UploadFile_FullMethodName   = "/sandbox.SandboxControl/UploadFile"
+	SandboxControl_DownloadFile_FullMethodName = "/sandbox.SandboxControl/DownloadFile"
 )
 
 // SandboxControlClient is the client API for SandboxControl service.
@@ -56,6 +58,10 @@ type SandboxControlClient interface {
 	Stat(ctx context.Context, in *StatRequest, opts ...grpc.CallOption) (*StatResponse, error)
 	// Remove deletes a file or empty directory inside the VM.
 	Remove(ctx context.Context, in *RemoveRequest, opts ...grpc.CallOption) (*RemoveResponse, error)
+	// UploadFile creates one new file after all declared bytes arrive.
+	UploadFile(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[UploadFileRequest, WriteFileResponse], error)
+	// DownloadFile sends fixed-size chunks with the total size in each response.
+	DownloadFile(ctx context.Context, in *ReadFileRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[ReadFileResponse], error)
 }
 
 type sandboxControlClient struct {
@@ -165,6 +171,38 @@ func (c *sandboxControlClient) Remove(ctx context.Context, in *RemoveRequest, op
 	return out, nil
 }
 
+func (c *sandboxControlClient) UploadFile(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[UploadFileRequest, WriteFileResponse], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &SandboxControl_ServiceDesc.Streams[1], SandboxControl_UploadFile_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[UploadFileRequest, WriteFileResponse]{ClientStream: stream}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type SandboxControl_UploadFileClient = grpc.ClientStreamingClient[UploadFileRequest, WriteFileResponse]
+
+func (c *sandboxControlClient) DownloadFile(ctx context.Context, in *ReadFileRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[ReadFileResponse], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &SandboxControl_ServiceDesc.Streams[2], SandboxControl_DownloadFile_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[ReadFileRequest, ReadFileResponse]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type SandboxControl_DownloadFileClient = grpc.ServerStreamingClient[ReadFileResponse]
+
 // SandboxControlServer is the server API for SandboxControl service.
 // All implementations must embed UnimplementedSandboxControlServer
 // for forward compatibility.
@@ -187,6 +225,10 @@ type SandboxControlServer interface {
 	Stat(context.Context, *StatRequest) (*StatResponse, error)
 	// Remove deletes a file or empty directory inside the VM.
 	Remove(context.Context, *RemoveRequest) (*RemoveResponse, error)
+	// UploadFile creates one new file after all declared bytes arrive.
+	UploadFile(grpc.ClientStreamingServer[UploadFileRequest, WriteFileResponse]) error
+	// DownloadFile sends fixed-size chunks with the total size in each response.
+	DownloadFile(*ReadFileRequest, grpc.ServerStreamingServer[ReadFileResponse]) error
 	mustEmbedUnimplementedSandboxControlServer()
 }
 
@@ -223,6 +265,12 @@ func (UnimplementedSandboxControlServer) Stat(context.Context, *StatRequest) (*S
 }
 func (UnimplementedSandboxControlServer) Remove(context.Context, *RemoveRequest) (*RemoveResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Remove not implemented")
+}
+func (UnimplementedSandboxControlServer) UploadFile(grpc.ClientStreamingServer[UploadFileRequest, WriteFileResponse]) error {
+	return status.Error(codes.Unimplemented, "method UploadFile not implemented")
+}
+func (UnimplementedSandboxControlServer) DownloadFile(*ReadFileRequest, grpc.ServerStreamingServer[ReadFileResponse]) error {
+	return status.Error(codes.Unimplemented, "method DownloadFile not implemented")
 }
 func (UnimplementedSandboxControlServer) mustEmbedUnimplementedSandboxControlServer() {}
 func (UnimplementedSandboxControlServer) testEmbeddedByValue()                        {}
@@ -400,6 +448,24 @@ func _SandboxControl_Remove_Handler(srv interface{}, ctx context.Context, dec fu
 	return interceptor(ctx, in, info, handler)
 }
 
+func _SandboxControl_UploadFile_Handler(srv interface{}, stream grpc.ServerStream) error {
+	return srv.(SandboxControlServer).UploadFile(&grpc.GenericServerStream[UploadFileRequest, WriteFileResponse]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type SandboxControl_UploadFileServer = grpc.ClientStreamingServer[UploadFileRequest, WriteFileResponse]
+
+func _SandboxControl_DownloadFile_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(ReadFileRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(SandboxControlServer).DownloadFile(m, &grpc.GenericServerStream[ReadFileRequest, ReadFileResponse]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type SandboxControl_DownloadFileServer = grpc.ServerStreamingServer[ReadFileResponse]
+
 // SandboxControl_ServiceDesc is the grpc.ServiceDesc for SandboxControl service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -444,6 +510,16 @@ var SandboxControl_ServiceDesc = grpc.ServiceDesc{
 		{
 			StreamName:    "ExecStream",
 			Handler:       _SandboxControl_ExecStream_Handler,
+			ServerStreams: true,
+		},
+		{
+			StreamName:    "UploadFile",
+			Handler:       _SandboxControl_UploadFile_Handler,
+			ClientStreams: true,
+		},
+		{
+			StreamName:    "DownloadFile",
+			Handler:       _SandboxControl_DownloadFile_Handler,
 			ServerStreams: true,
 		},
 	},

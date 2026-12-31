@@ -852,6 +852,76 @@ func (*RemoveResponse) Descriptor() ([]byte, []int) {
 	return file_sandboxgateway_gateway_proto_rawDescGZIP(), []int{13}
 }
 
+// The first frame carries the target, path and total size without content.
+// Subsequent frames carry only content, in order. Half-close to commit.
+type UploadFileRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Vm            *VMRef                 `protobuf:"bytes,1,opt,name=vm,proto3" json:"vm,omitempty"`
+	Path          string                 `protobuf:"bytes,2,opt,name=path,proto3" json:"path,omitempty"`
+	Size          int64                  `protobuf:"varint,3,opt,name=size,proto3" json:"size,omitempty"`
+	Content       []byte                 `protobuf:"bytes,4,opt,name=content,proto3" json:"content,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *UploadFileRequest) Reset() {
+	*x = UploadFileRequest{}
+	mi := &file_sandboxgateway_gateway_proto_msgTypes[14]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *UploadFileRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*UploadFileRequest) ProtoMessage() {}
+
+func (x *UploadFileRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_sandboxgateway_gateway_proto_msgTypes[14]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use UploadFileRequest.ProtoReflect.Descriptor instead.
+func (*UploadFileRequest) Descriptor() ([]byte, []int) {
+	return file_sandboxgateway_gateway_proto_rawDescGZIP(), []int{14}
+}
+
+func (x *UploadFileRequest) GetVm() *VMRef {
+	if x != nil {
+		return x.Vm
+	}
+	return nil
+}
+
+func (x *UploadFileRequest) GetPath() string {
+	if x != nil {
+		return x.Path
+	}
+	return ""
+}
+
+func (x *UploadFileRequest) GetSize() int64 {
+	if x != nil {
+		return x.Size
+	}
+	return 0
+}
+
+func (x *UploadFileRequest) GetContent() []byte {
+	if x != nil {
+		return x.Content
+	}
+	return nil
+}
+
 var File_sandboxgateway_gateway_proto protoreflect.FileDescriptor
 
 const file_sandboxgateway_gateway_proto_rawDesc = "" +
@@ -907,14 +977,22 @@ const file_sandboxgateway_gateway_proto_rawDesc = "" +
 	"\x02vm\x18\x01 \x01(\v2\x15.sandboxgateway.VMRefR\x02vm\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12\x1c\n" +
 	"\trecursive\x18\x03 \x01(\bR\trecursive\"\x10\n" +
-	"\x0eRemoveResponse2\xcb\x03\n" +
+	"\x0eRemoveResponse\"|\n" +
+	"\x11UploadFileRequest\x12%\n" +
+	"\x02vm\x18\x01 \x01(\v2\x15.sandboxgateway.VMRefR\x02vm\x12\x12\n" +
+	"\x04path\x18\x02 \x01(\tR\x04path\x12\x12\n" +
+	"\x04size\x18\x03 \x01(\x03R\x04size\x12\x18\n" +
+	"\acontent\x18\x04 \x01(\fR\acontent2\xf6\x04\n" +
 	"\x0eSandboxGateway\x12@\n" +
 	"\x04Exec\x12\x1b.sandboxgateway.ExecRequest\x1a\x19.sandboxgateway.ExecFrame0\x01\x12M\n" +
 	"\bReadFile\x12\x1f.sandboxgateway.ReadFileRequest\x1a .sandboxgateway.ReadFileResponse\x12P\n" +
 	"\tWriteFile\x12 .sandboxgateway.WriteFileRequest\x1a!.sandboxgateway.WriteFileResponse\x12J\n" +
 	"\aListDir\x12\x1e.sandboxgateway.ListDirRequest\x1a\x1f.sandboxgateway.ListDirResponse\x12A\n" +
 	"\x04Stat\x12\x1b.sandboxgateway.StatRequest\x1a\x1c.sandboxgateway.StatResponse\x12G\n" +
-	"\x06Remove\x12\x1d.sandboxgateway.RemoveRequest\x1a\x1e.sandboxgateway.RemoveResponseB\xa6\x01\n" +
+	"\x06Remove\x12\x1d.sandboxgateway.RemoveRequest\x1a\x1e.sandboxgateway.RemoveResponse\x12T\n" +
+	"\n" +
+	"UploadFile\x12!.sandboxgateway.UploadFileRequest\x1a!.sandboxgateway.WriteFileResponse(\x01\x12S\n" +
+	"\fDownloadFile\x12\x1f.sandboxgateway.ReadFileRequest\x1a .sandboxgateway.ReadFileResponse0\x01B\xa6\x01\n" +
 	"\x12com.sandboxgatewayB\fGatewayProtoP\x01Z*github.com/syscode-labs/imp/sandboxgateway\xa2\x02\x03SXX\xaa\x02\x0eSandboxgateway\xca\x02\x0eSandboxgateway\xe2\x02\x1aSandboxgateway\\GPBMetadata\xea\x02\x0eSandboxgatewayb\x06proto3"
 
 var (
@@ -929,7 +1007,7 @@ func file_sandboxgateway_gateway_proto_rawDescGZIP() []byte {
 	return file_sandboxgateway_gateway_proto_rawDescData
 }
 
-var file_sandboxgateway_gateway_proto_msgTypes = make([]protoimpl.MessageInfo, 14)
+var file_sandboxgateway_gateway_proto_msgTypes = make([]protoimpl.MessageInfo, 15)
 var file_sandboxgateway_gateway_proto_goTypes = []any{
 	(*VMRef)(nil),             // 0: sandboxgateway.VMRef
 	(*ExecRequest)(nil),       // 1: sandboxgateway.ExecRequest
@@ -945,6 +1023,7 @@ var file_sandboxgateway_gateway_proto_goTypes = []any{
 	(*StatResponse)(nil),      // 11: sandboxgateway.StatResponse
 	(*RemoveRequest)(nil),     // 12: sandboxgateway.RemoveRequest
 	(*RemoveResponse)(nil),    // 13: sandboxgateway.RemoveResponse
+	(*UploadFileRequest)(nil), // 14: sandboxgateway.UploadFileRequest
 }
 var file_sandboxgateway_gateway_proto_depIdxs = []int32{
 	0,  // 0: sandboxgateway.ExecRequest.vm:type_name -> sandboxgateway.VMRef
@@ -954,23 +1033,28 @@ var file_sandboxgateway_gateway_proto_depIdxs = []int32{
 	9,  // 4: sandboxgateway.ListDirResponse.entries:type_name -> sandboxgateway.GuestFileEntry
 	0,  // 5: sandboxgateway.StatRequest.vm:type_name -> sandboxgateway.VMRef
 	0,  // 6: sandboxgateway.RemoveRequest.vm:type_name -> sandboxgateway.VMRef
-	1,  // 7: sandboxgateway.SandboxGateway.Exec:input_type -> sandboxgateway.ExecRequest
-	3,  // 8: sandboxgateway.SandboxGateway.ReadFile:input_type -> sandboxgateway.ReadFileRequest
-	5,  // 9: sandboxgateway.SandboxGateway.WriteFile:input_type -> sandboxgateway.WriteFileRequest
-	7,  // 10: sandboxgateway.SandboxGateway.ListDir:input_type -> sandboxgateway.ListDirRequest
-	10, // 11: sandboxgateway.SandboxGateway.Stat:input_type -> sandboxgateway.StatRequest
-	12, // 12: sandboxgateway.SandboxGateway.Remove:input_type -> sandboxgateway.RemoveRequest
-	2,  // 13: sandboxgateway.SandboxGateway.Exec:output_type -> sandboxgateway.ExecFrame
-	4,  // 14: sandboxgateway.SandboxGateway.ReadFile:output_type -> sandboxgateway.ReadFileResponse
-	6,  // 15: sandboxgateway.SandboxGateway.WriteFile:output_type -> sandboxgateway.WriteFileResponse
-	8,  // 16: sandboxgateway.SandboxGateway.ListDir:output_type -> sandboxgateway.ListDirResponse
-	11, // 17: sandboxgateway.SandboxGateway.Stat:output_type -> sandboxgateway.StatResponse
-	13, // 18: sandboxgateway.SandboxGateway.Remove:output_type -> sandboxgateway.RemoveResponse
-	13, // [13:19] is the sub-list for method output_type
-	7,  // [7:13] is the sub-list for method input_type
-	7,  // [7:7] is the sub-list for extension type_name
-	7,  // [7:7] is the sub-list for extension extendee
-	0,  // [0:7] is the sub-list for field type_name
+	0,  // 7: sandboxgateway.UploadFileRequest.vm:type_name -> sandboxgateway.VMRef
+	1,  // 8: sandboxgateway.SandboxGateway.Exec:input_type -> sandboxgateway.ExecRequest
+	3,  // 9: sandboxgateway.SandboxGateway.ReadFile:input_type -> sandboxgateway.ReadFileRequest
+	5,  // 10: sandboxgateway.SandboxGateway.WriteFile:input_type -> sandboxgateway.WriteFileRequest
+	7,  // 11: sandboxgateway.SandboxGateway.ListDir:input_type -> sandboxgateway.ListDirRequest
+	10, // 12: sandboxgateway.SandboxGateway.Stat:input_type -> sandboxgateway.StatRequest
+	12, // 13: sandboxgateway.SandboxGateway.Remove:input_type -> sandboxgateway.RemoveRequest
+	14, // 14: sandboxgateway.SandboxGateway.UploadFile:input_type -> sandboxgateway.UploadFileRequest
+	3,  // 15: sandboxgateway.SandboxGateway.DownloadFile:input_type -> sandboxgateway.ReadFileRequest
+	2,  // 16: sandboxgateway.SandboxGateway.Exec:output_type -> sandboxgateway.ExecFrame
+	4,  // 17: sandboxgateway.SandboxGateway.ReadFile:output_type -> sandboxgateway.ReadFileResponse
+	6,  // 18: sandboxgateway.SandboxGateway.WriteFile:output_type -> sandboxgateway.WriteFileResponse
+	8,  // 19: sandboxgateway.SandboxGateway.ListDir:output_type -> sandboxgateway.ListDirResponse
+	11, // 20: sandboxgateway.SandboxGateway.Stat:output_type -> sandboxgateway.StatResponse
+	13, // 21: sandboxgateway.SandboxGateway.Remove:output_type -> sandboxgateway.RemoveResponse
+	6,  // 22: sandboxgateway.SandboxGateway.UploadFile:output_type -> sandboxgateway.WriteFileResponse
+	4,  // 23: sandboxgateway.SandboxGateway.DownloadFile:output_type -> sandboxgateway.ReadFileResponse
+	16, // [16:24] is the sub-list for method output_type
+	8,  // [8:16] is the sub-list for method input_type
+	8,  // [8:8] is the sub-list for extension type_name
+	8,  // [8:8] is the sub-list for extension extendee
+	0,  // [0:8] is the sub-list for field type_name
 }
 
 func init() { file_sandboxgateway_gateway_proto_init() }
@@ -988,7 +1072,7 @@ func file_sandboxgateway_gateway_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_sandboxgateway_gateway_proto_rawDesc), len(file_sandboxgateway_gateway_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   14,
+			NumMessages:   15,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
