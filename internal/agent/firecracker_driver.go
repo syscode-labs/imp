@@ -158,6 +158,13 @@ func (d *FirecrackerDriver) Start(ctx context.Context, vm *impdevv1alpha1.ImpVM)
 		return 0, fmt.Errorf("vm %s/%s has no classRef", vm.Namespace, vm.Name)
 	}
 
+	// Check restore inputs before allocating networking, rebuilding a drive or
+	// removing a previous socket. A stateful request cannot become a cold boot.
+	var boot firecracker.Config
+	if err := d.applySnapshotBoot(ctx, vm, &boot); err != nil {
+		return 0, fmt.Errorf("prepare snapshot boot: %w", err)
+	}
+
 	// 1. Fetch compute class.
 	var class impdevv1alpha1.ImpVMClass
 	if err := d.Client.Get(ctx, ctrlclient.ObjectKey{Name: vm.Spec.ClassRef.Name}, &class); err != nil {
@@ -230,18 +237,7 @@ func (d *FirecrackerDriver) Start(ctx context.Context, vm *impdevv1alpha1.ImpVM)
 	// 5. Build Firecracker config.
 	cfg := d.buildConfig(&class, rootfsPath, sockPath, netInfo, gaEnabled)
 
-	// 5a. Apply snapshot-based boot. Resuming from a node-local suspend snapshot
-	// (status.suspendSnapshotPath) takes priority over a cold snapshot boot from
-	// an ImpVMSnapshot object (spec.snapshotRef).
-	switch {
-	case vm.Status.SuspendSnapshotPath != "":
-		configureSnapshotBoot(&cfg, vm.Status.SuspendSnapshotPath)
-		logf.FromContext(ctx).Info("Configured resume from suspend snapshot", "path", vm.Status.SuspendSnapshotPath)
-	case vm.Spec.SnapshotRef != "":
-		if err := d.applySnapshotBoot(ctx, vm, &cfg); err != nil {
-			return 0, fmt.Errorf("apply snapshot boot: %w", err)
-		}
-	}
+	cfg.Snapshot = boot.Snapshot
 
 	// 6. Build the VMM command. The reconcile context ends when Start returns,
 	// but the VMM must live until Stop explicitly terminates it.
@@ -259,7 +255,7 @@ func (d *FirecrackerDriver) Start(ctx context.Context, vm *impdevv1alpha1.ImpVM)
 	defer serialLogFile.Close() //nolint:errcheck // child inherits fd; parent closing its copy is safe
 
 	// 7. Create and start the machine.
-	m, err := firecracker.NewMachine(vmmCtx, cfg, firecracker.WithProcessRunner(cmd))
+	m, err := newFirecrackerMachine(vmmCtx, cfg, cmd)
 	if err != nil {
 		return 0, fmt.Errorf("create machine: %w", err)
 	}
@@ -932,27 +928,58 @@ func (d *FirecrackerDriver) Snapshot(ctx context.Context, vm *impdevv1alpha1.Imp
 	return SnapshotResult{StatePath: statePath, MemPath: memPath}, nil
 }
 
-// applySnapshotBoot looks up the ImpVMSnapshot named by vm.Spec.SnapshotRef,
-// reads its node-local SnapshotPath, and configures cfg.Snapshot for
-// snapshot-based boot. The Firecracker SDK activates LoadSnapshotHandler
-// automatically when cfg.hasSnapshot() returns true (i.e. SnapshotPath != "").
-// If the snapshot has no node-local path yet (e.g. still being created), the
-// function returns nil without modifying cfg — the VM will do a cold boot.
+// The pinned SDK skips InstanceStart for snapshot paths, but only WithSnapshot
+// installs the load handler. Devices are restored from state. Adding a second
+// VSOCK device after resume would issue a configuration call on a running VM.
+func newFirecrackerMachine(ctx context.Context, cfg firecracker.Config, cmd *exec.Cmd) (*firecracker.Machine, error) {
+	opts := []firecracker.Opt{firecracker.WithProcessRunner(cmd)}
+	if cfg.Snapshot.SnapshotPath != "" {
+		cfg.VsockDevices = nil
+		opts = append(opts, firecracker.WithSnapshot(cfg.Snapshot.MemFilePath, cfg.Snapshot.SnapshotPath))
+	}
+	return firecracker.NewMachine(ctx, cfg, opts...)
+}
+
+// applySnapshotBoot prefers a VM's current suspend image over its original
+// base image. An explicit resume must never fall back to that older image.
 func (d *FirecrackerDriver) applySnapshotBoot(ctx context.Context, vm *impdevv1alpha1.ImpVM, cfg *firecracker.Config) error {
-	log := logf.FromContext(ctx)
-	snap := &impdevv1alpha1.ImpVMSnapshot{}
-	if err := d.Client.Get(ctx, ctrlclient.ObjectKey{
-		Namespace: vm.Namespace,
-		Name:      vm.Spec.SnapshotRef,
-	}, snap); err != nil {
-		return fmt.Errorf("get snapshot %q: %w", vm.Spec.SnapshotRef, err)
+	dir := vm.Status.SuspendSnapshotPath
+	if dir == "" {
+		if vm.Status.Phase == impdevv1alpha1.VMPhaseResuming {
+			return errors.New("resume requires a suspend snapshot")
+		}
+		if vm.Spec.SnapshotRef == "" {
+			return nil
+		}
+		snap := &impdevv1alpha1.ImpVMSnapshot{}
+		key := ctrlclient.ObjectKey{Namespace: vm.Namespace, Name: vm.Spec.SnapshotRef}
+		if err := d.Client.Get(ctx, key, snap); err != nil {
+			return fmt.Errorf("get snapshot %q: %w", vm.Spec.SnapshotRef, err)
+		}
+		if snap.Labels[impdevv1alpha1.LabelSnapshotParent] == "" || snap.Status.Phase != "Succeeded" ||
+			snap.Spec.Storage.Type != "node-local" || snap.Status.SnapshotPath == "" {
+			return fmt.Errorf("snapshot %q requires a successful execution with local state", snap.Name)
+		}
+		// This SDK cannot remap the source VM's TAP, VSOCK and backing drives.
+		// Never open a different VM's live devices to fulfill a clone request.
+		if snap.Spec.SourceVMNamespace != vm.Namespace || snap.Spec.SourceVMName != vm.Name {
+			return fmt.Errorf("snapshot %q belongs to a different VM, device remapping is unsupported", snap.Name)
+		}
+		dir = snap.Status.SnapshotPath
 	}
-	if snap.Status.SnapshotPath == "" {
-		log.Info("snapshot has no node-local path, skipping snapshot boot", "snapshot", snap.Name)
-		return nil
+	if !filepath.IsAbs(dir) {
+		return errors.New("snapshot directory must be absolute")
 	}
-	configureSnapshotBoot(cfg, snap.Status.SnapshotPath)
-	log.Info("configured snapshot-based boot", "snapshotPath", cfg.Snapshot.SnapshotPath)
+	for _, name := range []string{"vm.state", "vm.mem"} {
+		fi, err := os.Lstat(filepath.Join(dir, name))
+		if err != nil {
+			return fmt.Errorf("check snapshot %s: %w", name, err)
+		}
+		if !fi.Mode().IsRegular() || fi.Size() == 0 {
+			return fmt.Errorf("snapshot %s must be a nonempty regular file", name)
+		}
+	}
+	configureSnapshotBoot(cfg, dir)
 	return nil
 }
 

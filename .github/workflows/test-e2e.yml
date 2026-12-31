@@ -2,9 +2,105 @@ name: E2E Tests
 
 on:
   workflow_dispatch:
+    inputs:
+      restore_only:
+        description: Check same-node snapshot continuity on a disposable KVM node
+        type: boolean
+        default: false
+      wake_review:
+        description: Test guest wake, agent recovery and capacity admission with pinned reviews on a disposable node
+        type: boolean
+        default: false
 
 jobs:
+  same-node-restore:
+    if: inputs.restore_only || inputs.wake_review
+    name: Same-node restore (Kind, real agent)
+    timeout-minutes: 35
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@v7
+
+      - name: Stage pinned wake prerequisites in the disposable checkout
+        if: inputs.wake_review
+        run: |
+          set -euo pipefail
+          base=f5e1087fde93fe0a2ef1f90ef78c1331c1f756eb
+          wake=674a915b2475284d6dd8e442bbffb30b0de37bda
+          lease=d7bb9a97085ff1dae453caf77f532dcd32ff5a84
+          disk=e4be917b4f1eab6862e6b314a6bf9240d3fb5387
+          resume=efb69ffa82963a4b4ea4aaef18c7b9fdeac16dd6
+          capacity=b010f9aa99fcf58e029ae96cf9df73f0a2534b6f
+          git fetch --no-tags --depth=1 origin "$base" "$wake" "$lease" "$disk" "$resume" "$capacity"
+          git diff --binary "$base" "$wake" -- internal/agent internal/noderuntime internal/runtimeapi | git apply --whitespace=error -
+          git diff --binary "$base" "$lease" -- internal/agent | git apply --whitespace=error -
+          git diff --binary -U1 "$base" "$disk" -- internal/agent | git apply --whitespace=error -
+          git diff --binary -U1 "$base" "$resume" -- internal/noderuntime internal/runtimeapi | git apply --whitespace=error -
+          # The resume reset moved into markSuspended. Reduce context only where the patches overlap.
+          git diff --binary "$base" "$capacity" -- api/v1alpha1 config/crd/bases charts/imp-crds cmd/operator internal/agent internal/controller internal/webhook/v1alpha1 | git apply -C1 --whitespace=error -
+          git diff --check
+          echo "Disposable guest test combines $GITHUB_SHA with wake $wake, address ownership $lease, disk $disk, resume $resume and capacity $capacity"
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Install the latest version of kind
+        run: |
+          curl -Lo ./kind https://kind.sigs.k8s.io/dl/latest/kind-linux-$(go env GOARCH)
+          chmod +x ./kind
+          sudo mv ./kind /usr/local/bin/kind
+
+      - name: Verify kind installation
+        run: kind version
+
+      - name: Install Helm for the restore test
+        uses: azure/setup-helm@v5
+
+      - name: Prepare the isolated restore node
+        env:
+          FIRECRACKER_VERSION: v1.15.0
+        run: |
+          set -euo pipefail
+          docker info >/dev/null
+          test -c /dev/kvm
+          kind create cluster --name imp-e2e --config test/e2e/kind-datapath.yaml
+          node=imp-e2e-control-plane
+          docker exec "$node" test -c /dev/kvm
+          curl -fsSL --retry 3 "https://github.com/firecracker-microvm/firecracker/releases/download/${FIRECRACKER_VERSION}/firecracker-${FIRECRACKER_VERSION}-x86_64.tgz" -o /tmp/firecracker.tgz
+          echo '00cadf7f21e709e939dc0c8d16e2d2ce7b975a62bec6c50f74b421cc8ab3cab4  /tmp/firecracker.tgz' | sha256sum -c -
+          tar -xzf /tmp/firecracker.tgz -C /tmp
+          docker cp "/tmp/release-${FIRECRACKER_VERSION}-x86_64/firecracker-${FIRECRACKER_VERSION}-x86_64" "$node:/usr/local/bin/firecracker"
+          docker exec "$node" /usr/local/bin/firecracker --version
+          curl -fsSL --retry 3 https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/x86_64/vmlinux-6.1.155 -o /tmp/vmlinux
+          echo 'e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2  /tmp/vmlinux' | sha256sum -c -
+          docker exec "$node" mkdir -p /var/lib/imp /run/imp
+          docker cp /tmp/vmlinux "$node:/var/lib/imp/vmlinux"
+
+      - name: Load guest test images
+        run: make load-test-images KIND_CLUSTER=imp-e2e
+
+      - name: Verify guest memory and disk continuity
+        if: inputs.restore_only && !inputs.wake_review
+        timeout-minutes: 35
+        run: |
+          set -euo pipefail
+          IMP_E2E_REAL_AGENT=true IMP_E2E_RESTORE_RECOVERY=true go test -count=1 -tags e2e ./test/e2e/... -v -timeout 25m -ginkgo.v -ginkgo.label-filter="same-node-restore" -ginkgo.fail-on-empty
+
+      - name: Verify restore failure recovery and application wake under load
+        if: inputs.wake_review
+        run: |
+          set -euo pipefail
+          IMP_E2E_REAL_AGENT=true IMP_E2E_RESTORE_RECOVERY=true IMP_E2E_WAKE_REVIEW=true go test -count=1 -tags e2e ./test/e2e/... -v -timeout 25m -ginkgo.v -ginkgo.label-filter="same-node-restore || datapath" -ginkgo.fail-on-empty
+
+      - name: Remove the restore cluster
+        if: always()
+        run: kind delete cluster --name imp-e2e
+
   test-e2e:
+    if: ${{ !inputs.restore_only && !inputs.wake_review }}
     name: Run on Ubuntu
     runs-on: ubuntu-latest
     steps:

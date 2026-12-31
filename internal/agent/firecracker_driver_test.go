@@ -802,11 +802,8 @@ func TestFirecrackerDriver_applySnapshotBoot_noPath(t *testing.T) {
 	vm.Spec.SnapshotRef = "snap-nopath"
 
 	cfg := firecracker.Config{}
-	if err := d.applySnapshotBoot(context.Background(), vm, &cfg); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if cfg.Snapshot.SnapshotPath != "" {
-		t.Errorf("SnapshotPath = %q, want empty (cold boot)", cfg.Snapshot.SnapshotPath)
+	if err := d.applySnapshotBoot(context.Background(), vm, &cfg); err == nil {
+		t.Fatal("accepted a named snapshot without local state")
 	}
 }
 
@@ -819,6 +816,10 @@ func TestFirecrackerDriver_applySnapshotBoot_withPath(t *testing.T) {
 	snap := &impdevv1alpha1.ImpVMSnapshot{}
 	snap.Namespace = "default"
 	snap.Name = "snap-ready"
+	snap.Labels = map[string]string{impdevv1alpha1.LabelSnapshotParent: "parent"}
+	snap.Spec.Storage.Type = "node-local"
+	snap.Spec.SourceVMName = "vm-withpath"
+	snap.Spec.SourceVMNamespace = "default"
 
 	// Register snap with WithStatusSubresource so that the fake client enforces
 	// the status subresource boundary (mirrors real API server semantics).
@@ -829,7 +830,8 @@ func TestFirecrackerDriver_applySnapshotBoot_withPath(t *testing.T) {
 		Build()
 
 	// Write status through the status subresource, as a real controller would.
-	snap.Status.SnapshotPath = "/mnt/snaps/default/p/c"
+	snap.Status.SnapshotPath = snapshotFiles(t)
+	snap.Status.Phase = "Succeeded"
 	if err := fakeClient.Status().Update(context.Background(), snap); err != nil {
 		t.Fatalf("status update: %v", err)
 	}
@@ -845,11 +847,11 @@ func TestFirecrackerDriver_applySnapshotBoot_withPath(t *testing.T) {
 	if err := d.applySnapshotBoot(context.Background(), vm, &cfg); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	wantState := "/mnt/snaps/default/p/c/vm.state"
+	wantState := filepath.Join(snap.Status.SnapshotPath, "vm.state")
 	if cfg.Snapshot.SnapshotPath != wantState {
 		t.Errorf("SnapshotPath = %q, want %q", cfg.Snapshot.SnapshotPath, wantState)
 	}
-	wantMem := "/mnt/snaps/default/p/c/vm.mem"
+	wantMem := filepath.Join(snap.Status.SnapshotPath, "vm.mem")
 	if cfg.Snapshot.MemFilePath != wantMem {
 		t.Errorf("MemFilePath = %q, want %q", cfg.Snapshot.MemFilePath, wantMem)
 	}
