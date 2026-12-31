@@ -35,7 +35,7 @@ It provides CRDs for VM lifecycle, VM networking, snapshots, migrations, warm po
 - `ImpNetwork`: VM network, NAT, DNS, and optional Cilium integration
 - `ImpNetworkAttachment`: RBAC-gated physical LAN/VLAN attachment
 - `ImpVMSnapshot`: VM state snapshot lifecycle
-- `ImpVMMigration`: migration orchestration
+- `ImpVMMigration`: migration requests and placement diagnostics
 - `ImpWarmPool`: prewarmed VMs from snapshots
 - `ImpVMRunnerPool`: VM pools for CI-style runner workloads
 - `ImpVMClass`, `ImpVMTemplate`, `ClusterImpConfig`, `ClusterImpNodeProfile`
@@ -48,6 +48,15 @@ Excalidraw source: `docs/diagrams/imp-architecture.excalidraw`
 
 ## Limitations
 
+- **Stateful migration is unavailable.** The current snapshot backend cannot transfer
+  the original disk and remap devices for a different VM. Migration requests,
+  including drain requests, report failure and leave the source VM in place.
+  For automatic placement, `status.selectedNode` reports only a candidate with
+  a matching, nonempty CPU model. An explicit target stays in `spec.targetNode`.
+  Neither field proves that the guest can resume there.
+  A drain can still disrupt the source node. Check source availability before
+  maintenance. Older in-flight restores may already have a target. Inspect both
+  guests before removing either one.
 - GPU passthrough is **not supported**.
   Firecracker in this project is used for CPU/memory/storage-isolated microVM workloads only.
 
