@@ -27,7 +27,7 @@ jobs:
         run: |
           set -euo pipefail
           base=f5e1087fde93fe0a2ef1f90ef78c1331c1f756eb
-          wake=9c6bd8cb7068c557d7782a44bae767d7f500925e
+          wake=1490eaeb804cdcdb8216f379c95e6fe7e8025ab7
           lease=d7bb9a97085ff1dae453caf77f532dcd32ff5a84
           disk=48acf727572790bfb514eab41e7aebf04644f927
           resume=efb69ffa82963a4b4ea4aaef18c7b9fdeac16dd6
