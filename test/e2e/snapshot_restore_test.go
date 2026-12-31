@@ -3,6 +3,7 @@
 package e2e
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"os"
 	"os/exec"
@@ -126,9 +127,20 @@ sync`)
 		request("Suspended")
 		waitPhase("Suspended")
 		Expect(vmNodeName(name)).To(Equal(node))
-		const dir = "/var/lib/imp/suspend/default_" + name
-		const memory = dir + "/vm.mem"
-		const held = memory + ".held"
+		// Derive paths from the API-issued UID. Never move a path supplied by status.
+		raw, err := utils.Run(exec.Command("kubectl", "--context", "kind-imp-e2e", "get", "impvm", name,
+			"-n", "default", "-o", "jsonpath={.metadata.uid} {.status.suspendSnapshotPath}"))
+		Expect(err).NotTo(HaveOccurred())
+		fields := strings.Fields(raw)
+		Expect(fields).To(HaveLen(2))
+		uid := fields[0]
+		dir := fmt.Sprintf("/var/lib/imp/suspend/uid-%x", uid)
+		if !checkAdmission && fields[1] != dir {
+			// Standalone restore can still run against the original disk layout.
+			dir = "/var/lib/imp/suspend/default_" + name
+		}
+		memory := dir + "/vm.mem"
+		held := memory + ".held"
 		expectSaved := func(phase string) {
 			current, err := utils.Run(exec.Command("kubectl", "get", "impvm", name, "-n", "default", "-o", "jsonpath={.status.phase} {.status.suspendSnapshotPath}"))
 			Expect(err).NotTo(HaveOccurred())
@@ -188,6 +200,21 @@ sync`)
 		By("waiting for the agent to retry without another desired state change")
 		verify(boot + "-second")
 		GinkgoWriter.Println("Recovered the original guest and second-generation markers after a rejected restore")
+		if checkAdmission {
+			By("verifying the restored VM releases its private disk and suspend directory before the finalizer timeout")
+			diskDir := fmt.Sprintf("/var/lib/imp/images/vms/%x", sha256.Sum256([]byte(uid)))
+			for _, path := range []string{diskDir, dir} {
+				_, err := utils.Run(exec.Command("docker", "exec", node, "test", "-d", path))
+				Expect(err).NotTo(HaveOccurred())
+			}
+			_, err := utils.Run(exec.Command("kubectl", "--context", "kind-imp-e2e", "delete", "impvm", name, "-n", "default", "--timeout=90s"))
+			Expect(err).NotTo(HaveOccurred())
+			for _, path := range []string{diskDir, dir} {
+				_, err := utils.Run(exec.Command("docker", "exec", node, "test", "!", "-e", path))
+				Expect(err).NotTo(HaveOccurred())
+			}
+			GinkgoWriter.Println("Confirmed deletion removed both private disk and suspend directories")
+		}
 	})
 })
 
