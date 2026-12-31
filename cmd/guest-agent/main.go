@@ -26,10 +26,11 @@ func main() {
 	}
 	fmt.Printf("guest-agent: listening on vsock port %d\n", vsockPort)
 
-	srv := grpc.NewServer()
+	sandbox := guest.NewSandboxServer()
+	srv := grpc.NewServer(grpc.StatsHandler(sandbox))
 	pb.RegisterGuestAgentServer(srv, guest.NewServer())
 	// Dormant unless IMP_SANDBOX_CONTROL_TOKEN is set in the VM environment.
-	sandboxpb.RegisterSandboxControlServer(srv, guest.NewSandboxServer())
+	sandboxpb.RegisterSandboxControlServer(srv, sandbox)
 	if err := srv.Serve(l); err != nil {
 		fmt.Fprintf(os.Stderr, "guest-agent: serve: %v\n", err)
 		os.Exit(1)

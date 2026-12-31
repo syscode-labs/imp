@@ -42,7 +42,7 @@ type SandboxServer struct {
 
 	mu        sync.Mutex
 	token     string
-	sessions  map[string]chan struct{}
+	sessions  map[string]*guestSession
 	processes map[string]context.CancelCauseFunc
 }
 
@@ -55,7 +55,7 @@ const maxFilePayload = 1 << 20
 func NewSandboxServer() *SandboxServer {
 	return &SandboxServer{
 		token:     os.Getenv(envSandboxControlToken),
-		sessions:  map[string]chan struct{}{},
+		sessions:  map[string]*guestSession{},
 		processes: map[string]context.CancelCauseFunc{},
 	}
 }
@@ -64,7 +64,7 @@ func NewSandboxServer() *SandboxServer {
 func (s *SandboxServer) Enabled() bool { return s.token != "" }
 
 // OpenSession validates the presented token and mints a session handle.
-func (s *SandboxServer) OpenSession(_ context.Context, req *pb.OpenSessionRequest) (*pb.OpenSessionResponse, error) {
+func (s *SandboxServer) OpenSession(ctx context.Context, req *pb.OpenSessionRequest) (*pb.OpenSessionResponse, error) {
 	if !s.Enabled() {
 		return nil, ErrSandboxDisabled
 	}
@@ -77,21 +77,35 @@ func (s *SandboxServer) OpenSession(_ context.Context, req *pb.OpenSessionReques
 		return nil, err
 	}
 
+	owner, _ := ctx.Value(sessionConnectionKey{}).(*sessionConnection)
 	s.mu.Lock()
-	s.sessions[id] = make(chan struct{})
-	s.mu.Unlock()
+	defer s.mu.Unlock()
+	if owner != nil {
+		if owner.ids == nil {
+			return nil, context.Canceled
+		}
+		owner.ids[id] = struct{}{}
+	}
+	s.sessions[id] = &guestSession{done: make(chan struct{}), owner: owner}
 	return &pb.OpenSessionResponse{SessionId: id, ExecStream: true}, nil
 }
 
 // CloseSession invalidates a session handle.
 func (s *SandboxServer) CloseSession(_ context.Context, req *pb.CloseSessionRequest) (*pb.CloseSessionResponse, error) {
 	s.mu.Lock()
-	if done, ok := s.sessions[req.SessionId]; ok {
-		delete(s.sessions, req.SessionId)
-		close(done)
-	}
+	s.closeSessionLocked(req.SessionId)
 	s.mu.Unlock()
 	return &pb.CloseSessionResponse{}, nil
+}
+
+func (s *SandboxServer) closeSessionLocked(id string) {
+	if session, ok := s.sessions[id]; ok {
+		delete(s.sessions, id)
+		if session.owner != nil {
+			delete(session.owner.ids, id)
+		}
+		close(session.done)
+	}
 }
 
 func (s *SandboxServer) verifySession(id string) error {
@@ -104,12 +118,12 @@ func (s *SandboxServer) sessionDone(id string) (<-chan struct{}, error) {
 		return nil, ErrSandboxDisabled
 	}
 	s.mu.Lock()
-	done, ok := s.sessions[id]
+	session, ok := s.sessions[id]
 	s.mu.Unlock()
 	if !ok {
 		return nil, ErrUnknownSession
 	}
-	return done, nil
+	return session.done, nil
 }
 
 // safePath rejects absolute traversals outside a rooted working tree
