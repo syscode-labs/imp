@@ -11,6 +11,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -906,6 +907,49 @@ var _ = Describe("ImpVM syncStatus: node healthy", func() {
 
 var _ = Describe("ImpVM expiration", func() {
 	ctx := context.Background()
+
+	DescribeTable("protects the current VM from stale expiry work", func(action string) {
+		meta := metav1.ObjectMeta{GenerateName: "expiry-", Namespace: "default"}
+		old := &impdevv1alpha1.ImpVM{ObjectMeta: meta}
+		if action != "clear" {
+			old.Spec.ExpireAfter = &metav1.Duration{Duration: time.Minute}
+		}
+		Expect(k8sClient.Create(ctx, old)).To(Succeed())
+		start := metav1.NewTime(time.Now().Add(-time.Hour))
+		old.Status.RunningAt = &start
+		if action != "set" {
+			expiry := metav1.NewTime(start.Add(time.Minute))
+			old.Status.ExpiresAt = &expiry
+		}
+		Expect(k8sClient.Status().Update(ctx, old)).To(Succeed())
+
+		current := old.DeepCopy()
+		if action == "disable" {
+			current.Spec.ExpireAfter = nil
+			Expect(k8sClient.Update(ctx, current)).To(Succeed())
+		} else {
+			Expect(k8sClient.Delete(ctx, old)).To(Succeed())
+			current = &impdevv1alpha1.ImpVM{ObjectMeta: metav1.ObjectMeta{Name: old.Name, Namespace: old.Namespace}}
+			Expect(k8sClient.Create(ctx, current)).To(Succeed())
+			Expect(current.UID).NotTo(Equal(old.UID))
+			future := metav1.NewTime(time.Now().Add(time.Hour))
+			current.Status.ExpiresAt = &future
+			Expect(k8sClient.Status().Update(ctx, current)).To(Succeed())
+		}
+		key := client.ObjectKeyFromObject(current)
+		DeferCleanup(func() { Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, current))).To(Succeed()) })
+
+		_, _, err := newReconciler().reconcileExpiry(ctx, old)
+		var live impdevv1alpha1.ImpVM
+		Expect(k8sClient.Get(ctx, key, &live)).To(Succeed())
+		Expect(live.ResourceVersion).To(Equal(current.ResourceVersion))
+		Expect(apierrors.IsConflict(err)).To(BeTrue(), "expected an expiry conflict, got %v", err)
+	},
+		Entry("setting a replacement's deadline", "set"),
+		Entry("clearing a replacement's deadline", "clear"),
+		Entry("deleting a replacement", "delete"),
+		Entry("deleting after expiry was disabled", "disable"),
+	)
 
 	It("computes status.expiresAt from runningAt and requeues before expiry", func() {
 		node := readyNode("expire-requeue-node")
