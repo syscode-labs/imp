@@ -126,6 +126,56 @@ func TestGatewayCanceledConnectionWait(t *testing.T) {
 	s.waiting.release(maxWaitingBytes)
 }
 
+func TestGatewayExpiryDuringSessionSetup(t *testing.T) {
+	s, renewed, lis, vm := waitFixture(t)
+	expiry := time.Now().Truncate(time.Second).Add(2 * time.Second)
+	bearer, err := IssueSession([]byte(testKey), "uid1", vm.Namespace, vm.VmName, expiry)
+	require.NoError(t, err)
+	md, ok := metadata.FromOutgoingContext(authed(t.Context(), "uid1", vm.Namespace, vm.VmName))
+	require.True(t, ok)
+	md.Set(metaAuthorization, "Bearer "+bearer)
+	ctx, err := s.authorize(metadata.NewIncomingContext(t.Context(), md))
+	require.NoError(t, err)
+
+	var opened, closed, writes atomic.Int32
+	guest := grpc.NewServer(grpc.UnaryInterceptor(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handle grpc.UnaryHandler) (any, error) {
+		switch req.(type) {
+		case *sandboxpb.OpenSessionRequest:
+			if opened.Add(1) == 1 {
+				// Complete setup at the caller's actual expiry boundary.
+				select {
+				case <-time.After(time.Until(expiry)):
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+		case *sandboxpb.CloseSessionRequest:
+			closed.Add(1)
+			return &sandboxpb.CloseSessionResponse{}, nil
+		case *sandboxpb.WriteFileRequest:
+			writes.Add(1)
+		}
+		return handle(ctx, req)
+	}))
+	sandboxpb.RegisterSandboxControlServer(guest, &fakeGuest{token: GuestToken([]byte(testKey), "uid1", vm.Namespace, vm.VmName)})
+	t.Cleanup(guest.Stop)
+	go func() { _ = guest.Serve(proxyListener{lis}) }()
+
+	req := &gwpb.WriteFileRequest{Vm: vm, Path: "/file", Content: []byte("x"), Append: true}
+	_, err = s.WriteFile(ctx, req)
+	require.Equal(t, int32(1), opened.Load())
+	require.Zero(t, writes.Load(), "expired request reached the guest file handler")
+	require.Equal(t, codes.Unauthenticated, status.Code(err))
+	require.Equal(t, int32(1), closed.Load())
+	require.True(t, s.waiting.reserve(maxWaitingBytes))
+	s.waiting.release(maxWaitingBytes)
+
+	_, err = s.WriteFile(renewed, req)
+	require.NoError(t, err)
+	require.Equal(t, int32(1), writes.Load())
+	require.Equal(t, int32(2), closed.Load())
+}
+
 func TestGatewaySetupBoundWithoutCallerDeadline(t *testing.T) {
 	server, ctx, _, vm := waitFixture(t)
 	// The socket accepts connections but never responds to CONNECT.

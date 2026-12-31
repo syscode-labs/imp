@@ -92,8 +92,16 @@ func (s *Server) connectGuest(ctx context.Context, socket string, req proto.Mess
 		_ = conn.Close()
 		return nil, "", err
 	}
-	session, err := openGuestSession(setup, sandboxpb.NewSandboxControlClient(conn), credential)
+	guest := sandboxpb.NewSandboxControlClient(conn)
+	session, err := openGuestSession(setup, guest, credential)
 	if err != nil {
+		_ = conn.Close()
+		return nil, "", err
+	}
+	// The guest can finish opening a session after the caller's grant expires.
+	// Release that session before returning without dispatching the operation.
+	if _, err = s.authorize(setup); err != nil {
+		closeGuestSession(setup, guest, session)
 		_ = conn.Close()
 		return nil, "", err
 	}
