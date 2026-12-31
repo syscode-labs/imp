@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -207,8 +208,7 @@ sync`)
 				_, err := utils.Run(exec.Command("docker", "exec", node, "test", "-d", path))
 				Expect(err).NotTo(HaveOccurred())
 			}
-			_, err := utils.Run(exec.Command("kubectl", "--context", "kind-imp-e2e", "delete", "impvm", name, "-n", "default", "--timeout=90s"))
-			Expect(err).NotTo(HaveOccurred())
+			Expect(runRestoreKubectl(90*time.Second, "delete", "impvm", name, "-n", "default")).To(Succeed())
 			for _, path := range []string{diskDir, dir} {
 				_, err := utils.Run(exec.Command("docker", "exec", node, "test", "!", "-e", path))
 				Expect(err).NotTo(HaveOccurred())
@@ -237,8 +237,7 @@ spec:
 	_, err := utils.Run(create)
 	Expect(err).NotTo(HaveOccurred())
 	DeferCleanup(func() {
-		_, err := utils.Run(exec.Command("kubectl", "--context", kindContext, "delete", "impvm", other, "-n", "default", "--timeout=90s"))
-		Expect(err).NotTo(HaveOccurred())
+		Expect(runRestoreKubectl(90*time.Second, "delete", "impvm", other, "-n", "default")).To(Succeed())
 	})
 	Eventually(func(g Gomega) {
 		phase, _ := vmPhaseAndIP(g, other)

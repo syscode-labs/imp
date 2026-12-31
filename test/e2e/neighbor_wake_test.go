@@ -18,6 +18,14 @@ import (
 	"github.com/syscode-labs/imp/test/utils"
 )
 
+// Keep the process deadline and the kubectl wait in sync. The default
+// command runner stops after one minute even if kubectl is still watching.
+func runRestoreKubectl(limit time.Duration, args ...string) error {
+	argv := append([]string{"--context", "kind-imp-e2e"}, args...)
+	_, err := utils.RunWithTimeout(limit, exec.Command("kubectl", append(argv, "--timeout="+limit.String())...))
+	return err
+}
+
 // This proof uses a new caller for the cold case. Reading /proc/net/arp
 // observes the cache without causing an address lookup.
 func verifyNeighborWake(target, ip, warm, senderManifest string, restartAgent func()) {
@@ -40,14 +48,13 @@ func verifyNeighborWake(target, ip, warm, senderManifest string, restartAgent fu
 	phase := func(want string) {
 		// TAP traffic can restart the idle window. Watch the actual transition
 		// with the restore fixture ceiling for suspension only.
-		limit := "2m"
+		limit := 2 * time.Minute
 		if want == "Suspended" {
-			limit = "4m"
+			limit = 4 * time.Minute
 		}
 		start := time.Now()
-		_, err := utils.Run(exec.Command("kubectl", "--context", "kind-imp-e2e", "wait", "impvm/"+target, "-n", "default",
-			"--for=jsonpath={.status.phase}="+want, "--timeout="+limit))
-		Expect(err).NotTo(HaveOccurred())
+		Expect(runRestoreKubectl(limit, "wait", "impvm/"+target, "-n", "default",
+			"--for=jsonpath={.status.phase}="+want)).To(Succeed())
 		got, current := vmPhaseAndIP(NewWithT(GinkgoT()), target)
 		Expect(got).To(Equal(want))
 		Expect(current).To(Equal(ip))
@@ -334,16 +341,14 @@ func replaceTestAgent(node, old string) {
 	Expect(err).NotTo(HaveOccurred())
 	Expect(strings.TrimSpace(selected)).To(Equal(contextName))
 	Expect(agentPodOnNode(node)).To(Equal(old))
-	_, err = utils.Run(exec.Command("kubectl", "--context", contextName, "delete", "pod", old, "-n", namespace, "--timeout=90s"))
-	Expect(err).NotTo(HaveOccurred())
+	Expect(runRestoreKubectl(90*time.Second, "delete", "pod", old, "-n", namespace)).To(Succeed())
 	var next string
 	Eventually(func(g Gomega) {
 		next = agentPodOnNode(node)
 		g.Expect(next).NotTo(BeEmpty())
 		g.Expect(next).NotTo(Equal(old))
 	}, "90s", "2s").Should(Succeed())
-	_, err = utils.Run(exec.Command("kubectl", "--context", contextName, "wait", "--for=condition=Ready", "pod/"+next, "-n", namespace, "--timeout=90s"))
-	Expect(err).NotTo(HaveOccurred())
+	Expect(runRestoreKubectl(90*time.Second, "wait", "--for=condition=Ready", "pod/"+next, "-n", namespace)).To(Succeed())
 	forwardGuestAPI(next)
 }
 
