@@ -38,11 +38,20 @@ func verifyNeighborWake(target, ip, warm, senderManifest string, restartAgent fu
 		return id
 	}
 	phase := func(want string) {
-		Eventually(func(g Gomega) {
-			got, current := vmPhaseAndIP(g, target)
-			g.Expect(got).To(Equal(want))
-			g.Expect(current).To(Equal(ip))
-		}, "2m", "2s").Should(Succeed())
+		// TAP traffic can restart the idle window. Watch the actual transition
+		// with the restore fixture ceiling for suspension only.
+		limit := "2m"
+		if want == "Suspended" {
+			limit = "4m"
+		}
+		start := time.Now()
+		_, err := utils.Run(exec.Command("kubectl", "--context", "kind-imp-e2e", "wait", "impvm/"+target, "-n", "default",
+			"--for=jsonpath={.status.phase}="+want, "--timeout="+limit))
+		Expect(err).NotTo(HaveOccurred())
+		got, current := vmPhaseAndIP(NewWithT(GinkgoT()), target)
+		Expect(got).To(Equal(want))
+		Expect(current).To(Equal(ip))
+		GinkgoWriter.Printf("Observed %s at original address after %s of phase wait\n", want, time.Since(start))
 	}
 
 	By("serving the original guest boot ID from tmpfs on the target")
