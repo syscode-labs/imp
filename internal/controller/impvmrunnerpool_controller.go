@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
@@ -27,6 +28,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -38,6 +40,7 @@ import (
 // ImpVMRunnerPoolReconciler reconciles ImpVMRunnerPool objects.
 type ImpVMRunnerPoolReconciler struct {
 	client.Client
+	apiReader     client.Reader
 	Scheme        *runtime.Scheme
 	DriverFactory RunnerDriverFactory
 }
@@ -79,14 +82,8 @@ func (r *ImpVMRunnerPoolReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
-	// Fetch template.
-	tpl := &impv1alpha1.ImpVMTemplate{}
-	if err := r.Get(ctx, client.ObjectKey{Namespace: pool.Namespace, Name: pool.Spec.TemplateName}, tpl); err != nil {
-		if apierrors.IsNotFound(err) {
-			log.Info("ImpVMTemplate not found, requeueing", "template", pool.Spec.TemplateName)
-			return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
-		}
-		return ctrl.Result{}, err
+	if !pool.DeletionTimestamp.IsZero() {
+		return ctrl.Result{}, nil
 	}
 
 	// List pool members.
@@ -98,35 +95,56 @@ func (r *ImpVMRunnerPoolReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, err
 	}
 
-	// Delete terminal VMs - runners are single-use.
+	// Labels narrow the list, but only the controller UID identifies this pool.
+	// A deleted and recreated pool can have the same name.
 	for i := range vmList.Items {
 		vm := &vmList.Items[i]
-		if vm.DeletionTimestamp != nil {
-			continue // already terminating
+		if vm.DeletionTimestamp != nil || !metav1.IsControlledBy(vm, pool) {
+			continue
 		}
 		switch vm.Status.Phase {
 		case impv1alpha1.VMPhaseSucceeded, impv1alpha1.VMPhaseFailed, impv1alpha1.VMPhaseRetryExhausted:
-			if err := r.Delete(ctx, vm); err != nil && !apierrors.IsNotFound(err) {
+			pre := client.Preconditions{UID: &vm.UID, ResourceVersion: &vm.ResourceVersion}
+			if err := r.Delete(ctx, vm, pre); err != nil && !apierrors.IsNotFound(err) {
 				return ctrl.Result{}, err
 			}
 			log.Info("Deleted terminal runner VM", "vm", vm.Name, "phase", vm.Status.Phase)
 		}
 	}
 
-	// Re-list: deletion may not yet be reflected in the cache; filter terminal VMs defensively.
-	if err := r.List(ctx, vmList,
+	// Fetch the template after cleanup so its removal cannot strand finished runners.
+	tpl := &impv1alpha1.ImpVMTemplate{}
+	if err := r.Get(ctx, client.ObjectKey{Namespace: pool.Namespace, Name: pool.Spec.TemplateName}, tpl); err != nil {
+		if apierrors.IsNotFound(err) {
+			log.Info("ImpVMTemplate not found, requeueing", "template", pool.Spec.TemplateName)
+			return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+		}
+		return ctrl.Result{}, err
+	}
+
+	// A cache miss after creation can otherwise spend the same slot twice.
+	reader := r.apiReader
+	if reader == nil {
+		reader = r.Client
+	}
+	if err := reader.List(ctx, vmList,
 		client.InNamespace(pool.Namespace),
 		client.MatchingLabels{impv1alpha1.LabelRunnerPool: pool.Name},
 	); err != nil {
 		return ctrl.Result{}, err
 	}
 
-	// Count active (non-terminal) VMs.
-	var activeCount int32
+	// Terminal runners awaiting finalization still occupy a concurrency slot.
+	var activeCount, occupied int32
 	for i := range vmList.Items {
-		switch vmList.Items[i].Status.Phase {
+		vm := &vmList.Items[i]
+		if !metav1.IsControlledBy(vm, pool) {
+			continue
+		}
+		occupied++
+		switch vm.Status.Phase {
 		case impv1alpha1.VMPhaseSucceeded, impv1alpha1.VMPhaseFailed, impv1alpha1.VMPhaseRetryExhausted:
-			// skip - just deleted
+			continue
 		default:
 			activeCount++
 		}
@@ -145,22 +163,16 @@ func (r *ImpVMRunnerPoolReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		desiredCount = webhookDemand
 	}
 
-	toCreate := desiredCount - activeCount
-	if toCreate < 0 {
-		toCreate = 0
-	}
-	available := scaling.maxConcurrent - activeCount
-	if available < 0 {
-		available = 0
-	}
-	if toCreate > available {
-		toCreate = available
-	}
-	if toCreate > scaling.scaleUpStep {
-		toCreate = scaling.scaleUpStep
-	}
-
+	toCreate := max(0, min(desiredCount-activeCount, scaling.maxConcurrent-occupied, scaling.scaleUpStep))
 	for i := int32(0); i < toCreate; i++ {
+		// The queue poll or a previous registration may outlive the pool.
+		current := &impv1alpha1.ImpVMRunnerPool{}
+		if err := reader.Get(ctx, req.NamespacedName, current); err != nil {
+			return ctrl.Result{}, client.IgnoreNotFound(err)
+		}
+		if !current.DeletionTimestamp.IsZero() || current.UID != pool.UID || current.Generation != pool.Generation {
+			return ctrl.Result{}, nil
+		}
 		if err := r.createRunnerVM(ctx, pool, tpl); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -169,12 +181,13 @@ func (r *ImpVMRunnerPoolReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		log.Info("Created runner VMs", "pool", pool.Name, "count", toCreate)
 	}
 
-	// Patch status.
-	base := pool.DeepCopy()
-	pool.Status.ActiveCount = activeCount
-	pool.Status.IdleCount = 0 // per-VM idle tracking deferred; idleCount cannot be determined without runner state
-	if err := r.Status().Patch(ctx, pool, client.MergeFrom(base)); err != nil {
-		return ctrl.Result{}, err
+	// Use the observed resource version so stale counts cannot reach a replacement pool.
+	if pool.Status.ActiveCount != activeCount || pool.Status.IdleCount != 0 {
+		pool.Status.ActiveCount = activeCount
+		pool.Status.IdleCount = 0 // Per-VM idle tracking requires runner state.
+		if err := r.Status().Update(ctx, pool); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 
 	requeueAfter := scaling.cooldown
@@ -328,10 +341,17 @@ func (r *ImpVMRunnerPoolReconciler) createRunnerVM(ctx context.Context, pool *im
 	if err := r.Create(ctx, vm); err != nil {
 		return err
 	}
+	if vm.UID == "" {
+		return fmt.Errorf("created runner VM %s/%s has no UID", vm.Namespace, vm.Name)
+	}
 	if err := r.mintRunnerConfig(ctx, pool, vm); err != nil {
-		// GitHub minting and Kubernetes persistence are non-atomic. Never leave a
-		// VM that may boot without a one-time handoff, and never blind-remint it.
-		_ = r.Delete(ctx, vm)
+		// Registration may have timed out or been canceled after VM creation.
+		// Give cleanup its own deadline and never delete a same-name replacement.
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if deleteErr := r.Delete(cleanup, vm, client.Preconditions{UID: &vm.UID}); deleteErr != nil && !apierrors.IsNotFound(deleteErr) {
+			return fmt.Errorf("%w: clean up unregistered runner %s/%s: %w", err, vm.Namespace, vm.Name, deleteErr)
+		}
 		return err
 	}
 	return nil
@@ -411,9 +431,6 @@ func (r *ImpVMRunnerPoolReconciler) mintRunnerConfig(
 
 func runnerSecretName(vm *impv1alpha1.ImpVM) string {
 	identity := string(vm.UID)
-	if identity == "" {
-		identity = vm.Name
-	}
 	return "impvm-" + strings.ToLower(strings.ReplaceAll(identity, "_", "-")) + "-jit"
 }
 
@@ -435,15 +452,23 @@ func (r *ImpVMRunnerPoolReconciler) validateRunnerSecret(ctx context.Context, vm
 }
 
 func (r *ImpVMRunnerPoolReconciler) patchRunnerSecretReference(ctx context.Context, vm *impv1alpha1.ImpVM, name string) error {
-	base := vm.DeepCopy()
-	vm.Spec.RunnerConfigSecret = name
-	if err := r.Patch(ctx, vm, client.MergeFrom(base)); err != nil {
+	// Registration can finish after a same-name replacement. Test the UID in
+	// the same request as the write, allowing unrelated status updates.
+	data, err := json.Marshal([]map[string]string{
+		{"op": "test", "path": "/metadata/uid", "value": string(vm.UID)},
+		{"op": "add", "path": "/spec/runnerConfigSecret", "value": name},
+	})
+	if err != nil {
+		return err
+	}
+	if err := r.Patch(ctx, vm, client.RawPatch(types.JSONPatchType, data)); err != nil {
 		return fmt.Errorf("patch runner JIT Secret reference: %w", err)
 	}
 	return nil
 }
 
 func (r *ImpVMRunnerPoolReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	r.apiReader = mgr.GetAPIReader()
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&impv1alpha1.ImpVMRunnerPool{}).
 		Owns(&impv1alpha1.ImpVM{}).
