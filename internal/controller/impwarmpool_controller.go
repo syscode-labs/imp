@@ -184,7 +184,8 @@ func (r *ImpWarmPoolReconciler) reportReady(ctx context.Context, pool *impv1alph
 func currentPoolMember(vm *impv1alpha1.ImpVM, tpl *impv1alpha1.ImpVMTemplate, base string, now time.Time) bool {
 	if !vm.DeletionTimestamp.IsZero() || vm.Spec.SnapshotRef != base ||
 		vm.Spec.ClassRef == nil || *vm.Spec.ClassRef != tpl.Spec.ClassRef ||
-		vm.Spec.Image != tpl.Spec.Image || vm.Spec.NetworkGroup != tpl.Spec.NetworkGroup {
+		vm.Spec.Image != tpl.Spec.Image || vm.Spec.NetworkGroup != tpl.Spec.NetworkGroup ||
+		vm.Spec.RunnerLayer != tpl.Spec.RunnerLayer || vm.Spec.CiliumLayer != tpl.Spec.CiliumLayer {
 		return false
 	}
 	actual, want := vm.Spec.NetworkRef, tpl.Spec.NetworkRef
@@ -219,6 +220,8 @@ func (r *ImpWarmPoolReconciler) createPoolMember(
 		Spec: impv1alpha1.ImpVMSpec{
 			ClassRef:    &tpl.Spec.ClassRef,
 			Image:       tpl.Spec.Image,
+			RunnerLayer: tpl.Spec.RunnerLayer,
+			CiliumLayer: tpl.Spec.CiliumLayer,
 			SnapshotRef: baseSnapshot,
 		},
 	}

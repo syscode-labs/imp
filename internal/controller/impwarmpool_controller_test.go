@@ -138,8 +138,10 @@ func TestWarmPoolReconciler_createsPoolVMs(t *testing.T) {
 			Namespace: "default",
 		},
 		Spec: impdevv1alpha1.ImpVMTemplateSpec{
-			ClassRef: impdevv1alpha1.ClusterObjectRef{Name: "standard"},
-			Image:    "ghcr.io/example/myvm:latest",
+			ClassRef:    impdevv1alpha1.ClusterObjectRef{Name: "standard"},
+			Image:       "ghcr.io/example/myvm:latest",
+			RunnerLayer: "example.org/runner:v1",
+			CiliumLayer: "example.org/cilium:v1",
 		},
 	}
 
@@ -173,6 +175,8 @@ func TestWarmPoolReconciler_createsPoolVMs(t *testing.T) {
 			"VM should carry the warm-pool label")
 		assert.Equal(t, "my-snap-exec", vm.Spec.SnapshotRef,
 			"VM should reference the elected base snapshot")
+		assert.Equal(t, tpl.Spec.RunnerLayer, vm.Spec.RunnerLayer)
+		assert.Equal(t, tpl.Spec.CiliumLayer, vm.Spec.CiliumLayer)
 	}
 }
 
@@ -278,6 +282,8 @@ func TestWarmPoolReconciler_accounting(t *testing.T) {
 		{"previous pool", func(vm *vmType) { vm.OwnerReferences[0].UID = "old" }, 0, 1},
 		{"different snapshot", func(vm *vmType) { vm.Spec.SnapshotRef = "previous" }, 0, 0},
 		{"different image", func(vm *vmType) { vm.Spec.Image = "changed" }, 0, 0},
+		{"different runner layer", func(vm *vmType) { vm.Spec.RunnerLayer = "previous" }, 0, 0},
+		{"different Cilium layer", func(vm *vmType) { vm.Spec.CiliumLayer = "previous" }, 0, 0},
 		{"different network", func(vm *vmType) { vm.Spec.NetworkRef = &impdevv1alpha1.LocalObjectRef{Name: "other"} }, 0, 0},
 		{"different class", func(vm *vmType) { vm.Spec.ClassRef = nil }, 0, 0},
 		{"different group", func(vm *vmType) { vm.Spec.NetworkGroup = "other" }, 0, 0},
