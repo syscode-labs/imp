@@ -127,7 +127,7 @@ spec:
 		request := func(vm, ip string) (int32, string, error) {
 			url := "http://" + ip + ":8080/health"
 			if ip == metadataIP {
-				loopback := kubectl("exec", "-n", namespace, runtimePod, "--", "ip", "-4", "addr", "show", "dev", "lo")
+				loopback := kubectl("exec", "-n", namespace, runtimePod, "--", "/bin/busybox", "ip", "-4", "addr", "show", "dev", "lo")
 				var err error
 				url, err = metadataHealthURL(loopback)
 				if err != nil {
