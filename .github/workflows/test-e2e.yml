@@ -18,18 +18,23 @@ jobs:
       - name: Clone the code
         uses: actions/checkout@v7
 
-      - name: Include the reviewed Service range settings
+      - name: Include the reviewed Service range and guest init fixes
         run: |
           set -euo pipefail
-          # Until #112 lands, use its chart and controller in this disposable checkout.
+          # Stage only the prerequisites for this disposable test until #112 and #125 land.
+          base=f5e1087fde93fe0a2ef1f90ef78c1331c1f756eb
+          policy=575f886e12bd3f9edb14fc4a7aee61baefb1e362
+          init=6298ad3f2a8c61d94dde871489dc619671a24071
+          git fetch --no-tags --depth=1 origin "$base" "$policy" "$init"
           if ! grep -q 'serviceCIDRs:' charts/imp-sandbox/values.yaml; then
-            base=f5e1087fde93fe0a2ef1f90ef78c1331c1f756eb
-            policy=575f886e12bd3f9edb14fc4a7aee61baefb1e362
-            git fetch --no-tags --depth=1 origin "$base" "$policy"
             git diff --binary "$base" "$policy" -- charts/imp-sandbox/templates/deployment.yaml charts/imp-sandbox/values.yaml cmd/sandbox/main.go internal/controller/sandbox | git apply --whitespace=error -
-            git diff --check
             echo "Testing $GITHUB_SHA with Service range policy from $policy"
           fi
+          if git diff --quiet "$base" -- internal/agent/rootfs/init.go; then
+            git diff "$base" "$init" -- internal/agent/rootfs/init.go | git apply --whitespace=error -
+            echo "Testing $GITHUB_SHA with guest init from $init"
+          fi
+          git diff --check
 
       - name: Setup Go
         uses: actions/setup-go@v7

@@ -67,6 +67,24 @@ spec:
 		Expect(prefix.Contains(netip.MustParseAddr(allowed))).To(BeFalse())
 		Expect(allowed).NotTo(Equal(denied))
 		const name = "imp-e2e-egress"
+		By("checking the runtime network tools before either guest image is built")
+		runtimePod := kubectl("get", "pods", "-n", namespace, "-l", "app.kubernetes.io/component=runtime", "-o", "jsonpath={.items[0].metadata.name}")
+		Expect(runtimePod).NotTo(BeEmpty())
+		runtimeExec := func(args ...string) string {
+			return kubectl(append([]string{"exec", "-n", namespace, runtimePod, "--"}, args...)...)
+		}
+		checkRuntimeTools := func() string {
+			for _, cmd := range [][]string{{"ip"}, {"/bin/busybox", "ip"}} {
+				out := runtimeExec(append(cmd, "-4", "addr", "show", "dev", "lo")...)
+				_, err := metadataHealthURL(out)
+				Expect(err).NotTo(HaveOccurred())
+			}
+			id := kubectl("get", "pod", runtimePod, "-n", namespace, "-o", "jsonpath={.status.containerStatuses[0].containerID}")
+			Expect(id).NotTo(BeEmpty())
+			return id
+		}
+		runtimeID := checkRuntimeTools()
+
 		By("starting one guest with a deny rule for only the second Service")
 		DeferCleanup(func() {
 			kubectl("delete", "impvm", name, "-n", "default", "--ignore-not-found")
@@ -116,10 +134,8 @@ spec:
 		pf := exec.Command("kubectl", "port-forward", "pod/"+pod, "19091:9091", "-n", namespace)
 		Expect(pf.Start()).To(Succeed())
 		DeferCleanup(func() { _ = pf.Process.Kill(); _ = pf.Wait() })
-		runtimePod := kubectl("get", "pods", "-n", namespace, "-l", "app.kubernetes.io/component=runtime", "-o", "jsonpath={.items[0].metadata.name}")
-		Expect(runtimePod).NotTo(BeEmpty())
 		drops := func(table, chain, target string) uint64 {
-			lines := kubectl("exec", "-n", namespace, runtimePod, "--", "iptables", "-t", table, "-n", "-v", "-x", "-L", chain)
+			lines := runtimeExec("iptables", "-t", table, "-n", "-v", "-x", "-L", chain)
 			count, err := destinationDrops(lines, target)
 			Expect(err).NotTo(HaveOccurred(), "%s/%s", table, chain)
 			return count
@@ -224,6 +240,10 @@ spec:
 		checkDenied(sandbox, metadataIP, "mangle", chain, metadataIP+"/32")
 		checkAllowed(g, metadataIP)
 		GinkgoWriter.Printf("Local metadata health control passed before and after sandbox denial\n")
+
+		By("rechecking both network commands in the original runtime after guest image builds")
+		Expect(checkRuntimeTools()).To(Equal(runtimeID), "a restarted runtime could hide a broken tool")
+		GinkgoWriter.Printf("Runtime ip and BusyBox ip passed before and after both guest builds in the same container\n")
 	})
 })
 
