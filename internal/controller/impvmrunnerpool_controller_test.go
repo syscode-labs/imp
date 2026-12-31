@@ -78,7 +78,7 @@ func TestRunnerPoolReconciler_createsMinIdleVMs(t *testing.T) {
 
 func TestRunnerPoolReconciler_deletesTerminalVMs(t *testing.T) {
 	pool := &impv1alpha1.ImpVMRunnerPool{
-		ObjectMeta: metav1.ObjectMeta{Name: "ci-pool", Namespace: "ci"},
+		ObjectMeta: metav1.ObjectMeta{Name: "ci-pool", Namespace: "ci", UID: "current"},
 		Spec: impv1alpha1.ImpVMRunnerPoolSpec{
 			TemplateName: "ubuntu-runner",
 			Platform:     impv1alpha1.RunnerPlatformSpec{Type: "github-actions", CredentialsSecret: "gh-creds"},
@@ -98,9 +98,11 @@ func TestRunnerPoolReconciler_deletesTerminalVMs(t *testing.T) {
 	}
 	doneVM := &impv1alpha1.ImpVM{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      "ci-pool-abc",
-			Namespace: "ci",
-			Labels:    map[string]string{impv1alpha1.LabelRunnerPool: "ci-pool"},
+			Name:            "ci-pool-abc",
+			UID:             "completed",
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(pool, impv1alpha1.GroupVersion.WithKind("ImpVMRunnerPool"))},
+			Namespace:       "ci",
+			Labels:          map[string]string{impv1alpha1.LabelRunnerPool: "ci-pool"},
 		},
 	}
 	doneVM.Status.Phase = impv1alpha1.VMPhaseSucceeded

@@ -8,6 +8,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -131,7 +132,7 @@ func TestRunnerRecovery(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			pool := &impv1alpha1.ImpVMRunnerPool{
-				ObjectMeta: metav1.ObjectMeta{Name: "recovery", Namespace: "ci"},
+				ObjectMeta: metav1.ObjectMeta{Name: "recovery", Namespace: "ci", UID: "current"},
 				Spec: impv1alpha1.ImpVMRunnerPoolSpec{
 					TemplateName: "recovery-template",
 					Scaling: &impv1alpha1.RunnerScalingSpec{
@@ -148,11 +149,23 @@ func TestRunnerRecovery(t *testing.T) {
 			}
 			vm := &impv1alpha1.ImpVM{
 				ObjectMeta: metav1.ObjectMeta{
-					Name:      tc.name,
-					Namespace: pool.Namespace,
-					Labels:    map[string]string{impv1alpha1.LabelRunnerPool: pool.Name},
+					Name:            tc.name,
+					UID:             "runner",
+					OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(pool, impv1alpha1.GroupVersion.WithKind("ImpVMRunnerPool"))},
+					Namespace:       pool.Namespace,
+					Labels:          map[string]string{impv1alpha1.LabelRunnerPool: pool.Name},
 				},
 			}
+			// A stale owner and a matching label alone must convey no pool membership.
+			previous := vm.DeepCopy()
+			previous.Name, previous.UID = "old-runner", "old"
+			previous.OwnerReferences[0].UID = "previous"
+			previous.Status.Phase = impv1alpha1.VMPhaseSucceeded
+			unowned := vm.DeepCopy()
+			unowned.Name, unowned.UID = "other-runner", "other"
+			unowned.OwnerReferences = nil
+			unowned.Status.Phase = impv1alpha1.VMPhaseRunning
+
 			vm.Status.Phase = tc.phase
 			if tc.cancel {
 				vm.Finalizers = []string{"test.example.com/cleanup"}
@@ -160,7 +173,7 @@ func TestRunnerRecovery(t *testing.T) {
 
 			scheme := newRunnerPoolTestScheme(t)
 			c := fake.NewClientBuilder().WithScheme(scheme).
-				WithObjects(pool, tpl, vm).WithStatusSubresource(pool).Build()
+				WithObjects(pool, tpl, vm, previous, unowned).WithStatusSubresource(pool).Build()
 			r := &ImpVMRunnerPoolReconciler{
 				Client: c, Scheme: scheme,
 				DriverFactory: func(context.Context, client.Client, *impv1alpha1.ImpVMRunnerPool) (runnerQueueDepthReader, error) {
@@ -177,10 +190,20 @@ func TestRunnerRecovery(t *testing.T) {
 				if err := c.List(ctx, &list, client.InNamespace(pool.Namespace)); err != nil {
 					t.Fatal(err)
 				}
-				if len(list.Items) != 1 {
-					t.Fatalf("expected exactly one VM, got %d", len(list.Items))
+				require.Len(t, list.Items, 3)
+				for _, other := range []*impv1alpha1.ImpVM{previous, unowned} {
+					var current impv1alpha1.ImpVM
+					require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(other), &current))
+					require.Equal(t, other.UID, current.UID)
+					require.Nil(t, current.DeletionTimestamp)
 				}
-				return &list.Items[0]
+				for i := range list.Items {
+					if metav1.IsControlledBy(&list.Items[i], pool) {
+						return &list.Items[i]
+					}
+				}
+				t.Fatal("missing runner owned by the current pool")
+				return nil
 			}
 
 			if tc.cancel {
@@ -214,4 +237,35 @@ func TestRunnerRecovery(t *testing.T) {
 			}
 		})
 	}
+}
+
+type runnerOwnerChangeClient struct{ client.Client }
+
+func (c runnerOwnerChangeClient) Delete(ctx context.Context, obj client.Object, opts ...client.DeleteOption) error {
+	changed := obj.(*impv1alpha1.ImpVM).DeepCopy()
+	changed.OwnerReferences = nil
+	if err := c.Client.Update(ctx, changed); err != nil {
+		return err
+	}
+	return c.Client.Delete(ctx, obj, opts...)
+}
+
+func TestRunnerRecoveryRejectsStaleDelete(t *testing.T) {
+	ctx := context.Background()
+	pool, tpl := runnerPoolFixture()
+	pool.UID = "current"
+	vm := &impv1alpha1.ImpVM{ObjectMeta: metav1.ObjectMeta{
+		Name: "finished", Namespace: pool.Namespace, UID: "runner",
+		Labels:          map[string]string{impv1alpha1.LabelRunnerPool: pool.Name},
+		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(pool, impv1alpha1.GroupVersion.WithKind("ImpVMRunnerPool"))},
+	}}
+	vm.Status.Phase = impv1alpha1.VMPhaseSucceeded
+	r := jitReconciler(t, &fakeJITDriver{})
+	r.Client = runnerOwnerChangeClient{fake.NewClientBuilder().WithScheme(r.Scheme).
+		WithObjects(pool, tpl, vm).WithStatusSubresource(pool).Build()}
+	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(pool)})
+	require.True(t, apierrors.IsConflict(err), "expected a conflict after owner change, got %v", err)
+	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(vm), vm))
+	require.Empty(t, vm.OwnerReferences)
+	require.Nil(t, vm.DeletionTimestamp)
 }

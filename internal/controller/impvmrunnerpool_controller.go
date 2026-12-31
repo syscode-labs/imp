@@ -98,15 +98,17 @@ func (r *ImpVMRunnerPoolReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, err
 	}
 
-	// Delete terminal VMs - runners are single-use.
+	// Labels narrow the list, but only the controller UID identifies this pool.
+	// A deleted and recreated pool can have the same name.
 	for i := range vmList.Items {
 		vm := &vmList.Items[i]
-		if vm.DeletionTimestamp != nil {
-			continue // already terminating
+		if vm.DeletionTimestamp != nil || !metav1.IsControlledBy(vm, pool) {
+			continue
 		}
 		switch vm.Status.Phase {
 		case impv1alpha1.VMPhaseSucceeded, impv1alpha1.VMPhaseFailed, impv1alpha1.VMPhaseRetryExhausted:
-			if err := r.Delete(ctx, vm); err != nil && !apierrors.IsNotFound(err) {
+			pre := client.Preconditions{UID: &vm.UID, ResourceVersion: &vm.ResourceVersion}
+			if err := r.Delete(ctx, vm, pre); err != nil && !apierrors.IsNotFound(err) {
 				return ctrl.Result{}, err
 			}
 			log.Info("Deleted terminal runner VM", "vm", vm.Name, "phase", vm.Status.Phase)
@@ -124,7 +126,11 @@ func (r *ImpVMRunnerPoolReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	// Count active (non-terminal) VMs.
 	var activeCount int32
 	for i := range vmList.Items {
-		switch vmList.Items[i].Status.Phase {
+		vm := &vmList.Items[i]
+		if !metav1.IsControlledBy(vm, pool) {
+			continue
+		}
+		switch vm.Status.Phase {
 		case impv1alpha1.VMPhaseSucceeded, impv1alpha1.VMPhaseFailed, impv1alpha1.VMPhaseRetryExhausted:
 			// skip - just deleted
 		default:
