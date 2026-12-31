@@ -8,6 +8,9 @@ sandbox:
     tag: ""
     pullPolicy: IfNotPresent
   replicaCount: 1
+  # Canonical IPv4 Service ranges for generated sandbox networks.
+  # Set these to match your cluster. No range is inferred by default.
+  serviceCIDRs: []
   resources:
     requests:
       cpu: 50m

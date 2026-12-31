@@ -37,6 +37,8 @@ const (
 	namespace      = "imp-system"
 	helmRelease    = "imp"
 	helmCRDRelease = "imp-crds"
+	// A documentation range makes chart propagation observable independently of the Kind network.
+	fixtureServiceCIDR = "192.0.2.0/24"
 )
 
 func getenvOrDefault(name, fallback string) string {
@@ -152,6 +154,7 @@ var _ = BeforeSuite(func() {
 	gatewayImageTag := getenvOrDefault("IMP_E2E_GATEWAY_IMAGE_TAG", "e2e")
 	sandboxCmd := exec.Command("helm", "install", "imp-sandbox", "charts/imp-sandbox",
 		"--namespace", namespace,
+		"--set-string", "sandbox.serviceCIDRs[0]="+fixtureServiceCIDR,
 		"--set", "sandbox.image.repository="+sandboxImageRepo,
 		"--set", "sandbox.image.tag="+sandboxImageTag,
 		"--set", "gateway.image.repository="+gatewayImageRepo,

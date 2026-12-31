@@ -56,12 +56,38 @@ The generated `ImpVM` (`agent-1`) and `ImpNetwork` (`agent-1-net`, unless
 `spec.networkRef` is set) appear in the same namespace, labeled
 `sandbox.imp.dev/owner: agent-1`.
 
+## Service destinations on generated networks
+
+Set `sandbox.serviceCIDRs` to the actual IPv4 Service allocation ranges of
+your cluster. For example, a cluster with one range could use this values file.
+
+```yaml
+sandbox:
+  serviceCIDRs:
+    - 10.96.0.0/12
+```
+
+The controller rejects invalid prefixes, host bits, IPv6 and a default route.
+It adds these ranges to the generated `ImpNetwork` deny list alongside cloud
+metadata, discovered Pod CIDRs and the Kubernetes API Service IP. An empty
+list adds no other Service ranges. The controller does not read ServiceCIDR
+objects. A referenced network retains its own firewall policy.
+
+If listing Nodes fails or the controller cannot read a valid IPv4 ClusterIP
+for the `default/kubernetes` Service, reconciliation retries. Existing rules
+stay in place and new generated networks wait for discovery to succeed.
+
+Inspect `spec.firewall.denyCidrs` after changing the setting. Check traffic
+from a guest on each supported interface before relying on isolation. A
+forwarding rule may see a translated backend address. Updating the network
+object alone does not prove that running guests have picked up the change.
+
 ## Tenancy model
 
 | Tier | Baseline deny (always on) | Inter-sandbox isolation | Egress policy |
 |------|---------------------------|-------------------------|---------------|
-| `standard` (default) | cloud metadata + cluster-internal ranges | no | none |
-| `hard` | cloud metadata + cluster-internal ranges | yes | enforced (Cilium) |
+| `standard` (default) | generated network policy above | no | baseline only |
+| `hard` | generated network policy above | requires separate verification | requires Cilium |
 
 Set a cluster-wide minimum via `ClusterImpConfig.spec.sandbox.floorTenancy`.
 

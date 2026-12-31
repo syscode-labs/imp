@@ -33,6 +33,9 @@ spec:
         imagePullPolicy: {{ .Values.sandbox.image.pullPolicy }}
         args:
           - --leader-elect
+        {{- range .Values.sandbox.serviceCIDRs }}
+          - {{ printf "--service-cidr=%s" . | quote }}
+        {{- end }}
         {{- if .Values.gateway.enabled }}
           - --session-hmac-key-file=/etc/imp-sandbox-gateway/hmac-key
         {{- end }}

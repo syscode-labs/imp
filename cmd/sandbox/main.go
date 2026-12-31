@@ -90,12 +90,14 @@ func (r *cniDetectRunnable) Start(ctx context.Context) error {
 }
 
 func main() {
+	var serviceCIDRs sandboxcontroller.ServiceCIDRs
 	var metricsAddr string
 	var enableLeaderElection bool
 	var enableWebhooks bool
 	var probeAddr string
 	var sessionHMACKeyFile string
 
+	flag.Func("service-cidr", "Cluster IPv4 Service CIDR to deny on generated networks (repeatable).", serviceCIDRs.Add)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8090", "The address the metrics endpoint binds to.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8091", "The address the probe endpoint binds to.")
 	flag.BoolVar(&enableLeaderElection, "leader-elect", true, "Enable leader election for controller manager.")
@@ -140,6 +142,7 @@ func main() {
 	}
 
 	if err = (&sandboxcontroller.ImpSandboxReconciler{
+		ServiceCIDRs:   serviceCIDRs,
 		Client:         mgr.GetClient(),
 		Scheme:         mgr.GetScheme(),
 		Recorder:       mgr.GetEventRecorderFor("impsandbox-controller"), //nolint:staticcheck
