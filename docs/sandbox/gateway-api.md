@@ -152,6 +152,8 @@ message VMRef {
 | `Exec` | Server streaming | Returns stdout and stderr as the command writes them. A completed command ends with `final=true` and `exit_code`. |
 | `ReadFile` | Unary | Reads a guest file, returning content, total size, and truncation state. |
 | `WriteFile` | Unary | Writes or appends guest file content; returns bytes written. |
+| `UploadFile` | Client streaming | Creates one new file in the guest. |
+| `DownloadFile` | Server streaming | Returns one regular guest file in chunks. |
 | `ListDir` | Unary | Lists one directory level. |
 | `Stat` | Unary | Returns size, mode, type, and modification time. |
 | `Remove` | Unary | Deletes a file or empty directory; `recursive=true` permits recursive removal. |
@@ -170,16 +172,56 @@ before running it again. On cancellation or timeout the updated Linux guest
 signals the foreground process group. Processes that start a separate session
 or leave the group can outlive it. Background jobs are unsupported.
 
+## Streaming files
+
+Upgrade both the gateway and guest agent to use these two methods. An older
+peer can return `Unimplemented`. The gateway never retries a transfer as a
+unary write. Send the usual sandbox metadata and set an RPC deadline of
+60 seconds or less before opening either stream. A 30-second deadline
+leaves room for transport rounding.
+
+Use a clean absolute path inside the guest. The parent must already exist.
+The streaming methods reject links, relative paths, `..`, duplicate
+separators and paths in `/dev`, `/proc` or `/sys`. They use Linux
+`openat2` to resolve the directory without following symbolic links.
+They do not restrict what an authorized guest command can do.
+
+### UploadFile
+
+1. Send one `UploadFileRequest` with `vm`, `path` and the total byte count
+   in `size`. Leave `content` empty.
+2. Send only `content` in subsequent frames. Send 65,536 bytes per frame
+   except for the last frame, which contains the remaining bytes. For a
+   zero-byte file, skip this step.
+3. Close the sending side and wait for `WriteFileResponse`. Require a
+   successful status and `bytes_written` equal to the declared size.
+
+The guest writes a private temporary file in the destination directory.
+Only after the full stream arrives does it rename the file into place
+with `RENAME_NOREPLACE`. An existing destination is preserved. This
+operation creates a file with mode 0600 subject to the guest umask.
+Cancellation before commit discards the temporary file. A guest crash can
+leave a file named `.imp-upload-*`. If the response is lost, check the
+destination before deciding whether to retry.
+
+### DownloadFile
+
+Send a `ReadFileRequest`. Each `ReadFileResponse` carries the total size,
+a chunk of the same length as above and `truncated=false`. An empty file
+returns one empty frame. Count the bytes and require a successful end of
+stream. Discard partial data on any error. Read a stable regular file.
+The guest holds the file open but does not snapshot concurrent changes.
+
 ## Limits And Timeouts
 
 | Concern | Current behavior |
 | --- | --- |
-| File read/write payload | 1 MiB maximum in the guest agent. Oversize operations return `ResourceExhausted`. |
+| Unary file payload | Reads return up to 1 MiB and set `truncated` for larger files. Larger writes return `ResourceExhausted`. |
 | Guest setup | After checking identity and VM, each gateway waits up to 5 seconds for transport readiness and a guest session. An earlier caller deadline takes precedence. The connection wait also ends at bearer expiry. |
-| Waiting requests | Up to 32 concurrent requests and 8 MiB total encoded protobuf size per gateway during setup. These limits exclude active operations and gRPC transport buffers. |
+| Waiting requests | Up to 32 concurrent requests and 8 MiB total encoded protobuf size per gateway during setup. An upload waiting for its first frame occupies one slot. Guest setup charges the encoded header size. These limits exclude active operations and gRPC transport buffers. |
 | Exec timeout | `timeout_seconds` includes guest setup. The default and maximum are 60 seconds. Zero or out-of-range values use the maximum. An earlier caller deadline wins. |
 | Exec output | 1 MiB of UTF-8 text across stdout and stderr combined. The updated guest enforces the limit while running. The gateway can check an older guest's output only after execution. |
-| File transfer | No chunked transfer or upload/download resumability. |
+| File transfer | 64 MiB per stream, 64 KiB per chunk. A caller deadline of at most 60 seconds is required. |
 | Paths | The guest agent enforces file-operation behavior. The gateway mounts the host socket directory read-only. |
 
 ## Errors And Retries
@@ -199,8 +241,10 @@ Check whether a write or command ran before deciding to retry.
 | `InvalidArgument` | Missing VM identity, command, or other malformed request data. | Correct the request. |
 | `Unavailable` | The socket is missing or guest transport is unavailable. | Re-resolve placement. Retry only safe operations with bounded backoff. |
 | `FailedPrecondition` | The gateway lacks socket access or the guest rejected session setup. | Check the gateway identity, socket access and guest configuration before retrying. |
-| `ResourceExhausted` | The gateway queue is full, a file exceeds 1 MiB or command output exceeds 1 MiB. | Back off on overload. Reduce file size or command output. Check command effects before retrying. |
-| `DataLoss` | Output contained invalid UTF-8 or the guest stream ended without an exit status. | Treat the result as incomplete. Check command effects before retrying. |
+| `ResourceExhausted` | The gateway queue is full, a unary write exceeds 1 MiB, a stream exceeds 64 MiB or command output exceeds 1 MiB. | Back off on overload. Reduce file size or command output. Check command effects before retrying. |
+| `AlreadyExists` | The upload destination exists. | Check its contents before choosing another path. |
+| `Unimplemented` | A peer lacks the streaming RPC. | Upgrade both peers. |
+| `DataLoss` | A file stream was incomplete, output contained invalid UTF-8 or the guest stream ended without an exit status. | Treat the result as incomplete. Check command effects before retrying. |
 | `DeadlineExceeded` | The caller, setup or execution deadline expired. | Determine whether the operation may have completed before retrying. |
 
 Reference: [gRPC status codes](https://grpc.io/docs/guides/status-codes/).
@@ -227,7 +271,7 @@ not available in this preview:
 - TypeScript or Go SDK packages.
 - Public ingress, browser access, REST, JSON, or Connect RPC.
 - Background process handles or reattachment.
-- Chunked files larger than 1 MiB.
+- Resumable transfers or streaming overwrites.
 - Automatic trust distribution, key reload or mutual TLS.
 
 When the SDK is released, this page will define its supported version range,

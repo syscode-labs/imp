@@ -26,6 +26,10 @@ service SandboxControl {
   rpc Stat(StatRequest) returns (StatResponse);
   // Remove deletes a file or empty directory inside the VM.
   rpc Remove(RemoveRequest) returns (RemoveResponse);
+  // UploadFile creates one new file after all declared bytes arrive.
+  rpc UploadFile(stream UploadFileRequest) returns (WriteFileResponse);
+  // DownloadFile sends fixed-size chunks with the total size in each response.
+  rpc DownloadFile(ReadFileRequest) returns (stream ReadFileResponse);
 }
 
 message OpenSessionRequest {
@@ -117,3 +121,12 @@ message RemoveRequest {
 }
 
 message RemoveResponse {}
+
+// The first frame carries the target, path and total size without content.
+// Subsequent frames carry only content, in order. Half-close to commit.
+message UploadFileRequest {
+  string session_id = 1;
+  string path = 2;
+  int64 size = 3;
+  bytes content = 4;
+}
