@@ -14,6 +14,8 @@ service SandboxControl {
   rpc CloseSession(CloseSessionRequest) returns (CloseSessionResponse);
   // Exec runs a command inside the VM within an open session.
   rpc Exec(ExecRequest) returns (ExecResponse);
+  // Only call after the guest advertises exec_stream during OpenSession.
+  rpc ExecStream(ExecRequest) returns (stream ExecResponse);
   // ReadFile returns up to 1 MiB of a file inside the VM.
   rpc ReadFile(ReadFileRequest) returns (ReadFileResponse);
   // WriteFile writes up to 1 MiB to a file inside the VM.
@@ -32,6 +34,7 @@ message OpenSessionRequest {
 
 message OpenSessionResponse {
   string session_id = 1;
+  bool exec_stream = 2;
 }
 
 message CloseSessionRequest {
@@ -50,6 +53,8 @@ message ExecResponse {
   int32 exit_code = 1;
   string stdout = 2;
   string stderr = 3;
+  // Only ExecStream sets final. Earlier messages contain UTF-8 output.
+  bool final = 4;
 }
 
 // MaxPayloadBytes is the hard cap the guest enforces on ReadFile/WriteFile

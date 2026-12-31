@@ -72,17 +72,17 @@ func guestSetupError(err error) error {
 
 // connectGuest runs only after the caller's VMRef is authorized. The outer
 // operation owns the connection after a successful session handoff.
-func (s *Server) connectGuest(ctx context.Context, socket string, req proto.Message) (*grpc.ClientConn, string, error) {
+func (s *Server) connectGuest(ctx context.Context, socket string, req proto.Message) (*grpc.ClientConn, *sandboxpb.OpenSessionResponse, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, "", guestSetupError(err)
+		return nil, nil, guestSetupError(err)
 	}
 	p, ok := principalFromContext(ctx)
 	if !ok {
-		return nil, "", status.Error(codes.Unauthenticated, "missing authenticated sandbox identity")
+		return nil, nil, status.Error(codes.Unauthenticated, "missing authenticated sandbox identity")
 	}
 	size := proto.Size(req)
 	if !s.waiting.reserve(size) {
-		return nil, "", status.Error(codes.ResourceExhausted, "gateway guest wait limit reached")
+		return nil, nil, status.Error(codes.ResourceExhausted, "gateway guest wait limit reached")
 	}
 	defer s.waiting.release(size)
 	setup, cancel := context.WithTimeout(ctx, guestSetupTimeout)
@@ -93,45 +93,45 @@ func (s *Server) connectGuest(ctx context.Context, socket string, req proto.Mess
 	conn, err := vsock.DialReady(dial, socket, 10000)
 	stop()
 	if err != nil {
-		return nil, "", guestSetupError(err)
+		return nil, nil, guestSetupError(err)
 	}
 	// A credential can expire while the guest boots.
 	if _, err = s.authorize(setup); err != nil {
 		_ = conn.Close()
-		return nil, "", err
+		return nil, nil, err
 	}
 	guest := sandboxpb.NewSandboxControlClient(conn)
 	credential := GuestToken(s.hmacKey, p.uid, p.namespace, p.vmName)
 	session, err := openGuestSession(setup, guest, credential)
 	if err != nil {
 		_ = conn.Close()
-		return nil, "", err
+		return nil, nil, err
 	}
 	// The guest can finish opening a session after the caller's grant expires.
 	// Release that session before returning without dispatching the operation.
 	if _, err = s.authorize(setup); err != nil {
-		closeGuestSession(setup, guest, session)
+		closeGuestSession(setup, guest, session.GetSessionId())
 		_ = conn.Close()
-		return nil, "", err
+		return nil, nil, err
 	}
 	return conn, session, nil
 }
 
 // openGuestSession exchanges the shared guest token for a session handle.
-func openGuestSession(ctx context.Context, c sandboxpb.SandboxControlClient, guestToken string) (string, error) {
+func openGuestSession(ctx context.Context, c sandboxpb.SandboxControlClient, guestToken string) (*sandboxpb.OpenSessionResponse, error) {
 	resp, err := c.OpenSession(ctx, &sandboxpb.OpenSessionRequest{Token: guestToken})
 	if err != nil {
 		switch status.Code(err) {
 		case codes.Unavailable, codes.Canceled, codes.DeadlineExceeded:
-			return "", guestSetupError(err)
+			return nil, guestSetupError(err)
 		default:
-			return "", status.Error(codes.FailedPrecondition, "guest control session rejected")
+			return nil, status.Error(codes.FailedPrecondition, "guest control session rejected")
 		}
 	}
 	if resp.GetSessionId() == "" {
-		return "", status.Error(codes.FailedPrecondition, "guest returned empty session")
+		return nil, status.Error(codes.FailedPrecondition, "guest returned empty session")
 	}
-	return resp.GetSessionId(), nil
+	return resp, nil
 }
 
 // Keep cleanup bounded even when the caller has already canceled. Only the

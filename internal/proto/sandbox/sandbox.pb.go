@@ -72,6 +72,7 @@ func (x *OpenSessionRequest) GetToken() string {
 type OpenSessionResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	SessionId     string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	ExecStream    bool                   `protobuf:"varint,2,opt,name=exec_stream,json=execStream,proto3" json:"exec_stream,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -111,6 +112,13 @@ func (x *OpenSessionResponse) GetSessionId() string {
 		return x.SessionId
 	}
 	return ""
+}
+
+func (x *OpenSessionResponse) GetExecStream() bool {
+	if x != nil {
+		return x.ExecStream
+	}
+	return false
 }
 
 type CloseSessionRequest struct {
@@ -254,10 +262,12 @@ func (x *ExecRequest) GetTimeoutSeconds() int32 {
 }
 
 type ExecResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	ExitCode      int32                  `protobuf:"varint,1,opt,name=exit_code,json=exitCode,proto3" json:"exit_code,omitempty"`
-	Stdout        string                 `protobuf:"bytes,2,opt,name=stdout,proto3" json:"stdout,omitempty"`
-	Stderr        string                 `protobuf:"bytes,3,opt,name=stderr,proto3" json:"stderr,omitempty"`
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	ExitCode int32                  `protobuf:"varint,1,opt,name=exit_code,json=exitCode,proto3" json:"exit_code,omitempty"`
+	Stdout   string                 `protobuf:"bytes,2,opt,name=stdout,proto3" json:"stdout,omitempty"`
+	Stderr   string                 `protobuf:"bytes,3,opt,name=stderr,proto3" json:"stderr,omitempty"`
+	// Only ExecStream sets final. Earlier messages contain UTF-8 output.
+	Final         bool `protobuf:"varint,4,opt,name=final,proto3" json:"final,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -311,6 +321,13 @@ func (x *ExecResponse) GetStderr() string {
 		return x.Stderr
 	}
 	return ""
+}
+
+func (x *ExecResponse) GetFinal() bool {
+	if x != nil {
+		return x.Final
+	}
+	return false
 }
 
 // MaxPayloadBytes is the hard cap the guest enforces on ReadFile/WriteFile
@@ -933,10 +950,12 @@ const file_sandbox_sandbox_proto_rawDesc = "" +
 	"\n" +
 	"\x15sandbox/sandbox.proto\x12\asandbox\"*\n" +
 	"\x12OpenSessionRequest\x12\x14\n" +
-	"\x05token\x18\x01 \x01(\tR\x05token\"4\n" +
+	"\x05token\x18\x01 \x01(\tR\x05token\"U\n" +
 	"\x13OpenSessionResponse\x12\x1d\n" +
 	"\n" +
-	"session_id\x18\x01 \x01(\tR\tsessionId\"4\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1f\n" +
+	"\vexec_stream\x18\x02 \x01(\bR\n" +
+	"execStream\"4\n" +
 	"\x13CloseSessionRequest\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\"\x16\n" +
@@ -945,11 +964,12 @@ const file_sandbox_sandbox_proto_rawDesc = "" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x18\n" +
 	"\acommand\x18\x02 \x03(\tR\acommand\x12'\n" +
-	"\x0ftimeout_seconds\x18\x03 \x01(\x05R\x0etimeoutSeconds\"[\n" +
+	"\x0ftimeout_seconds\x18\x03 \x01(\x05R\x0etimeoutSeconds\"q\n" +
 	"\fExecResponse\x12\x1b\n" +
 	"\texit_code\x18\x01 \x01(\x05R\bexitCode\x12\x16\n" +
 	"\x06stdout\x18\x02 \x01(\tR\x06stdout\x12\x16\n" +
-	"\x06stderr\x18\x03 \x01(\tR\x06stderr\"D\n" +
+	"\x06stderr\x18\x03 \x01(\tR\x06stderr\x12\x14\n" +
+	"\x05final\x18\x04 \x01(\bR\x05final\"D\n" +
 	"\x0fReadFileRequest\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x12\n" +
@@ -992,11 +1012,13 @@ const file_sandbox_sandbox_proto_rawDesc = "" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12\x1c\n" +
 	"\trecursive\x18\x03 \x01(\bR\trecursive\"\x10\n" +
-	"\x0eRemoveResponse2\x8f\x04\n" +
+	"\x0eRemoveResponse2\xcc\x04\n" +
 	"\x0eSandboxControl\x12H\n" +
 	"\vOpenSession\x12\x1b.sandbox.OpenSessionRequest\x1a\x1c.sandbox.OpenSessionResponse\x12K\n" +
 	"\fCloseSession\x12\x1c.sandbox.CloseSessionRequest\x1a\x1d.sandbox.CloseSessionResponse\x123\n" +
-	"\x04Exec\x12\x14.sandbox.ExecRequest\x1a\x15.sandbox.ExecResponse\x12?\n" +
+	"\x04Exec\x12\x14.sandbox.ExecRequest\x1a\x15.sandbox.ExecResponse\x12;\n" +
+	"\n" +
+	"ExecStream\x12\x14.sandbox.ExecRequest\x1a\x15.sandbox.ExecResponse0\x01\x12?\n" +
 	"\bReadFile\x12\x18.sandbox.ReadFileRequest\x1a\x19.sandbox.ReadFileResponse\x12B\n" +
 	"\tWriteFile\x12\x19.sandbox.WriteFileRequest\x1a\x1a.sandbox.WriteFileResponse\x12<\n" +
 	"\aListDir\x12\x17.sandbox.ListDirRequest\x1a\x18.sandbox.ListDirResponse\x123\n" +
@@ -1041,21 +1063,23 @@ var file_sandbox_sandbox_proto_depIdxs = []int32{
 	0,  // 1: sandbox.SandboxControl.OpenSession:input_type -> sandbox.OpenSessionRequest
 	2,  // 2: sandbox.SandboxControl.CloseSession:input_type -> sandbox.CloseSessionRequest
 	4,  // 3: sandbox.SandboxControl.Exec:input_type -> sandbox.ExecRequest
-	6,  // 4: sandbox.SandboxControl.ReadFile:input_type -> sandbox.ReadFileRequest
-	8,  // 5: sandbox.SandboxControl.WriteFile:input_type -> sandbox.WriteFileRequest
-	10, // 6: sandbox.SandboxControl.ListDir:input_type -> sandbox.ListDirRequest
-	13, // 7: sandbox.SandboxControl.Stat:input_type -> sandbox.StatRequest
-	15, // 8: sandbox.SandboxControl.Remove:input_type -> sandbox.RemoveRequest
-	1,  // 9: sandbox.SandboxControl.OpenSession:output_type -> sandbox.OpenSessionResponse
-	3,  // 10: sandbox.SandboxControl.CloseSession:output_type -> sandbox.CloseSessionResponse
-	5,  // 11: sandbox.SandboxControl.Exec:output_type -> sandbox.ExecResponse
-	7,  // 12: sandbox.SandboxControl.ReadFile:output_type -> sandbox.ReadFileResponse
-	9,  // 13: sandbox.SandboxControl.WriteFile:output_type -> sandbox.WriteFileResponse
-	11, // 14: sandbox.SandboxControl.ListDir:output_type -> sandbox.ListDirResponse
-	14, // 15: sandbox.SandboxControl.Stat:output_type -> sandbox.StatResponse
-	16, // 16: sandbox.SandboxControl.Remove:output_type -> sandbox.RemoveResponse
-	9,  // [9:17] is the sub-list for method output_type
-	1,  // [1:9] is the sub-list for method input_type
+	4,  // 4: sandbox.SandboxControl.ExecStream:input_type -> sandbox.ExecRequest
+	6,  // 5: sandbox.SandboxControl.ReadFile:input_type -> sandbox.ReadFileRequest
+	8,  // 6: sandbox.SandboxControl.WriteFile:input_type -> sandbox.WriteFileRequest
+	10, // 7: sandbox.SandboxControl.ListDir:input_type -> sandbox.ListDirRequest
+	13, // 8: sandbox.SandboxControl.Stat:input_type -> sandbox.StatRequest
+	15, // 9: sandbox.SandboxControl.Remove:input_type -> sandbox.RemoveRequest
+	1,  // 10: sandbox.SandboxControl.OpenSession:output_type -> sandbox.OpenSessionResponse
+	3,  // 11: sandbox.SandboxControl.CloseSession:output_type -> sandbox.CloseSessionResponse
+	5,  // 12: sandbox.SandboxControl.Exec:output_type -> sandbox.ExecResponse
+	5,  // 13: sandbox.SandboxControl.ExecStream:output_type -> sandbox.ExecResponse
+	7,  // 14: sandbox.SandboxControl.ReadFile:output_type -> sandbox.ReadFileResponse
+	9,  // 15: sandbox.SandboxControl.WriteFile:output_type -> sandbox.WriteFileResponse
+	11, // 16: sandbox.SandboxControl.ListDir:output_type -> sandbox.ListDirResponse
+	14, // 17: sandbox.SandboxControl.Stat:output_type -> sandbox.StatResponse
+	16, // 18: sandbox.SandboxControl.Remove:output_type -> sandbox.RemoveResponse
+	10, // [10:19] is the sub-list for method output_type
+	1,  // [1:10] is the sub-list for method input_type
 	1,  // [1:1] is the sub-list for extension type_name
 	1,  // [1:1] is the sub-list for extension extendee
 	0,  // [0:1] is the sub-list for field type_name
