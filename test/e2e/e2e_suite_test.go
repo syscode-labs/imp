@@ -157,6 +157,9 @@ var _ = BeforeSuite(func() {
 		"--set", "gateway.image.repository="+gatewayImageRepo,
 		"--set", "gateway.image.tag="+gatewayImageTag,
 		"--wait", "--timeout", "5m")
+	if os.Getenv("IMP_E2E_SERVICE_EGRESS") == "true" {
+		sandboxCmd.Args = append(sandboxCmd.Args, "--set-string", "sandbox.serviceCIDRs[0]="+egressServiceRange)
+	}
 	_, err = utils.RunWithTimeout(6*time.Minute, sandboxCmd)
 	Expect(err).NotTo(HaveOccurred(), "helm install imp-sandbox failed")
 

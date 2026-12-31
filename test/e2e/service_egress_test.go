@@ -17,6 +17,9 @@ import (
 	"github.com/syscode-labs/imp/test/utils"
 )
 
+// A small part of Kind's static Service band leaves a dynamic Service as a control.
+const egressServiceRange = "10.96.0.40/29"
+
 var _ = Describe("Guest Service egress", Label("service-egress"), func() {
 	It("checks both Service addresses and translated Pod destinations against guest policy", func() {
 		if os.Getenv("IMP_E2E_REAL_AGENT") != "true" || os.Getenv("IMP_E2E_SERVICE_EGRESS") != "true" {
@@ -35,28 +38,33 @@ var _ = Describe("Guest Service egress", Label("service-egress"), func() {
 			_, err := utils.Run(cmd)
 			Expect(err).NotTo(HaveOccurred())
 		}
-		By("creating two disposable Service addresses for the same local CoreDNS health endpoint")
-		service := func(name string) string {
+		By("creating three disposable Service addresses for the same local CoreDNS health endpoint")
+		service := func(name, clusterIP string) string {
 			create(fmt.Sprintf(`apiVersion: v1
 kind: Service
 metadata:
   name: %s
   namespace: kube-system
 spec:
+  clusterIP: %q
   selector:
     k8s-app: kube-dns
   ports:
   - port: 8080
     targetPort: 8080
-`, name))
+`, name, clusterIP))
 			DeferCleanup(func() { kubectl("delete", "svc", name, "-n", "kube-system", "--ignore-not-found") })
 			ip, err := netip.ParseAddr(kubectl("get", "svc", name, "-n", "kube-system", "-o", "jsonpath={.spec.clusterIP}"))
 			Expect(err).NotTo(HaveOccurred())
 			Expect(ip.Is4()).To(BeTrue())
 			return ip.String()
 		}
-		allowed := service("imp-e2e-allow")
-		denied := service("imp-e2e-deny")
+		prefix := netip.MustParsePrefix(egressServiceRange)
+		ranged := service("imp-e2e-range", prefix.Addr().Next().String())
+		allowed := service("imp-e2e-allow", "")
+		denied := service("imp-e2e-deny", "")
+		Expect(prefix.Contains(netip.MustParseAddr(ranged))).To(BeTrue())
+		Expect(prefix.Contains(netip.MustParseAddr(allowed))).To(BeFalse())
 		Expect(allowed).NotTo(Equal(denied))
 		const name = "imp-e2e-egress"
 		By("starting one guest with a deny rule for only the second Service")
@@ -166,6 +174,8 @@ spec:
 		subnet, err := netip.ParsePrefix(kubectl("get", "impnetwork", sandbox+"-net", "-n", "default", "-o", "jsonpath={.spec.subnet}"))
 		Expect(err).NotTo(HaveOccurred())
 		chain := "IMP_SB_" + strings.NewReplacer(".", "_", "/", "_").Replace(subnet.String())
+		rules := kubectl("get", "impnetwork", sandbox+"-net", "-n", "default", "-o", "jsonpath={.spec.firewall.denyCidrs[*]}")
+		Expect(strings.Fields(rules)).To(ContainElement(egressServiceRange))
 		pods, err := netip.ParsePrefix(kubectl("get", "node", vmNodeName(name), "-o", "jsonpath={.spec.podCIDR}"))
 		Expect(err).NotTo(HaveOccurred())
 		Expect(pods.Addr().Is4()).To(BeTrue())
@@ -180,6 +190,11 @@ spec:
 		g := NewWithT(GinkgoT())
 		checkAllowed(g, allowed)
 		checkAllowed(g, backend)
+		By("requiring a pre-DNAT drop for a Service inside the configured range")
+		checkAllowed(g, ranged)
+		checkDenied(sandbox, ranged, "mangle", chain, egressServiceRange)
+		checkAllowed(g, ranged)
+		GinkgoWriter.Printf("Guest HTTP OK before and after configured Service range denial\n")
 		By("requiring a post-DNAT Pod drop when the sandbox requests the working Service")
 		checkDenied(sandbox, allowed, "filter", chain, pods.String())
 		By("requiring a pre-DNAT Pod drop when the sandbox requests a ready backend directly")

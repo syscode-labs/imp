@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       egress_only:
-        description: Check guest Service egress before DNAT on a disposable KVM node
+        description: Check Service and Pod denies before and after DNAT on a disposable KVM node
         type: boolean
         default: false
 
@@ -17,6 +17,19 @@ jobs:
     steps:
       - name: Clone the code
         uses: actions/checkout@v7
+
+      - name: Include the reviewed Service range settings
+        run: |
+          set -euo pipefail
+          # Until #112 lands, use its chart and controller in this disposable checkout.
+          if ! grep -q 'serviceCIDRs:' charts/imp-sandbox/values.yaml; then
+            base=f5e1087fde93fe0a2ef1f90ef78c1331c1f756eb
+            policy=575f886e12bd3f9edb14fc4a7aee61baefb1e362
+            git fetch --no-tags --depth=1 origin "$base" "$policy"
+            git diff --binary "$base" "$policy" -- charts/imp-sandbox/templates/deployment.yaml charts/imp-sandbox/values.yaml cmd/sandbox/main.go internal/controller/sandbox | git apply --whitespace=error -
+            git diff --check
+            echo "Testing $GITHUB_SHA with Service range policy from $policy"
+          fi
 
       - name: Setup Go
         uses: actions/setup-go@v7
