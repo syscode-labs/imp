@@ -915,7 +915,7 @@ func (d *FirecrackerDriver) pollMetrics(ctx context.Context, client pb.GuestAgen
 
 // Snapshot pauses the VM, writes state+memory files to destDir, then resumes it.
 // The VM is always resumed before returning, even on error (enforced via defer).
-// destDir must exist; files are named vm.state and vm.mem.
+// destDir must exist. The capture includes vm.state, vm.mem and vm.state.rootfs.
 func (d *FirecrackerDriver) Snapshot(ctx context.Context, vm *impdevv1alpha1.ImpVM, destDir string) (SnapshotResult, error) {
 	key := vmKey(vm)
 	d.mu.Lock()
@@ -925,6 +925,9 @@ func (d *FirecrackerDriver) Snapshot(ctx context.Context, vm *impdevv1alpha1.Imp
 		return SnapshotResult{}, fmt.Errorf("VM %s is not running on this node", key)
 	}
 
+	if vm.UID == "" || proc.uid != vm.UID {
+		return SnapshotResult{}, fmt.Errorf("cannot snapshot VM %s: missing or mismatched VM UID", key)
+	}
 	if proc.machine == nil {
 		return SnapshotResult{}, fmt.Errorf("cannot snapshot VM %s: no machine handle (started by a previous agent process)", key)
 	}
