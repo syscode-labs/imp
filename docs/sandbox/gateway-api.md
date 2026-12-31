@@ -150,6 +150,8 @@ message VMRef {
 | RPC | Type | Purpose |
 | --- | --- | --- |
 | `Exec` | Server streaming | Returns stdout and stderr as the command writes them. A completed command ends with `final=true` and `exit_code`. |
+| `RunProcess` | Server streaming | Reports a background handle at launch and an exit result at completion. |
+| `CancelProcess` | Unary | Requests cancellation of one active handle in the authorized guest. |
 | `Terminal` | Bidirectional streaming | Runs one foreground PTY command with input and resize. |
 | `ReadFile` | Unary | Reads a guest file, returning content, total size, and truncation state. |
 | `WriteFile` | Unary | Writes or appends guest file content; returns bytes written. |
@@ -172,6 +174,40 @@ be partial and the command may already have changed state. Check the result
 before running it again. On cancellation or timeout the updated Linux guest
 signals the foreground process group. Processes that start a separate session
 or leave the group can outlive it. Background jobs are unsupported.
+
+## Background process handles
+
+`RunProcess` runs a command while the caller does other work. Keep its
+server stream open. The stream owns the command. The guest can track up
+to 32 active handles across all its sessions. Upgrade both the gateway and
+guest agent. Older peers can return `Unimplemented`.
+
+1. Send an `ExecRequest` with the authorized `vm`, argument vector and
+   optional `timeout_seconds`. Zero selects 60 seconds. Values outside
+   0 through 60 are invalid. Guest setup uses the same time budget.
+2. Read the first `ProcessEvent`. It contains an opaque `handle` and
+   `final=false`. This confirms launch. The command has no terminal,
+   stdin or captured output. Have it write results to a guest file if
+   needed.
+3. To stop the command, call `CancelProcess` with the same VM and handle.
+   Another client with current authorization for that sandbox can do
+   this too. The handle alone grants no access. A successful response
+   acknowledges the request. Check the original stream for completion.
+4. Require a second event with the same handle, `final=true`, and a
+   successful RPC status. `exit_code` is the command status or `-1` for
+   a signal. `canceled=true` records a cancellation accepted before
+   retirement. The command may have completed concurrently.
+
+The guest retires the handle after reaping the leader. A later cancellation
+returns `NotFound`. There is no retained history or reattachment.
+Caller cancellation, loss of the owning connection, guest session closure,
+the earlier caller deadline or bearer expiry can stop the command without
+delivering a final event. Inspect effects before retrying. The gateway
+never automatically replays a launch.
+
+The Linux guest stops the original process group on interruption and when
+the leader exits. A process that starts a separate group or session may
+outlive it. Do not use this preview to supervise detached services.
 
 ## Foreground terminal
 
@@ -257,6 +293,7 @@ The guest holds the file open but does not snapshot concurrent changes.
 | Waiting requests | Up to 32 concurrent requests and 8 MiB total encoded protobuf size per gateway during setup. An upload waiting for its first frame occupies one slot. Guest setup charges the encoded header size. These limits exclude active operations and gRPC transport buffers. |
 | Exec timeout | `timeout_seconds` includes guest setup. The default and maximum are 60 seconds. Zero or out-of-range values use the maximum. An earlier caller deadline wins. |
 | Exec output | 1 MiB of UTF-8 text across stdout and stderr combined. The updated guest enforces the limit while running. The gateway can check an older guest's output only after execution. |
+| Background processes | Up to 32 active handles per guest. A command can run for up to 60 seconds including setup. Keep its owner stream open. |
 | Terminal | One stream per command. A deadline of at most 60 seconds is required. See [foreground terminal](#foreground-terminal) for input, resize and output limits. |
 | File transfer | 64 MiB per stream, 64 KiB per chunk. A caller deadline of at most 60 seconds is required. |
 | Paths | The guest agent enforces file-operation behavior. The gateway mounts the host socket directory read-only. |
@@ -278,7 +315,8 @@ Check whether a write or command ran before deciding to retry.
 | `InvalidArgument` | Missing VM identity, command, or other malformed request data. | Correct the request. |
 | `Unavailable` | The socket is missing or guest transport is unavailable. | Re-resolve placement. Retry only safe operations with bounded backoff. |
 | `FailedPrecondition` | The gateway lacks socket access or the guest rejected session setup. | Check the gateway identity, socket access and guest configuration before retrying. |
-| `ResourceExhausted` | The gateway queue is full, a unary write exceeds 1 MiB, a stream exceeds 64 MiB or command output exceeds 1 MiB. | Back off on overload. Reduce file size or command output. Check command effects before retrying. |
+| `ResourceExhausted` | The gateway queue or guest process limit is full, a unary write exceeds 1 MiB, a stream exceeds 64 MiB or command output exceeds 1 MiB. | Back off on overload. Reduce file size or command output. Check command effects before retrying. |
+| `NotFound` | No active process matches the handle or a file path is missing. | Check the original stream or verify the path. |
 | `AlreadyExists` | The upload destination exists. | Check its contents before choosing another path. |
 | `Canceled` | The caller canceled or closed terminal input. | Inspect the result before restarting. |
 | `Unimplemented` | A peer lacks the streaming RPC. | Upgrade both peers. |
@@ -308,7 +346,7 @@ not available in this preview:
 
 - TypeScript or Go SDK packages.
 - Public ingress, browser access, REST, JSON, or Connect RPC.
-- Background process handles or reattachment.
+- Detached jobs, reattachment or process history.
 - Resumable transfers or streaming overwrites.
 - Automatic trust distribution, key reload or mutual TLS.
 

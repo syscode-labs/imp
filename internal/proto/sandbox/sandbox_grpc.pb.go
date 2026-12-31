@@ -23,18 +23,20 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	SandboxControl_OpenSession_FullMethodName  = "/sandbox.SandboxControl/OpenSession"
-	SandboxControl_CloseSession_FullMethodName = "/sandbox.SandboxControl/CloseSession"
-	SandboxControl_Exec_FullMethodName         = "/sandbox.SandboxControl/Exec"
-	SandboxControl_ExecStream_FullMethodName   = "/sandbox.SandboxControl/ExecStream"
-	SandboxControl_ReadFile_FullMethodName     = "/sandbox.SandboxControl/ReadFile"
-	SandboxControl_WriteFile_FullMethodName    = "/sandbox.SandboxControl/WriteFile"
-	SandboxControl_ListDir_FullMethodName      = "/sandbox.SandboxControl/ListDir"
-	SandboxControl_Stat_FullMethodName         = "/sandbox.SandboxControl/Stat"
-	SandboxControl_Remove_FullMethodName       = "/sandbox.SandboxControl/Remove"
-	SandboxControl_UploadFile_FullMethodName   = "/sandbox.SandboxControl/UploadFile"
-	SandboxControl_DownloadFile_FullMethodName = "/sandbox.SandboxControl/DownloadFile"
-	SandboxControl_Terminal_FullMethodName     = "/sandbox.SandboxControl/Terminal"
+	SandboxControl_OpenSession_FullMethodName   = "/sandbox.SandboxControl/OpenSession"
+	SandboxControl_CloseSession_FullMethodName  = "/sandbox.SandboxControl/CloseSession"
+	SandboxControl_Exec_FullMethodName          = "/sandbox.SandboxControl/Exec"
+	SandboxControl_ExecStream_FullMethodName    = "/sandbox.SandboxControl/ExecStream"
+	SandboxControl_ReadFile_FullMethodName      = "/sandbox.SandboxControl/ReadFile"
+	SandboxControl_WriteFile_FullMethodName     = "/sandbox.SandboxControl/WriteFile"
+	SandboxControl_ListDir_FullMethodName       = "/sandbox.SandboxControl/ListDir"
+	SandboxControl_Stat_FullMethodName          = "/sandbox.SandboxControl/Stat"
+	SandboxControl_Remove_FullMethodName        = "/sandbox.SandboxControl/Remove"
+	SandboxControl_UploadFile_FullMethodName    = "/sandbox.SandboxControl/UploadFile"
+	SandboxControl_DownloadFile_FullMethodName  = "/sandbox.SandboxControl/DownloadFile"
+	SandboxControl_Terminal_FullMethodName      = "/sandbox.SandboxControl/Terminal"
+	SandboxControl_RunProcess_FullMethodName    = "/sandbox.SandboxControl/RunProcess"
+	SandboxControl_CancelProcess_FullMethodName = "/sandbox.SandboxControl/CancelProcess"
 )
 
 // SandboxControlClient is the client API for SandboxControl service.
@@ -65,6 +67,10 @@ type SandboxControlClient interface {
 	DownloadFile(ctx context.Context, in *ReadFileRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[ReadFileResponse], error)
 	// Terminal runs one command on a foreground Linux pseudo-terminal.
 	Terminal(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[TerminalRequest, TerminalFrame], error)
+	// RunProcess reports a handle at start and an exit result on completion.
+	RunProcess(ctx context.Context, in *ExecRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[ProcessEvent], error)
+	// CancelProcess requests cancellation of an active handle in this sandbox.
+	CancelProcess(ctx context.Context, in *CancelProcessRequest, opts ...grpc.CallOption) (*CancelProcessResponse, error)
 }
 
 type sandboxControlClient struct {
@@ -219,6 +225,35 @@ func (c *sandboxControlClient) Terminal(ctx context.Context, opts ...grpc.CallOp
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type SandboxControl_TerminalClient = grpc.BidiStreamingClient[TerminalRequest, TerminalFrame]
 
+func (c *sandboxControlClient) RunProcess(ctx context.Context, in *ExecRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[ProcessEvent], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &SandboxControl_ServiceDesc.Streams[4], SandboxControl_RunProcess_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[ExecRequest, ProcessEvent]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type SandboxControl_RunProcessClient = grpc.ServerStreamingClient[ProcessEvent]
+
+func (c *sandboxControlClient) CancelProcess(ctx context.Context, in *CancelProcessRequest, opts ...grpc.CallOption) (*CancelProcessResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(CancelProcessResponse)
+	err := c.cc.Invoke(ctx, SandboxControl_CancelProcess_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // SandboxControlServer is the server API for SandboxControl service.
 // All implementations must embed UnimplementedSandboxControlServer
 // for forward compatibility.
@@ -247,6 +282,10 @@ type SandboxControlServer interface {
 	DownloadFile(*ReadFileRequest, grpc.ServerStreamingServer[ReadFileResponse]) error
 	// Terminal runs one command on a foreground Linux pseudo-terminal.
 	Terminal(grpc.BidiStreamingServer[TerminalRequest, TerminalFrame]) error
+	// RunProcess reports a handle at start and an exit result on completion.
+	RunProcess(*ExecRequest, grpc.ServerStreamingServer[ProcessEvent]) error
+	// CancelProcess requests cancellation of an active handle in this sandbox.
+	CancelProcess(context.Context, *CancelProcessRequest) (*CancelProcessResponse, error)
 	mustEmbedUnimplementedSandboxControlServer()
 }
 
@@ -292,6 +331,12 @@ func (UnimplementedSandboxControlServer) DownloadFile(*ReadFileRequest, grpc.Ser
 }
 func (UnimplementedSandboxControlServer) Terminal(grpc.BidiStreamingServer[TerminalRequest, TerminalFrame]) error {
 	return status.Error(codes.Unimplemented, "method Terminal not implemented")
+}
+func (UnimplementedSandboxControlServer) RunProcess(*ExecRequest, grpc.ServerStreamingServer[ProcessEvent]) error {
+	return status.Error(codes.Unimplemented, "method RunProcess not implemented")
+}
+func (UnimplementedSandboxControlServer) CancelProcess(context.Context, *CancelProcessRequest) (*CancelProcessResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method CancelProcess not implemented")
 }
 func (UnimplementedSandboxControlServer) mustEmbedUnimplementedSandboxControlServer() {}
 func (UnimplementedSandboxControlServer) testEmbeddedByValue()                        {}
@@ -494,6 +539,35 @@ func _SandboxControl_Terminal_Handler(srv interface{}, stream grpc.ServerStream)
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type SandboxControl_TerminalServer = grpc.BidiStreamingServer[TerminalRequest, TerminalFrame]
 
+func _SandboxControl_RunProcess_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(ExecRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(SandboxControlServer).RunProcess(m, &grpc.GenericServerStream[ExecRequest, ProcessEvent]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type SandboxControl_RunProcessServer = grpc.ServerStreamingServer[ProcessEvent]
+
+func _SandboxControl_CancelProcess_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CancelProcessRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SandboxControlServer).CancelProcess(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: SandboxControl_CancelProcess_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SandboxControlServer).CancelProcess(ctx, req.(*CancelProcessRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // SandboxControl_ServiceDesc is the grpc.ServiceDesc for SandboxControl service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -533,6 +607,10 @@ var SandboxControl_ServiceDesc = grpc.ServiceDesc{
 			MethodName: "Remove",
 			Handler:    _SandboxControl_Remove_Handler,
 		},
+		{
+			MethodName: "CancelProcess",
+			Handler:    _SandboxControl_CancelProcess_Handler,
+		},
 	},
 	Streams: []grpc.StreamDesc{
 		{
@@ -555,6 +633,11 @@ var SandboxControl_ServiceDesc = grpc.ServiceDesc{
 			Handler:       _SandboxControl_Terminal_Handler,
 			ServerStreams: true,
 			ClientStreams: true,
+		},
+		{
+			StreamName:    "RunProcess",
+			Handler:       _SandboxControl_RunProcess_Handler,
+			ServerStreams: true,
 		},
 	},
 	Metadata: "sandbox/sandbox.proto",
