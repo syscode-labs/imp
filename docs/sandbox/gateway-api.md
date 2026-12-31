@@ -161,6 +161,8 @@ message VMRef {
 | `Stat` | Unary | Returns size, mode, type, and modification time. |
 | `Remove` | Unary | Deletes a file or empty directory; `recursive=true` permits recursive removal. |
 
+## Foreground command output
+
 Upgrade the gateway and guest agent for incremental output. The gateway chooses
 the guest RPC when it opens the session. Older guests still return buffered
 output at exit. Older gateways can use the new guest's unary RPC.
@@ -173,7 +175,8 @@ The gateway never retries a dispatched command. On a stream error, output may
 be partial and the command may already have changed state. Check the result
 before running it again. On cancellation or timeout the updated Linux guest
 signals the foreground process group. Processes that start a separate session
-or leave the group can outlive it. Background jobs are unsupported.
+or leave the group can outlive it. `Exec` does not return a process handle.
+Use [RunProcess](#background-process-handles) to cancel by handle.
 
 ## Background process handles
 
@@ -290,7 +293,7 @@ The guest holds the file open but does not snapshot concurrent changes.
 | --- | --- |
 | Unary file payload | Reads return up to 1 MiB and set `truncated` for larger files. Larger writes return `ResourceExhausted`. |
 | Guest setup | After checking identity and VM, each gateway waits up to 5 seconds for transport readiness and a guest session. An earlier caller deadline takes precedence. The connection wait also ends at bearer expiry. |
-| Waiting requests | Up to 32 concurrent requests and 8 MiB total encoded protobuf size per gateway during setup. An upload waiting for its first frame occupies one slot. Guest setup charges the encoded header size. These limits exclude active operations and gRPC transport buffers. |
+| Waiting requests | Up to 32 concurrent requests and 8 MiB total encoded protobuf size per gateway during setup. An upload or terminal waiting for its first frame occupies one slot. Guest setup charges the encoded size of the first request. These limits exclude active operations and gRPC transport buffers. |
 | Exec timeout | `timeout_seconds` includes guest setup. The default and maximum are 60 seconds. Zero or out-of-range values use the maximum. An earlier caller deadline wins. |
 | Exec output | 1 MiB of UTF-8 text across stdout and stderr combined. The updated guest enforces the limit while running. The gateway can check an older guest's output only after execution. |
 | Background processes | Up to 32 active handles per guest. A command can run for up to 60 seconds including setup. Keep its owner stream open. |
@@ -319,7 +322,7 @@ Check whether a write or command ran before deciding to retry.
 | `NotFound` | No active process matches the handle or a file path is missing. | Check the original stream or verify the path. |
 | `AlreadyExists` | The upload destination exists. | Check its contents before choosing another path. |
 | `Canceled` | The caller canceled or closed terminal input. | Inspect the result before restarting. |
-| `Unimplemented` | A peer lacks the streaming RPC. | Upgrade both peers. |
+| `Unimplemented` | A peer lacks the requested RPC. | Upgrade both peers. |
 | `DataLoss` | A file stream was incomplete, output contained invalid UTF-8 or the guest stream ended without an exit status. | Treat the result as incomplete. Check command effects before retrying. |
 | `DeadlineExceeded` | The caller, setup or execution deadline expired. | Determine whether the operation may have completed before retrying. |
 
