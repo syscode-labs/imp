@@ -105,6 +105,11 @@ func startStack(t *testing.T, guest *fakeGuest) gwpb.SandboxGatewayClient {
 	srv, err := NewServer(Options{SocketDir: socketDir, HMACKey: []byte(testKey)})
 	require.NoError(t, err)
 
+	return gatewayClient(t, srv)
+}
+
+func gatewayClient(t *testing.T, srv *Server) gwpb.SandboxGatewayClient {
+	t.Helper()
 	bufLis := bufconn.Listen(1 << 20)
 	gw := grpc.NewServer(
 		grpc.ChainUnaryInterceptor(srv.AuthUnary),

@@ -149,17 +149,26 @@ message VMRef {
 
 | RPC | Type | Purpose |
 | --- | --- | --- |
-| `Exec` | Server streaming | Runs `command`; returns stdout/stderr frames and one terminal frame with `final=true` and `exit_code`. |
+| `Exec` | Server streaming | Returns stdout and stderr as the command writes them. A completed command ends with `final=true` and `exit_code`. |
 | `ReadFile` | Unary | Reads a guest file, returning content, total size, and truncation state. |
 | `WriteFile` | Unary | Writes or appends guest file content; returns bytes written. |
 | `ListDir` | Unary | Lists one directory level. |
 | `Stat` | Unary | Returns size, mode, type, and modification time. |
 | `Remove` | Unary | Deletes a file or empty directory; `recursive=true` permits recursive removal. |
 
-`Exec` has a server-streaming signature for forward compatibility. In the
-current implementation guest execution is buffered, then the gateway emits at
-most one stdout frame, one stderr frame, and one final frame. Do not assume
-incremental output latency until the streaming implementation is released.
+Upgrade the gateway and guest agent for incremental output. The gateway chooses
+the guest RPC when it opens the session. Older guests still return buffered
+output at exit. Older gateways can use the new guest's unary RPC.
+
+Read frames until the final exit status. A frame can contain part of a line
+or several lines. Each channel preserves its own order. A program that buffers
+its own output must flush it before the client can see it.
+
+The gateway never retries a dispatched command. On a stream error, output may
+be partial and the command may already have changed state. Check the result
+before running it again. On cancellation or timeout the updated Linux guest
+signals the foreground process group. Processes that start a separate session
+or leave the group can outlive it. Background jobs are unsupported.
 
 ## Limits And Timeouts
 
@@ -168,7 +177,8 @@ incremental output latency until the streaming implementation is released.
 | File read/write payload | 1 MiB maximum in the guest agent. Oversize operations return `ResourceExhausted`. |
 | Guest setup | After checking identity and VM, each gateway waits up to 5 seconds for transport readiness and a guest session. An earlier caller deadline takes precedence. The connection wait also ends at bearer expiry. |
 | Waiting requests | Up to 32 concurrent requests and 8 MiB total encoded protobuf size per gateway during setup. These limits exclude active operations and gRPC transport buffers. |
-| Exec timeout | `timeout_seconds` includes guest setup and is capped at 60 seconds. Zero or out-of-range values use the 60-second cap. |
+| Exec timeout | `timeout_seconds` includes guest setup. The default and maximum are 60 seconds. Zero or out-of-range values use the maximum. An earlier caller deadline wins. |
+| Exec output | 1 MiB of UTF-8 text across stdout and stderr combined. The updated guest enforces the limit while running. The gateway can check an older guest's output only after execution. |
 | File transfer | No chunked transfer or upload/download resumability. |
 | Paths | The guest agent enforces file-operation behavior. The gateway mounts the host socket directory read-only. |
 
@@ -189,7 +199,8 @@ Check whether a write or command ran before deciding to retry.
 | `InvalidArgument` | Missing VM identity, command, or other malformed request data. | Correct the request. |
 | `Unavailable` | The socket is missing or guest transport is unavailable. | Re-resolve placement. Retry only safe operations with bounded backoff. |
 | `FailedPrecondition` | The gateway lacks socket access or the guest rejected session setup. | Check the gateway identity, socket access and guest configuration before retrying. |
-| `ResourceExhausted` | The gateway wait limit or 1 MiB guest file limit was reached. | Back off on overload. Check file size before retrying. |
+| `ResourceExhausted` | The gateway queue is full, a file exceeds 1 MiB or command output exceeds 1 MiB. | Back off on overload. Reduce file size or command output. Check command effects before retrying. |
+| `DataLoss` | Output contained invalid UTF-8 or the guest stream ended without an exit status. | Treat the result as incomplete. Check command effects before retrying. |
 | `DeadlineExceeded` | The caller, setup or execution deadline expired. | Determine whether the operation may have completed before retrying. |
 
 Reference: [gRPC status codes](https://grpc.io/docs/guides/status-codes/).

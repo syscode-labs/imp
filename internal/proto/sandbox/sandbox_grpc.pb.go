@@ -26,6 +26,7 @@ const (
 	SandboxControl_OpenSession_FullMethodName  = "/sandbox.SandboxControl/OpenSession"
 	SandboxControl_CloseSession_FullMethodName = "/sandbox.SandboxControl/CloseSession"
 	SandboxControl_Exec_FullMethodName         = "/sandbox.SandboxControl/Exec"
+	SandboxControl_ExecStream_FullMethodName   = "/sandbox.SandboxControl/ExecStream"
 	SandboxControl_ReadFile_FullMethodName     = "/sandbox.SandboxControl/ReadFile"
 	SandboxControl_WriteFile_FullMethodName    = "/sandbox.SandboxControl/WriteFile"
 	SandboxControl_ListDir_FullMethodName      = "/sandbox.SandboxControl/ListDir"
@@ -43,6 +44,8 @@ type SandboxControlClient interface {
 	CloseSession(ctx context.Context, in *CloseSessionRequest, opts ...grpc.CallOption) (*CloseSessionResponse, error)
 	// Exec runs a command inside the VM within an open session.
 	Exec(ctx context.Context, in *ExecRequest, opts ...grpc.CallOption) (*ExecResponse, error)
+	// Only call after the guest advertises exec_stream during OpenSession.
+	ExecStream(ctx context.Context, in *ExecRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[ExecResponse], error)
 	// ReadFile returns up to 1 MiB of a file inside the VM.
 	ReadFile(ctx context.Context, in *ReadFileRequest, opts ...grpc.CallOption) (*ReadFileResponse, error)
 	// WriteFile writes up to 1 MiB to a file inside the VM.
@@ -92,6 +95,25 @@ func (c *sandboxControlClient) Exec(ctx context.Context, in *ExecRequest, opts .
 	}
 	return out, nil
 }
+
+func (c *sandboxControlClient) ExecStream(ctx context.Context, in *ExecRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[ExecResponse], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &SandboxControl_ServiceDesc.Streams[0], SandboxControl_ExecStream_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[ExecRequest, ExecResponse]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type SandboxControl_ExecStreamClient = grpc.ServerStreamingClient[ExecResponse]
 
 func (c *sandboxControlClient) ReadFile(ctx context.Context, in *ReadFileRequest, opts ...grpc.CallOption) (*ReadFileResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
@@ -153,6 +175,8 @@ type SandboxControlServer interface {
 	CloseSession(context.Context, *CloseSessionRequest) (*CloseSessionResponse, error)
 	// Exec runs a command inside the VM within an open session.
 	Exec(context.Context, *ExecRequest) (*ExecResponse, error)
+	// Only call after the guest advertises exec_stream during OpenSession.
+	ExecStream(*ExecRequest, grpc.ServerStreamingServer[ExecResponse]) error
 	// ReadFile returns up to 1 MiB of a file inside the VM.
 	ReadFile(context.Context, *ReadFileRequest) (*ReadFileResponse, error)
 	// WriteFile writes up to 1 MiB to a file inside the VM.
@@ -181,6 +205,9 @@ func (UnimplementedSandboxControlServer) CloseSession(context.Context, *CloseSes
 }
 func (UnimplementedSandboxControlServer) Exec(context.Context, *ExecRequest) (*ExecResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Exec not implemented")
+}
+func (UnimplementedSandboxControlServer) ExecStream(*ExecRequest, grpc.ServerStreamingServer[ExecResponse]) error {
+	return status.Error(codes.Unimplemented, "method ExecStream not implemented")
 }
 func (UnimplementedSandboxControlServer) ReadFile(context.Context, *ReadFileRequest) (*ReadFileResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ReadFile not implemented")
@@ -271,6 +298,17 @@ func _SandboxControl_Exec_Handler(srv interface{}, ctx context.Context, dec func
 	}
 	return interceptor(ctx, in, info, handler)
 }
+
+func _SandboxControl_ExecStream_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(ExecRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(SandboxControlServer).ExecStream(m, &grpc.GenericServerStream[ExecRequest, ExecResponse]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type SandboxControl_ExecStreamServer = grpc.ServerStreamingServer[ExecResponse]
 
 func _SandboxControl_ReadFile_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(ReadFileRequest)
@@ -402,6 +440,12 @@ var SandboxControl_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _SandboxControl_Remove_Handler,
 		},
 	},
-	Streams:  []grpc.StreamDesc{},
+	Streams: []grpc.StreamDesc{
+		{
+			StreamName:    "ExecStream",
+			Handler:       _SandboxControl_ExecStream_Handler,
+			ServerStreams: true,
+		},
+	},
 	Metadata: "sandbox/sandbox.proto",
 }

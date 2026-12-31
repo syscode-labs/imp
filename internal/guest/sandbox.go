@@ -14,7 +14,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"strings"
 	"sync"
 	"time"
@@ -80,7 +79,7 @@ func (s *SandboxServer) OpenSession(_ context.Context, req *pb.OpenSessionReques
 	s.mu.Lock()
 	s.sessions[id] = time.Now()
 	s.mu.Unlock()
-	return &pb.OpenSessionResponse{SessionId: id}, nil
+	return &pb.OpenSessionResponse{SessionId: id, ExecStream: true}, nil
 }
 
 // CloseSession invalidates a session handle.
@@ -89,42 +88,6 @@ func (s *SandboxServer) CloseSession(_ context.Context, req *pb.CloseSessionRequ
 	delete(s.sessions, req.SessionId)
 	s.mu.Unlock()
 	return &pb.CloseSessionResponse{}, nil
-}
-
-// Exec runs a command inside the VM within an open session.
-func (s *SandboxServer) Exec(ctx context.Context, req *pb.ExecRequest) (*pb.ExecResponse, error) {
-	if err := s.verifySession(req.SessionId); err != nil {
-		return nil, err
-	}
-	if len(req.Command) == 0 {
-		return nil, fmt.Errorf("command is required")
-	}
-
-	timeout := time.Duration(req.TimeoutSeconds) * time.Second
-	if timeout <= 0 {
-		timeout = 30 * time.Second
-	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	var stdout, stderr strings.Builder
-	cmd := exec.CommandContext(ctx, req.Command[0], req.Command[1:]...) //nolint:gosec
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	exitCode := int32(0)
-	if err := cmd.Run(); err != nil {
-		if exitErr, ok := err.(*exec.ExitError); ok {
-			exitCode = intToInt32Safe(exitErr.ExitCode())
-		} else {
-			exitCode = 1
-		}
-	}
-	return &pb.ExecResponse{
-		ExitCode: exitCode,
-		Stdout:   stdout.String(),
-		Stderr:   stderr.String(),
-	}, nil
 }
 
 func (s *SandboxServer) verifySession(id string) error {
