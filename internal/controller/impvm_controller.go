@@ -129,14 +129,10 @@ func (r *ImpVMReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 
 	// 5. Schedule if not yet assigned
 	if vm.Spec.NodeName == "" {
-		// Hold the same leader-local lock as restores through the assignment write.
-		r.admissionMu.Lock()
-		defer r.admissionMu.Unlock()
-		nodeName, err := r.schedule(ctx, vm)
-		if err != nil {
+		if err := r.scheduleAndAssign(ctx, vm, span); err != nil {
 			return ctrl.Result{}, err
 		}
-		if nodeName == "" {
+		if vm.Spec.NodeName == "" {
 			log.Info("No node available", "vm", vm.Name)
 			vmCopy := vm.DeepCopy()
 			vm.Status.Phase = impdevv1alpha1.VMPhasePending
@@ -148,28 +144,7 @@ func (r *ImpVMReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 				"No eligible node with available capacity")
 			return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 		}
-		// Assign to node
-		specPatch := client.MergeFromWithOptions(vm.DeepCopy(), client.MergeFromWithOptimisticLock{})
-		vm.Spec.NodeName = nodeName
-		tracing.InjectToVM(ctx, vm, span)
-		if err := r.Patch(ctx, vm, specPatch); err != nil {
-			return ctrl.Result{}, err
-		}
-		vmCopy := vm.DeepCopy()
-		vm.Status.NodeName = nodeName
-		vm.Status.Phase = impdevv1alpha1.VMPhaseScheduled
-		setScheduled(vm, nodeName)
-		if vm.Status.ScheduledAt == nil {
-			now := metav1.Now()
-			vm.Status.ScheduledAt = &now
-			if !vm.CreationTimestamp.IsZero() {
-				ObserveSchedulingLatency(now.Sub(vm.CreationTimestamp.Time))
-			}
-		}
-		if err := r.Status().Patch(ctx, vm, client.MergeFrom(vmCopy)); err != nil {
-			return ctrl.Result{}, err
-		}
-		r.Recorder.Event(vm, corev1.EventTypeNormal, EventReasonScheduled, "VM scheduled to node "+nodeName)
+		r.Recorder.Event(vm, corev1.EventTypeNormal, EventReasonScheduled, "VM scheduled to node "+vm.Spec.NodeName)
 		return ctrl.Result{}, nil
 	}
 
@@ -202,6 +177,36 @@ func (r *ImpVMReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 		result.RequeueAfter = expiryRequeueAfter
 	}
 	return result, nil
+}
+
+// Serialize placement with admitResume until the assignment counts against
+// capacity. Release the lock before syncStatus can attempt resume admission.
+func (r *ImpVMReconciler) scheduleAndAssign(ctx context.Context, vm *impdevv1alpha1.ImpVM, span trace.Span) error {
+	r.admissionMu.Lock()
+	defer r.admissionMu.Unlock()
+	nodeName, err := r.schedule(ctx, vm)
+	if err != nil || nodeName == "" {
+		return err
+	}
+
+	specPatch := client.MergeFromWithOptions(vm.DeepCopy(), client.MergeFromWithOptimisticLock{})
+	vm.Spec.NodeName = nodeName
+	tracing.InjectToVM(ctx, vm, span)
+	if err := r.Patch(ctx, vm, specPatch); err != nil {
+		return err
+	}
+	vmCopy := vm.DeepCopy()
+	vm.Status.NodeName = nodeName
+	vm.Status.Phase = impdevv1alpha1.VMPhaseScheduled
+	setScheduled(vm, nodeName)
+	if vm.Status.ScheduledAt == nil {
+		now := metav1.Now()
+		vm.Status.ScheduledAt = &now
+		if !vm.CreationTimestamp.IsZero() {
+			ObserveSchedulingLatency(now.Sub(vm.CreationTimestamp.Time))
+		}
+	}
+	return r.Status().Patch(ctx, vm, client.MergeFrom(vmCopy))
 }
 
 func (r *ImpVMReconciler) reconcileExpiry(ctx context.Context, vm *impdevv1alpha1.ImpVM) (time.Duration, bool, error) {
