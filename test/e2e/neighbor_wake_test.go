@@ -59,6 +59,9 @@ func verifyNeighborWake(target, ip, warm, senderManifest string, restartAgent fu
 		Expect(got).To(Equal(want))
 		Expect(current).To(Equal(ip))
 		GinkgoWriter.Printf("Observed %s at original address after %s of phase wait\n", want, time.Since(start))
+		if want == "Running" {
+			verifyRestoredProcess(target)
+		}
 	}
 
 	By("serving the original guest boot ID from tmpfs on the target")

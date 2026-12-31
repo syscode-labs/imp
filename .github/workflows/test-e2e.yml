@@ -31,13 +31,14 @@ jobs:
           lease=d7bb9a97085ff1dae453caf77f532dcd32ff5a84
           disk=48acf727572790bfb514eab41e7aebf04644f927
           resume=efb69ffa82963a4b4ea4aaef18c7b9fdeac16dd6
-          capacity=e46a813a03470ff6e7596faf6600bc8c99110a63
+          capacity=902bff3456f6227f3a6982080b768dccee52804b
           git fetch --no-tags --depth=1 origin "$base" "$wake" "$lease" "$disk" "$resume" "$capacity"
           git diff --binary "$base" "$wake" -- internal/agent internal/noderuntime internal/runtimeapi | git apply --whitespace=error -
           git diff --binary "$base" "$lease" -- internal/agent | git apply --whitespace=error -
           git diff --binary -U1 "$base" "$disk" -- internal/agent | git apply --whitespace=error -
           git diff --binary -U1 "$base" "$resume" -- internal/noderuntime internal/runtimeapi | git apply --whitespace=error -
-          git diff --binary -U1 "$base" "$capacity" -- api/v1alpha1 config/crd/bases charts/imp-crds cmd/operator internal/agent internal/controller internal/webhook/v1alpha1 | git apply --whitespace=error -
+          # Keep full context for the restore check. Only the overlapping wake test needs less.
+          git diff --binary "$base" "$capacity" -- api/v1alpha1 config/crd/bases charts/imp-crds cmd/operator internal/agent internal/controller internal/webhook/v1alpha1 | git apply -C1 --whitespace=error -
           git diff --check
           echo "Disposable guest test combines $GITHUB_SHA with wake $wake, address ownership $lease, disk $disk, resume $resume and capacity $capacity"
 

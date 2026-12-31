@@ -4,6 +4,8 @@ package e2e
 
 import (
 	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -15,6 +17,38 @@ import (
 
 	"github.com/syscode-labs/imp/test/utils"
 )
+
+// The disposable Kind runtime uses the node PID namespace and stores one
+// inventory record per VM UID. Check the executable as well as its number.
+func verifyRestoredProcess(name string) {
+	const node = "imp-e2e-control-plane"
+	status, err := utils.Run(exec.Command("kubectl", "--context", "kind-imp-e2e", "get", "impvm", name,
+		"-n", "default", "-o", "jsonpath={.metadata.uid} {.status.runtimePID} {.spec.nodeName} {.status.phase}"))
+	Expect(err).NotTo(HaveOccurred())
+	fields := strings.Fields(status)
+	Expect(fields).To(HaveLen(4))
+	Expect(fields[2:]).To(Equal([]string{node, "Running"}))
+	uid := fields[0]
+	file := "/var/lib/imp/runtime/" + base64.RawURLEncoding.EncodeToString([]byte(uid)) + ".json"
+	raw, err := utils.Run(exec.Command("docker", "exec", node, "cat", file))
+	Expect(err).NotTo(HaveOccurred())
+	var record struct {
+		UID, Namespace, Name, NodeName, Snapshot string
+		PID                                      int64
+	}
+	Expect(json.Unmarshal([]byte(raw), &record)).To(Succeed())
+	Expect(record.UID).To(Equal(uid))
+	Expect(record.Namespace).To(Equal("default"))
+	Expect(record.Name).To(Equal(name))
+	Expect(record.NodeName).To(Equal(node))
+	Expect(record.Snapshot).To(Equal(fmt.Sprintf("/var/lib/imp/suspend/uid-%x", uid)))
+	Expect(record.PID).To(BeNumerically(">", 0))
+	Expect(fields[1]).To(Equal(fmt.Sprint(record.PID)))
+	exe := fmt.Sprintf("/proc/%d/exe", record.PID)
+	_, err = utils.Run(exec.Command("docker", "exec", node, "test", exe, "-ef", "/usr/local/bin/firecracker"))
+	Expect(err).NotTo(HaveOccurred())
+	GinkgoWriter.Printf("Verified restored Firecracker process for %s against status and UID inventory\n", name)
+}
 
 var _ = Describe("Firecracker same-node restore", Label("same-node-restore"), func() {
 	It("keeps guest memory and a synced disk marker through suspend", func() {
@@ -86,9 +120,13 @@ sync`)
 			_, err := utils.Run(exec.Command("kubectl", "patch", "impvm", name, "-n", "default", "--type=merge", "-p", patch))
 			Expect(err).NotTo(HaveOccurred())
 		}
+		checkAdmission := os.Getenv("IMP_E2E_WAKE_REVIEW") == "true"
 		verify := func(marker string) {
 			waitPhase("Running")
 			Expect(vmNodeName(name)).To(Equal(node))
+			if checkAdmission {
+				verifyRestoredProcess(name)
+			}
 			By("reading the boot ID, memory and disk through a fresh guest connection")
 			Eventually(func(g Gomega) {
 				code, out, err := execInVM(name, "/bin/cat", "/proc/sys/kernel/random/boot_id", "/run/imp-restore", "/imp-restore")
@@ -112,7 +150,6 @@ sync`)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(strings.TrimSpace(contextName)).To(Equal("kind-imp-e2e"))
 		Expect(node).To(Equal("imp-e2e-control-plane"))
-		checkAdmission := os.Getenv("IMP_E2E_WAKE_REVIEW") == "true"
 		if checkAdmission {
 			createWakeProfile()
 			_, err := utils.Run(exec.Command("kubectl", "--context", "kind-imp-e2e", "patch",
