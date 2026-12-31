@@ -27,11 +27,11 @@ jobs:
         run: |
           set -euo pipefail
           base=f5e1087fde93fe0a2ef1f90ef78c1331c1f756eb
-          wake=9e736c32fe671fd2c1241a5bbb33b40b6fc852a7
+          wake=9c6bd8cb7068c557d7782a44bae767d7f500925e
           lease=d7bb9a97085ff1dae453caf77f532dcd32ff5a84
           disk=48acf727572790bfb514eab41e7aebf04644f927
           resume=efb69ffa82963a4b4ea4aaef18c7b9fdeac16dd6
-          capacity=38743bdb26e748ff04f4ea514555b9a268e6364d
+          capacity=ca4ecda4d8288ade93b96fefe7442c8ae455e1d7
           git fetch --no-tags --depth=1 origin "$base" "$wake" "$lease" "$disk" "$resume" "$capacity"
           git diff --binary "$base" "$wake" -- internal/agent internal/noderuntime internal/runtimeapi | git apply --whitespace=error -
           git diff --binary "$base" "$lease" -- internal/agent | git apply --whitespace=error -
