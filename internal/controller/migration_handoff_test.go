@@ -1,13 +1,16 @@
 package controller
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	imp "github.com/syscode-labs/imp/api/v1alpha1"
@@ -21,10 +24,16 @@ func TestMigrationPreservesSource(t *testing.T) {
 		child      bool
 		missing    bool
 		wrongOwner bool
-		automatic  bool
+		profiles   map[string]string
+		noMatch    bool
 	}{
 		{name: "new request", phase: "Pending"},
-		{name: "automatic drain placement", phase: "Pending", automatic: true},
+		{name: "automatic drain placement", phase: "Pending", profiles: map[string]string{"node-a": "cpu", "node-b": "cpu"}},
+		{name: "missing source profile", phase: "Pending", profiles: map[string]string{"node-b": "cpu"}, noMatch: true},
+		{name: "unknown source CPU", phase: "Pending", profiles: map[string]string{"node-a": "", "node-b": "cpu"}, noMatch: true},
+		{name: "blank models", phase: "Pending", profiles: map[string]string{"node-a": " ", "node-b": " "}, noMatch: true},
+		{name: "unknown target CPU", phase: "Pending", profiles: map[string]string{"node-a": "cpu", "node-b": ""}, noMatch: true},
+		{name: "different models", phase: "Pending", profiles: map[string]string{"node-a": "cpu", "node-b": "other"}, noMatch: true},
 		{name: "deleted execution", phase: "Snapshotting", child: true, missing: true},
 		{name: "foreign execution", phase: "Snapshotting", child: true, wrongOwner: true},
 		{name: "node local execution", phase: "Snapshotting"},
@@ -46,15 +55,19 @@ func TestMigrationPreservesSource(t *testing.T) {
 			mig.Spec.TargetNode = "node-b"
 			mig.Status.Phase = tc.phase
 			objs := []client.Object{source, mig}
-			if tc.automatic {
+			if tc.profiles != nil {
 				mig.Name = "drain-source"
 				mig.Spec.TargetNode = ""
-				for _, node := range []string{"node-a", "node-b"} {
+				for node, model := range tc.profiles {
 					profile := &imp.ClusterImpNodeProfile{}
 					profile.Name = node
-					profile.Spec.CPUModel = "test-cpu"
+					profile.Spec.CPUModel = model
 					objs = append(objs, profile)
 				}
+			}
+			if tc.noMatch {
+				// A previous placement cannot stand in for a current match.
+				mig.Status.SelectedNode = "stale-node"
 			}
 			if tc.phase != "Pending" {
 				mig.Status.SelectedNode = "node-b"
@@ -117,7 +130,15 @@ func TestMigrationPreservesSource(t *testing.T) {
 			if tc.missing {
 				require.Contains(t, updated.Status.Message, "execution missing")
 			}
-			require.Equal(t, "node-b", updated.Status.SelectedNode)
+			if tc.noMatch {
+				require.Contains(t, updated.Status.Message, "NoCPUCompatibleNode")
+				require.Empty(t, updated.Status.SelectedNode)
+			} else if tc.phase == "Pending" && tc.profiles == nil {
+				require.Equal(t, "node-b", updated.Spec.TargetNode)
+				require.Empty(t, updated.Status.SelectedNode)
+			} else {
+				require.Equal(t, "node-b", updated.Status.SelectedNode)
+			}
 			var vms imp.ImpVMList
 			require.NoError(t, c.List(ctx, &vms))
 			if tc.target == "" {
@@ -132,4 +153,47 @@ func TestMigrationPreservesSource(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMigrationProfileRetry(t *testing.T) {
+	ctx := t.Context()
+	source := &imp.ImpVM{}
+	source.Name, source.Namespace, source.Spec.NodeName = "source", "default", "node-a"
+	mig := &imp.ImpVMMigration{}
+	mig.Name, mig.Namespace, mig.Status.Phase = "drain-source", source.Namespace, "Pending"
+	mig.Spec.SourceVMName, mig.Spec.SourceVMNamespace = source.Name, source.Namespace
+	key := client.ObjectKeyFromObject(mig)
+	scheme := newMigrationTestScheme(t)
+	fail := true
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(source, mig).WithStatusSubresource(mig).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, profile := obj.(*imp.ClusterImpNodeProfile); profile && fail {
+					return context.DeadlineExceeded
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		}).Build()
+	r := &ImpVMMigrationReconciler{Client: c, Scheme: scheme}
+	req := reconcile.Request{NamespacedName: key}
+	_, err := r.Reconcile(ctx, req)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	var pending imp.ImpVMMigration
+	require.NoError(t, c.Get(ctx, key, &pending))
+	require.Equal(t, "Pending", pending.Status.Phase)
+	require.Nil(t, pending.Status.CompletedAt)
+
+	// A concurrent operator edit must win over a stale placement decision.
+	fail = false
+	changed := pending.DeepCopy()
+	changed.Spec.TargetNode = "node-c"
+	require.NoError(t, c.Update(ctx, changed))
+	_, err = r.handlePending(ctx, &pending)
+	require.True(t, apierrors.IsConflict(err))
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.NoError(t, c.Get(ctx, key, &pending))
+	require.Equal(t, "Failed", pending.Status.Phase)
+	require.Equal(t, unsupportedHandoff, pending.Status.Message)
+	require.Empty(t, pending.Status.SelectedNode)
 }

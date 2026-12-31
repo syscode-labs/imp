@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"go.opentelemetry.io/otel"
@@ -70,9 +71,8 @@ func (r *ImpVMMigrationReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 
 // handleEmpty transitions Phase="" → "Pending" and requeues.
 func (r *ImpVMMigrationReconciler) handleEmpty(ctx context.Context, mig *impv1alpha1.ImpVMMigration) (ctrl.Result, error) {
-	base := mig.DeepCopy()
 	mig.Status.Phase = "Pending"
-	if err := r.Status().Patch(ctx, mig, client.MergeFrom(base)); err != nil {
+	if err := r.Status().Update(ctx, mig); err != nil {
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{Requeue: true}, nil
@@ -105,28 +105,18 @@ func (r *ImpVMMigrationReconciler) handlePending(ctx context.Context, mig *impv1
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 	}
 
-	// Select target node.
-	if mig.Status.SelectedNode == "" {
-		if mig.Spec.TargetNode != "" {
-			base := mig.DeepCopy()
-			mig.Status.SelectedNode = mig.Spec.TargetNode
-			if err := r.Status().Patch(ctx, mig, client.MergeFrom(base)); err != nil {
-				return ctrl.Result{}, err
-			}
-		} else {
-			selectedNode, selErr := r.selectMigrationTarget(ctx, vm)
-			if selErr != nil {
-				return ctrl.Result{}, selErr
-			}
-			if selectedNode == "" {
-				return r.failMigration(ctx, mig, "no CPU-compatible node available (NoCPUCompatibleNode)")
-			}
-			base := mig.DeepCopy()
-			mig.Status.SelectedNode = selectedNode
-			if err := r.Status().Patch(ctx, mig, client.MergeFrom(base)); err != nil {
-				return ctrl.Result{}, err
-			}
+	// Only automatic placement reports a candidate. Never carry a stale
+	// selection forward or present a requested node as a verified match.
+	mig.Status.SelectedNode = ""
+	if mig.Spec.TargetNode == "" {
+		selected, err := r.selectMigrationTarget(ctx, vm)
+		if err != nil {
+			return ctrl.Result{}, err
 		}
+		if selected == "" {
+			return r.failMigration(ctx, mig, "no matching CPU model confirmed (NoCPUCompatibleNode), source VM left untouched")
+		}
+		mig.Status.SelectedNode = selected
 	}
 
 	// A node-local execution names host paths. It neither transfers the
@@ -186,34 +176,34 @@ func (r *ImpVMMigrationReconciler) handleSnapshotting(ctx context.Context, mig *
 	return r.failMigration(ctx, mig, unsupportedHandoff)
 }
 
-// failMigration patches the migration to Phase="Failed" with the given message.
+// failMigration records the failure against the revision we read.
 func (r *ImpVMMigrationReconciler) failMigration(ctx context.Context, mig *impv1alpha1.ImpVMMigration, msg string) (ctrl.Result, error) {
 	now := metav1.Now()
-	base := mig.DeepCopy()
 	mig.Status.Phase = "Failed"
 	mig.Status.Message = msg
 	mig.Status.CompletedAt = &now
-	if err := r.Status().Patch(ctx, mig, client.MergeFrom(base)); err != nil {
+	if err := r.Status().Update(ctx, mig); err != nil {
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{}, nil
 }
 
-// selectMigrationTarget finds a node with a CPU model compatible with the source VM's node.
-// Returns "" when no compatible node is found.
+// selectMigrationTarget reports a matching CPU model for diagnostics only.
+// A model string alone cannot establish restore compatibility.
 func (r *ImpVMMigrationReconciler) selectMigrationTarget(ctx context.Context, vm *impv1alpha1.ImpVM) (string, error) {
 	log := logf.FromContext(ctx)
 	if vm.Spec.NodeName == "" {
 		return "", nil
 	}
 
-	// Get source node CPU model
 	sourceProfile := &impv1alpha1.ClusterImpNodeProfile{}
 	if err := r.Get(ctx, client.ObjectKey{Name: vm.Spec.NodeName}, sourceProfile); err != nil {
-		log.V(1).Info("no ClusterImpNodeProfile for source node", "node", vm.Spec.NodeName)
-		return "", nil
+		return "", client.IgnoreNotFound(err)
 	}
 	sourceCPU := sourceProfile.Spec.CPUModel
+	if strings.TrimSpace(sourceCPU) == "" {
+		return "", nil
+	}
 
 	// Find all profiles, pick first with matching CPU model on a different node
 	profiles := &impv1alpha1.ClusterImpNodeProfileList{}
@@ -225,8 +215,8 @@ func (r *ImpVMMigrationReconciler) selectMigrationTarget(ctx context.Context, vm
 		if p.Name == vm.Spec.NodeName {
 			continue // skip source
 		}
-		if sourceCPU == "" || p.Spec.CPUModel == sourceCPU {
-			log.V(1).Info("selected migration target", "node", p.Name, "cpuModel", p.Spec.CPUModel)
+		if p.Spec.CPUModel == sourceCPU {
+			log.V(1).Info("matching CPU model for migration diagnostics", "node", p.Name, "cpuModel", p.Spec.CPUModel)
 			return p.Name, nil
 		}
 	}

@@ -51,6 +51,9 @@ Excalidraw source: `docs/diagrams/imp-architecture.excalidraw`
 - **Stateful migration is unavailable.** The current snapshot backend cannot transfer
   the original disk and remap devices for a different VM. Migration requests,
   including drain requests, report failure and leave the source VM in place.
+  For automatic placement, `status.selectedNode` reports only a candidate with
+  a matching, nonempty CPU model. An explicit target stays in `spec.targetNode`.
+  Neither field proves that the guest can resume there.
   A drain can still disrupt the source node. Check source availability before
   maintenance. Older in-flight restores may already have a target. Inspect both
   guests before removing either one.
