@@ -248,9 +248,8 @@ func TestRunnerRecoveryRejectsStaleDelete(t *testing.T) {
 		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(pool, impv1alpha1.GroupVersion.WithKind("ImpVMRunnerPool"))},
 	}}
 	vm.Status.Phase = impv1alpha1.VMPhaseSucceeded
-	r := jitReconciler(t, &fakeJITDriver{})
-	r.Client = runnerOwnerChangeClient{runnerClientBuilder().WithScheme(r.Scheme).
-		WithObjects(pool, tpl, vm).WithStatusSubresource(pool).Build()}
+	r := jitReconciler(t, &fakeJITDriver{}, pool, tpl, vm)
+	r.Client = runnerOwnerChangeClient{r.Client}
 	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(pool)})
 	require.True(t, apierrors.IsConflict(err), "expected a conflict after owner change, got %v", err)
 	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(vm), vm))
@@ -290,4 +289,114 @@ func TestRunnerRecoveryDelayedHandoff(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A lagging informer can omit the runner created by the preceding reconcile.
+type emptyRunnerCache struct{ client.Client }
+
+func (c emptyRunnerCache) List(ctx context.Context, out client.ObjectList, opts ...client.ListOption) error {
+	if vms, ok := out.(*impv1alpha1.ImpVMList); ok {
+		vms.Items = nil
+		return nil
+	}
+	return c.Client.List(ctx, out, opts...)
+}
+
+func TestRunnerPoolScaleDuringCleanup(t *testing.T) {
+	for _, scenario := range []string{"finalizer", "lagging cache", "deleting pool", "deleted during poll", "missing template"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := t.Context()
+			pool, tpl := runnerPoolFixture()
+			pool.UID = "current"
+			pool.Spec.Scaling.MinIdle = ptrInt32(1)
+			pool.Finalizers = []string{"test.example.com/hold"}
+			driver := &stubRunnerQueueDepthReader{}
+			scheme := newRunnerPoolTestScheme(t)
+			c := runnerClientBuilder().WithScheme(scheme).WithObjects(pool, tpl).WithStatusSubresource(pool).Build()
+			r := &ImpVMRunnerPoolReconciler{Client: c, Scheme: scheme, DriverFactory: func(context.Context, client.Client, *impv1alpha1.ImpVMRunnerPool) (runnerQueueDepthReader, error) {
+				if scenario == "deleted during poll" && driver.queueCalls == 0 {
+					require.NoError(t, c.Delete(ctx, pool))
+				}
+				return driver, nil
+			}}
+			reconcilePool := func() {
+				t.Helper()
+				_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(pool)})
+				require.NoError(t, err)
+			}
+			members := func() []impv1alpha1.ImpVM {
+				t.Helper()
+				var list impv1alpha1.ImpVMList
+				require.NoError(t, c.List(ctx, &list))
+				return list.Items
+			}
+
+			switch scenario {
+			case "deleting pool", "deleted during poll":
+				if scenario == "deleting pool" {
+					require.NoError(t, c.Delete(ctx, pool))
+				}
+				reconcilePool()
+				require.Zero(t, driver.jitCalls)
+				require.Empty(t, members())
+				if scenario == "deleting pool" {
+					require.Zero(t, driver.queueCalls)
+				}
+				return
+			case "lagging cache":
+				reconcilePool()
+				require.Len(t, members(), 1)
+				r.Client = emptyRunnerCache{c}
+				r.apiReader = c
+			default:
+				vm := &impv1alpha1.ImpVM{ObjectMeta: metav1.ObjectMeta{
+					Name: "finished", Namespace: pool.Namespace, UID: "old",
+					Labels:          map[string]string{impv1alpha1.LabelRunnerPool: pool.Name},
+					OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(pool, impv1alpha1.GroupVersion.WithKind("ImpVMRunnerPool"))},
+					Finalizers:      []string{"test.example.com/hold"},
+				}}
+				vm.Status.Phase = impv1alpha1.VMPhaseFailed
+				require.NoError(t, c.Create(ctx, vm))
+				if scenario == "missing template" {
+					require.NoError(t, c.Delete(ctx, tpl))
+				}
+				reconcilePool()
+				reconcilePool()
+				require.Zero(t, driver.jitCalls)
+				held := members()
+				require.Len(t, held, 1)
+				require.NotNil(t, held[0].DeletionTimestamp)
+				held[0].Finalizers = nil
+				require.NoError(t, c.Update(ctx, &held[0]))
+				if scenario == "missing template" {
+					reconcilePool()
+					require.Empty(t, members())
+					return
+				}
+			}
+			reconcilePool()
+			reconcilePool()
+			require.Equal(t, 1, driver.jitCalls)
+			require.Len(t, members(), 1)
+		})
+	}
+}
+
+func TestRunnerPoolRejectsStaleCounts(t *testing.T) {
+	ctx := t.Context()
+	pool, tpl := runnerPoolFixture()
+	pool.Status.ActiveCount = 1
+	scheme := newRunnerPoolTestScheme(t)
+	c := runnerClientBuilder().WithScheme(scheme).WithObjects(pool, tpl).WithStatusSubresource(pool).Build()
+	key := client.ObjectKeyFromObject(pool)
+	r := &ImpVMRunnerPoolReconciler{Client: c, Scheme: scheme, DriverFactory: func(context.Context, client.Client, *impv1alpha1.ImpVMRunnerPool) (runnerQueueDepthReader, error) {
+		require.NoError(t, c.Get(ctx, key, pool))
+		pool.Status.ActiveCount = 2
+		require.NoError(t, c.Status().Update(ctx, pool))
+		return &stubRunnerQueueDepthReader{}, nil
+	}}
+	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+	require.NoError(t, c.Get(ctx, key, pool))
+	require.EqualValues(t, 2, pool.Status.ActiveCount)
+	require.True(t, apierrors.IsConflict(err), "expected a conflict after a newer status write, got %v", err)
 }

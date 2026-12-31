@@ -40,6 +40,7 @@ import (
 // ImpVMRunnerPoolReconciler reconciles ImpVMRunnerPool objects.
 type ImpVMRunnerPoolReconciler struct {
 	client.Client
+	apiReader     client.Reader
 	Scheme        *runtime.Scheme
 	DriverFactory RunnerDriverFactory
 }
@@ -81,14 +82,8 @@ func (r *ImpVMRunnerPoolReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
-	// Fetch template.
-	tpl := &impv1alpha1.ImpVMTemplate{}
-	if err := r.Get(ctx, client.ObjectKey{Namespace: pool.Namespace, Name: pool.Spec.TemplateName}, tpl); err != nil {
-		if apierrors.IsNotFound(err) {
-			log.Info("ImpVMTemplate not found, requeueing", "template", pool.Spec.TemplateName)
-			return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
-		}
-		return ctrl.Result{}, err
+	if !pool.DeletionTimestamp.IsZero() {
+		return ctrl.Result{}, nil
 	}
 
 	// List pool members.
@@ -117,24 +112,39 @@ func (r *ImpVMRunnerPoolReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		}
 	}
 
-	// Re-list: deletion may not yet be reflected in the cache; filter terminal VMs defensively.
-	if err := r.List(ctx, vmList,
+	// Fetch the template after cleanup so its removal cannot strand finished runners.
+	tpl := &impv1alpha1.ImpVMTemplate{}
+	if err := r.Get(ctx, client.ObjectKey{Namespace: pool.Namespace, Name: pool.Spec.TemplateName}, tpl); err != nil {
+		if apierrors.IsNotFound(err) {
+			log.Info("ImpVMTemplate not found, requeueing", "template", pool.Spec.TemplateName)
+			return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+		}
+		return ctrl.Result{}, err
+	}
+
+	// A cache miss after creation can otherwise spend the same slot twice.
+	reader := r.apiReader
+	if reader == nil {
+		reader = r.Client
+	}
+	if err := reader.List(ctx, vmList,
 		client.InNamespace(pool.Namespace),
 		client.MatchingLabels{impv1alpha1.LabelRunnerPool: pool.Name},
 	); err != nil {
 		return ctrl.Result{}, err
 	}
 
-	// Count active (non-terminal) VMs.
-	var activeCount int32
+	// Terminal runners awaiting finalization still occupy a concurrency slot.
+	var activeCount, occupied int32
 	for i := range vmList.Items {
 		vm := &vmList.Items[i]
 		if !metav1.IsControlledBy(vm, pool) {
 			continue
 		}
+		occupied++
 		switch vm.Status.Phase {
 		case impv1alpha1.VMPhaseSucceeded, impv1alpha1.VMPhaseFailed, impv1alpha1.VMPhaseRetryExhausted:
-			// skip - just deleted
+			continue
 		default:
 			activeCount++
 		}
@@ -153,22 +163,16 @@ func (r *ImpVMRunnerPoolReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		desiredCount = webhookDemand
 	}
 
-	toCreate := desiredCount - activeCount
-	if toCreate < 0 {
-		toCreate = 0
-	}
-	available := scaling.maxConcurrent - activeCount
-	if available < 0 {
-		available = 0
-	}
-	if toCreate > available {
-		toCreate = available
-	}
-	if toCreate > scaling.scaleUpStep {
-		toCreate = scaling.scaleUpStep
-	}
-
+	toCreate := max(0, min(desiredCount-activeCount, scaling.maxConcurrent-occupied, scaling.scaleUpStep))
 	for i := int32(0); i < toCreate; i++ {
+		// The queue poll or a previous registration may outlive the pool.
+		current := &impv1alpha1.ImpVMRunnerPool{}
+		if err := reader.Get(ctx, req.NamespacedName, current); err != nil {
+			return ctrl.Result{}, client.IgnoreNotFound(err)
+		}
+		if !current.DeletionTimestamp.IsZero() || current.UID != pool.UID || current.Generation != pool.Generation {
+			return ctrl.Result{}, nil
+		}
 		if err := r.createRunnerVM(ctx, pool, tpl); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -177,12 +181,13 @@ func (r *ImpVMRunnerPoolReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		log.Info("Created runner VMs", "pool", pool.Name, "count", toCreate)
 	}
 
-	// Patch status.
-	base := pool.DeepCopy()
-	pool.Status.ActiveCount = activeCount
-	pool.Status.IdleCount = 0 // per-VM idle tracking deferred; idleCount cannot be determined without runner state
-	if err := r.Status().Patch(ctx, pool, client.MergeFrom(base)); err != nil {
-		return ctrl.Result{}, err
+	// Use the observed resource version so stale counts cannot reach a replacement pool.
+	if pool.Status.ActiveCount != activeCount || pool.Status.IdleCount != 0 {
+		pool.Status.ActiveCount = activeCount
+		pool.Status.IdleCount = 0 // Per-VM idle tracking requires runner state.
+		if err := r.Status().Update(ctx, pool); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 
 	requeueAfter := scaling.cooldown
@@ -463,6 +468,7 @@ func (r *ImpVMRunnerPoolReconciler) patchRunnerSecretReference(ctx context.Conte
 }
 
 func (r *ImpVMRunnerPoolReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	r.apiReader = mgr.GetAPIReader()
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&impv1alpha1.ImpVMRunnerPool{}).
 		Owns(&impv1alpha1.ImpVM{}).
