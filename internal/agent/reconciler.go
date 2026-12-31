@@ -5,6 +5,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -80,7 +81,8 @@ func (r *ImpVMReconciler) suspendBaseDir() string {
 
 // suspendDirFor returns the node-local directory holding vm's suspend snapshot.
 func (r *ImpVMReconciler) suspendDirFor(vm *impdevv1alpha1.ImpVM) string {
-	return filepath.Join(r.suspendBaseDir(), vm.Namespace+"_"+vm.Name)
+	// Names can be reused while a previous stop is still completing.
+	return filepath.Join(r.suspendBaseDir(), fmt.Sprintf("uid-%x", vm.UID))
 }
 
 // +kubebuilder:rbac:groups=imp.dev,resources=impvms,verbs=get;list;watch;update;patch
@@ -531,6 +533,24 @@ func (r *ImpVMReconciler) maybeSuspendIdle(ctx context.Context, vm *impdevv1alph
 	return true, nil
 }
 
+// A forced finalizer timeout can release this name before or during Stop.
+// Use a fresh object for each read to avoid retaining fields omitted by the API.
+func (r *ImpVMReconciler) terminatingVM(ctx context.Context, vm *impdevv1alpha1.ImpVM) (*impdevv1alpha1.ImpVM, error) {
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
+	}
+	live := &impdevv1alpha1.ImpVM{}
+	if err := reader.Get(ctx, client.ObjectKeyFromObject(vm), live); err != nil {
+		return nil, client.IgnoreNotFound(err)
+	}
+	if live.UID == "" || live.UID != vm.UID || live.Spec.NodeName != r.NodeName ||
+		live.Status.Phase != impdevv1alpha1.VMPhaseTerminating {
+		return nil, nil
+	}
+	return live, nil
+}
+
 func (r *ImpVMReconciler) handleTerminating(ctx context.Context, vm *impdevv1alpha1.ImpVM) (result ctrl.Result, err error) {
 	log := logf.FromContext(ctx)
 
@@ -545,9 +565,18 @@ func (r *ImpVMReconciler) handleTerminating(ctx context.Context, vm *impdevv1alp
 		span.End()
 	}()
 
+	vm, err = r.terminatingVM(ctx, vm)
+	if err != nil || vm == nil {
+		return ctrl.Result{}, err
+	}
 	if err = r.Driver.Stop(ctx, vm); err != nil {
 		log.Error(err, "Driver Stop failed — will retry")
 		return ctrl.Result{RequeueAfter: r.retryInterval()}, err
+	}
+
+	vm, err = r.terminatingVM(ctx, vm)
+	if err != nil || vm == nil {
+		return ctrl.Result{}, err
 	}
 
 	if r.Metrics != nil {
@@ -588,6 +617,9 @@ func (r *ImpVMReconciler) handleSuspending(ctx context.Context, vm *impdevv1alph
 		span.End()
 	}()
 
+	if vm.UID == "" {
+		return ctrl.Result{}, errors.New("suspension requires a VM UID")
+	}
 	destDir := r.suspendDirFor(vm)
 	if err = os.MkdirAll(destDir, 0o750); err != nil {
 		return ctrl.Result{}, err
@@ -776,7 +808,7 @@ func (r *ImpVMReconciler) clearOwnership(ctx context.Context, vm *impdevv1alpha1
 	vm.Status.NodeName = ""
 	vm.Status.IP = ""
 	vm.Status.RuntimePID = 0
-	if err := r.Status().Patch(ctx, vm, client.MergeFrom(base)); err != nil {
+	if err := r.Status().Patch(ctx, vm, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{}, nil
