@@ -79,40 +79,36 @@ func parseDurationOrDefault(s string, def time.Duration) time.Duration {
 }
 
 // handleFailed processes a VM in the Failed phase, applying restart policy if set.
-//
-// Note: VMPhaseFailed is only reachable after a node was assigned and the VM started.
-// Spec.NodeName is therefore always set when this function is called.
 func (r *ImpVMReconciler) handleFailed(ctx context.Context, vm *impdevv1alpha1.ImpVM) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 	policy := vm.Spec.RestartPolicy
+	// A cached failure can predate a successful suspend on the original node.
+	patch := client.MergeFromWithOptions(vm.DeepCopy(), client.MergeFromWithOptimisticLock{})
 
 	if !shouldRestart(policy, vm.Status.RestartCount) {
 		// Exhausted — apply onExhaustion behaviour
 		if policy != nil && policy.OnExhaustion == "manual-reset" {
 			if vm.Status.Phase != impdevv1alpha1.VMPhaseRetryExhausted {
-				base := vm.DeepCopy()
 				now := metav1.Now()
 				vm.Status.Phase = impdevv1alpha1.VMPhaseRetryExhausted
 				vm.Status.ExhaustedAt = &now
-				return ctrl.Result{}, r.Status().Patch(ctx, vm, client.MergeFrom(base))
+				return ctrl.Result{}, r.Status().Patch(ctx, vm, patch)
 			}
 		}
 		// cool-down: auto-reset after period elapses
 		if policy != nil && policy.OnExhaustion == "cool-down" {
 			if shouldCoolDownReset(policy.CoolDownPeriod, vm.Status.ExhaustedAt) {
-				base := vm.DeepCopy()
 				vm.Status.RestartCount = 0
 				vm.Status.NextRetryAfter = nil
 				vm.Status.ExhaustedAt = nil
 				vm.Status.Phase = impdevv1alpha1.VMPhasePending
-				return ctrl.Result{}, r.Status().Patch(ctx, vm, client.MergeFrom(base))
+				return ctrl.Result{}, r.Status().Patch(ctx, vm, patch)
 			}
 			// Set ExhaustedAt if not already set
 			if vm.Status.ExhaustedAt == nil {
-				base := vm.DeepCopy()
 				now := metav1.Now()
 				vm.Status.ExhaustedAt = &now
-				if err := r.Status().Patch(ctx, vm, client.MergeFrom(base)); err != nil {
+				if err := r.Status().Patch(ctx, vm, patch); err != nil {
 					return ctrl.Result{}, err
 				}
 			}
@@ -125,6 +121,14 @@ func (r *ImpVMReconciler) handleFailed(ctx context.Context, vm *impdevv1alpha1.I
 			return ctrl.Result{RequeueAfter: remaining}, nil
 		}
 		return ctrl.Result{}, nil // stay Failed (or RetryExhausted)
+	}
+
+	// A rescheduled retry cannot carry the saved devices, disk or memory.
+	// Keep the original node and retry budget for an in-place recovery.
+	if policy.Mode == "reschedule" && requiresSuspendNode(vm) {
+		setCondition(vm, impdevv1alpha1.ConditionReady, metav1.ConditionFalse, "SuspendRescheduleUnsupported",
+			"Cannot reschedule a node-local suspend image. Recover on the original node.")
+		return ctrl.Result{}, r.Status().Patch(ctx, vm, patch)
 	}
 
 	delay := computeBackoffDelay(policy.Backoff, vm.Status.RestartCount)
@@ -140,7 +144,16 @@ func (r *ImpVMReconciler) handleFailed(ctx context.Context, vm *impdevv1alpha1.I
 	log.Info("VM restart initiated", "vm", vm.Name, "restartCount", vm.Status.RestartCount,
 		"mode", policy.Mode, "nextDelay", delay)
 
-	base := vm.DeepCopy()
+	// Clear placement before spending a retry. A rejected assignment change
+	// must leave the VM Failed so the controller can reconsider it.
+	if policy.Mode == "reschedule" && vm.Spec.NodeName != "" {
+		vm.Spec.NodeName = ""
+		if err := r.Patch(ctx, vm, patch); err != nil {
+			return ctrl.Result{}, err
+		}
+		patch = client.MergeFromWithOptions(vm.DeepCopy(), client.MergeFromWithOptimisticLock{})
+	}
+
 	vm.Status.Phase = impdevv1alpha1.VMPhasePending
 	if policy.Mode == "in-place" || policy.Mode == "" {
 		// In-place restart keeps node ownership and re-enters the node-agent start path.
@@ -149,17 +162,8 @@ func (r *ImpVMReconciler) handleFailed(ctx context.Context, vm *impdevv1alpha1.I
 	vm.Status.RestartCount++
 	vm.Status.NextRetryAfter = &nextRetry
 
-	if err := r.Status().Patch(ctx, vm, client.MergeFrom(base)); err != nil {
+	if err := r.Status().Patch(ctx, vm, patch); err != nil {
 		return ctrl.Result{}, err
-	}
-
-	// For reschedule mode, clear NodeName so scheduler re-runs
-	if policy.Mode == "reschedule" {
-		specBase := vm.DeepCopy()
-		vm.Spec.NodeName = ""
-		if err := r.Patch(ctx, vm, client.MergeFrom(specBase)); err != nil {
-			return ctrl.Result{}, err
-		}
 	}
 
 	r.Recorder.Eventf(vm, corev1.EventTypeNormal, "Restarting",

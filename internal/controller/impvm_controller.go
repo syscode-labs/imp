@@ -24,6 +24,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -122,8 +123,11 @@ func (r *ImpVMReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 		return ctrl.Result{}, nil
 	}
 
-	// 5. Schedule if not yet assigned
-	if vm.Spec.NodeName == "" {
+	// 5. Clearing placement can succeed before the retry status is written.
+	// Let handleFailed finish that retry before scheduling a replacement.
+	retrying := vm.Status.Phase == impdevv1alpha1.VMPhaseFailed &&
+		vm.Spec.RestartPolicy != nil && vm.Spec.RestartPolicy.Mode == "reschedule"
+	if vm.Spec.NodeName == "" && !requiresSuspendNode(vm) && !retrying {
 		nodeName, err := r.schedule(ctx, vm)
 		if err != nil {
 			return ctrl.Result{}, err
@@ -235,17 +239,38 @@ func (r *ImpVMReconciler) reconcileExpiry(ctx context.Context, vm *impdevv1alpha
 	return remaining, false, nil
 }
 
-// clearSuspendState drops the node-local suspend snapshot reference so a VM
-// rescheduled after node loss cold-boots instead of failing to resume from a
-// path that died with the node.
-func clearSuspendState(vm *impdevv1alpha1.ImpVM) {
-	vm.Status.SuspendSnapshotPath = ""
-	vm.Status.SuspendedAt = nil
+// Even before the agent publishes the path, a suspend in progress may
+// already own the only recoverable state on the assigned node.
+func requiresSuspendNode(vm *impdevv1alpha1.ImpVM) bool {
+	switch vm.Status.Phase {
+	case impdevv1alpha1.VMPhaseSuspending, impdevv1alpha1.VMPhaseSuspended, impdevv1alpha1.VMPhaseResuming:
+		return true
+	default:
+		return vm.Status.SuspendSnapshotPath != ""
+	}
+}
+
+// Preserve the phase so the original agent can continue after recovery.
+// Marking the VM Failed could trigger the restart policy and a fresh boot.
+func (r *ImpVMReconciler) waitForSuspendNode(ctx context.Context, vm *impdevv1alpha1.ImpVM, reason string) (ctrl.Result, error) {
+	base := vm.DeepCopy()
+	setNodeUnhealthy(vm, reason)
+	setCondition(vm, impdevv1alpha1.ConditionReady, metav1.ConditionFalse, "SuspendNodeUnavailable",
+		"Node-local suspend state unavailable: "+reason)
+	if !equality.Semantic.DeepEqual(base.Status.Conditions, vm.Status.Conditions) {
+		if err := r.Status().Patch(ctx, vm, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 }
 
 func (r *ImpVMReconciler) syncStatus(ctx context.Context, vm *impdevv1alpha1.ImpVM) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
+	if vm.Spec.NodeName == "" && requiresSuspendNode(vm) {
+		return r.waitForSuspendNode(ctx, vm, "missing node assignment")
+	}
 	node := &corev1.Node{}
 	err := r.Get(ctx, client.ObjectKey{Name: vm.Spec.NodeName}, node)
 	if err != nil && !apierrors.IsNotFound(err) {
@@ -261,9 +286,14 @@ func (r *ImpVMReconciler) syncStatus(ctx context.Context, vm *impdevv1alpha1.Imp
 		}
 		log.Info("Assigned node unhealthy", "node", vm.Spec.NodeName, "reason", reason)
 
+		if requiresSuspendNode(vm) {
+			return r.waitForSuspendNode(ctx, vm, reason)
+		}
+
+		// Reject stale Running observations if a suspend began concurrently.
 		if vm.Spec.Lifecycle == impdevv1alpha1.VMLifecycleEphemeral {
 			// Clear assignment — spec patch first.
-			specPatch := client.MergeFrom(vm.DeepCopy())
+			specPatch := client.MergeFromWithOptions(vm.DeepCopy(), client.MergeFromWithOptimisticLock{})
 			vm.Spec.NodeName = ""
 			if err2 := r.Patch(ctx, vm, specPatch); err2 != nil {
 				return ctrl.Result{}, err2
@@ -274,8 +304,8 @@ func (r *ImpVMReconciler) syncStatus(ctx context.Context, vm *impdevv1alpha1.Imp
 			vm.Status.NodeName = ""
 			vm.Status.Phase = impdevv1alpha1.VMPhasePending
 			setUnscheduled(vm)
-			clearSuspendState(vm)
-			if err2 := r.Status().Patch(ctx, vm, client.MergeFrom(vmCopy)); err2 != nil {
+			vm.Status.SuspendedAt = nil
+			if err2 := r.Status().Patch(ctx, vm, client.MergeFromWithOptions(vmCopy, client.MergeFromWithOptimisticLock{})); err2 != nil {
 				return ctrl.Result{}, err2
 			}
 			r.Recorder.Event(vm, corev1.EventTypeNormal, EventReasonRescheduling,
@@ -289,7 +319,7 @@ func (r *ImpVMReconciler) syncStatus(ctx context.Context, vm *impdevv1alpha1.Imp
 				return ctrl.Result{}, err
 			}
 			if !attached {
-				specPatch := client.MergeFrom(vm.DeepCopy())
+				specPatch := client.MergeFromWithOptions(vm.DeepCopy(), client.MergeFromWithOptimisticLock{})
 				vm.Spec.NodeName = ""
 				if err2 := r.Patch(ctx, vm, specPatch); err2 != nil {
 					return ctrl.Result{}, err2
@@ -299,8 +329,8 @@ func (r *ImpVMReconciler) syncStatus(ctx context.Context, vm *impdevv1alpha1.Imp
 				vm.Status.NodeName = ""
 				vm.Status.Phase = impdevv1alpha1.VMPhasePending
 				setUnscheduled(vm)
-				clearSuspendState(vm)
-				if err2 := r.Status().Patch(ctx, vm, client.MergeFrom(vmCopy)); err2 != nil {
+				vm.Status.SuspendedAt = nil
+				if err2 := r.Status().Patch(ctx, vm, client.MergeFromWithOptions(vmCopy, client.MergeFromWithOptimisticLock{})); err2 != nil {
 					return ctrl.Result{}, err2
 				}
 				r.Recorder.Event(vm, corev1.EventTypeNormal, EventReasonRescheduling,
@@ -311,7 +341,7 @@ func (r *ImpVMReconciler) syncStatus(ctx context.Context, vm *impdevv1alpha1.Imp
 		vmCopy := vm.DeepCopy()
 		setNodeUnhealthy(vm, reason)
 		vm.Status.Phase = impdevv1alpha1.VMPhaseFailed
-		if err2 := r.Status().Patch(ctx, vm, client.MergeFrom(vmCopy)); err2 != nil {
+		if err2 := r.Status().Patch(ctx, vm, client.MergeFromWithOptions(vmCopy, client.MergeFromWithOptimisticLock{})); err2 != nil {
 			return ctrl.Result{}, err2
 		}
 		r.Recorder.Event(vm, corev1.EventTypeWarning, EventReasonNodeLost,
