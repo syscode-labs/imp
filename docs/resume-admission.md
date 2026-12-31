@@ -20,6 +20,12 @@ capacity before the agent can start the guest. A stale write conflicts
 and must be reconciled again. The agent checks the live VM identity, node,
 generation and suspension before asking the runtime to start it.
 
+After startup, the agent checks that the runtime still reports the same
+positive PID and a live process. If the process has stopped, the PID is
+missing or the two observations disagree, the VM stays in `Resuming`.
+The agent keeps the snapshot reference and reservation for reconciliation.
+A live process alone does not establish application readiness.
+
 During deletion, the scheduler continues charging the VM until the agent
 clears its node and PID after local cleanup. A forced finalizer timeout
 can still remove the object without confirming the process has stopped.

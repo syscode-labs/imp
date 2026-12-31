@@ -3,6 +3,7 @@
 package controller
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -218,4 +219,51 @@ func TestResumeAdmissionChecksLiveIdentity(t *testing.T) {
 	state, err := machine.Inspect(ctx, stale)
 	require.NoError(t, err)
 	require.False(t, state.Running)
+}
+
+// A guest can exit or change between Start and the agent's next observation.
+type restoreObservation struct {
+	*agent.StubDriver
+	pid   int64
+	state agent.VMState
+}
+
+func (d restoreObservation) Start(context.Context, *imp.ImpVM) (int64, error) {
+	return d.pid, nil
+}
+
+func (d restoreObservation) Inspect(context.Context, *imp.ImpVM) (agent.VMState, error) {
+	return d.state, nil
+}
+
+func TestResumeAdmissionRequiresLiveProcess(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		pid   int64
+		state agent.VMState
+	}{
+		{"stopped", 42, agent.VMState{PID: 42}},
+		{"different_process", 42, agent.VMState{Running: true, PID: 43}},
+		{"no_pid", 0, agent.VMState{Running: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, c, vms := admissionFixture(t, 1)
+			ctx := t.Context()
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(vms[0])}
+			_, err := r.Reconcile(ctx, req)
+			require.NoError(t, err)
+			before := &imp.ImpVM{}
+			require.NoError(t, c.Get(ctx, req.NamespacedName, before))
+			require.Equal(t, imp.VMPhaseResuming, before.Status.Phase)
+
+			driver := restoreObservation{agent.NewStubDriver(), tc.pid, tc.state}
+			node := &agent.ImpVMReconciler{Client: c, APIReader: c, NodeName: "home", Driver: driver}
+			_, err = node.Reconcile(ctx, req)
+			after := &imp.ImpVM{}
+			require.NoError(t, c.Get(ctx, req.NamespacedName, after))
+			require.Equal(t, imp.VMPhaseResuming, after.Status.Phase)
+			require.Equal(t, before.Status, after.Status)
+			require.Error(t, err)
+		})
+	}
 }

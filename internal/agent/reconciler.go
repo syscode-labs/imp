@@ -728,6 +728,11 @@ func (r *ImpVMReconciler) handleResuming(ctx context.Context, vm *impdevv1alpha1
 		log.Error(err, "Driver Inspect after resume failed")
 		return ctrl.Result{}, err
 	}
+	// Start and Inspect are separate calls. Keep the grant and snapshot
+	// until the runtime confirms the same live process.
+	if !state.Running || pid <= 0 || state.PID != pid {
+		return ctrl.Result{}, errors.New("restore not confirmed: runtime must report the same live PID returned by Start")
+	}
 
 	base := vm.DeepCopy()
 	vm.Status.Phase = impdevv1alpha1.VMPhaseRunning
