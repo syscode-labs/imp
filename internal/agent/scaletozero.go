@@ -13,6 +13,7 @@ package agent
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"time"
 
@@ -41,7 +42,7 @@ type linkStatsFunc func(iface string) (bytes uint64, err error)
 // calls onDstIP while the reconcile loop calls register/clear/pending.
 type wakeRegistry struct {
 	mu        sync.Mutex
-	keyByIP   map[string]types.NamespacedName
+	keysByIP  map[string][]types.NamespacedName
 	ipByKey   map[types.NamespacedName]string
 	objByKey  map[types.NamespacedName]client.Object
 	signalled map[types.NamespacedName]bool
@@ -53,7 +54,7 @@ func newWakeRegistry(bufSize int) *wakeRegistry {
 		bufSize = 1024
 	}
 	return &wakeRegistry{
-		keyByIP:   map[string]types.NamespacedName{},
+		keysByIP:  map[string][]types.NamespacedName{},
 		ipByKey:   map[types.NamespacedName]string{},
 		objByKey:  map[types.NamespacedName]client.Object{},
 		signalled: map[types.NamespacedName]bool{},
@@ -89,10 +90,7 @@ func (w *wakeRegistry) registerLocked(ip string, vm client.Object) {
 		return
 	}
 	w.clearLocked(key)
-	if previous, ok := w.keyByIP[ip]; ok {
-		w.clearLocked(previous)
-	}
-	w.keyByIP[ip] = key
+	w.keysByIP[ip] = append(w.keysByIP[ip], key)
 	w.ipByKey[key] = ip
 	w.objByKey[key] = vm
 }
@@ -115,12 +113,29 @@ func (w *wakeRegistry) onDstIP(ctx context.Context, ip string) {
 	w.signal(ctx, ip, "")
 }
 
+// Leases are scoped to a network. An IPv4 address alone can identify
+// multiple suspended VMs. Only a unique match may trigger a wake.
+func (w *wakeRegistry) targetLocked(ip, bridge string) (types.NamespacedName, bool) {
+	var match types.NamespacedName
+	found := false
+	for _, key := range w.keysByIP[ip] {
+		if bridge != "" && wakeBridge(w.objByKey[key]) != bridge {
+			continue
+		}
+		if found {
+			return types.NamespacedName{}, false
+		}
+		match, found = key, true
+	}
+	return match, found
+}
+
 // The packet source is a single producer. Backpressure it without holding the
 // registry lock, so a one-off hit survives a full channel and shutdown can exit.
 func (w *wakeRegistry) signal(ctx context.Context, ip, bridge string) {
 	w.mu.Lock()
-	key, ok := w.keyByIP[ip]
-	if !ok || w.signalled[key] || (bridge != "" && wakeBridge(w.objByKey[key]) != bridge) {
+	key, ok := w.targetLocked(ip, bridge)
+	if !ok || w.signalled[key] {
 		w.mu.Unlock()
 		return
 	}
@@ -156,7 +171,12 @@ func (w *wakeRegistry) clear(key types.NamespacedName) {
 
 func (w *wakeRegistry) clearLocked(key types.NamespacedName) {
 	if ip, ok := w.ipByKey[key]; ok {
-		delete(w.keyByIP, ip)
+		keys := slices.DeleteFunc(w.keysByIP[ip], func(candidate types.NamespacedName) bool { return candidate == key })
+		if len(keys) == 0 {
+			delete(w.keysByIP, ip)
+		} else {
+			w.keysByIP[ip] = keys
+		}
 	}
 	delete(w.ipByKey, key)
 	delete(w.objByKey, key)

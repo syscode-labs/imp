@@ -54,3 +54,63 @@ func TestNeighborWakeIsScopedToCurrentNetwork(t *testing.T) {
 		t.Fatal("woke explicit suspension")
 	}
 }
+
+func TestNeighborWakeSharedIP(t *testing.T) {
+	const ip = "192.0.2.2"
+	a, b := sztVM("one", "guest"), sztVM("two", "guest")
+	a.Spec.NetworkRef = &imp.LocalObjectRef{Name: "net"}
+	b.Spec.NetworkRef = &imp.LocalObjectRef{Name: "net"}
+	first, second := client.ObjectKeyFromObject(a), client.ObjectKeyFromObject(b)
+	hit := func(reg *wakeRegistry, name string) {
+		reg.onNeighbor(t.Context(), network.NeighborRequest{Bridge: network.BridgeName(name), Target: ip})
+	}
+	t.Run("ambiguous IPv4", func(t *testing.T) {
+		reg := newWakeRegistry(2)
+		reg.register(ip, a)
+		reg.register(ip, b)
+		reg.onDstIP(t.Context(), ip)
+		if reg.pending(first) || reg.pending(second) || len(reg.events) != 0 {
+			t.Fatal("an unscoped packet chose a VM by registration order")
+		}
+		reg.clear(second)
+		reg.onDstIP(t.Context(), ip)
+		if !reg.pending(first) || len(reg.events) != 1 {
+			t.Fatal("clearing one owner lost the remaining registration")
+		}
+	})
+	t.Run("bridge selects each guest", func(t *testing.T) {
+		reg := newWakeRegistry(2)
+		reg.register(ip, a)
+		reg.register(ip, b)
+		hit(reg, "one/net")
+		if !reg.pending(first) || reg.pending(second) || len(reg.events) != 1 {
+			t.Fatal("the second registration displaced the first bridge")
+		}
+		reg.register(ip, b)
+		reg.onDstIP(t.Context(), ip)
+		if !reg.pending(first) || reg.pending(second) || len(reg.events) != 1 {
+			t.Fatal("pending guest was excluded from the ambiguity check")
+		}
+		hit(reg, "two/net")
+		hit(reg, "one/net")
+		if !reg.pending(first) || !reg.pending(second) || len(reg.events) != 2 {
+			t.Fatal("expected one wake per bridge")
+		}
+	})
+	t.Run("ambiguous bridge", func(t *testing.T) {
+		reg := newWakeRegistry(2)
+		other := sztVM("one", "other")
+		other.Spec.NetworkRef = a.Spec.NetworkRef
+		reg.register(ip, other)
+		reg.register(ip, a)
+		hit(reg, "one/net")
+		if len(reg.events) != 0 {
+			t.Fatal("bridge and IP matched multiple VMs")
+		}
+		reg.register("192.0.2.3", a)
+		hit(reg, "one/net")
+		if !reg.pending(client.ObjectKeyFromObject(other)) || reg.pending(first) || len(reg.events) != 1 {
+			t.Fatal("moving one VM erased its peer")
+		}
+	})
+}
