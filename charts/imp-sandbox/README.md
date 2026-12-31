@@ -70,8 +70,12 @@ sandbox:
 The controller rejects invalid prefixes, host bits, IPv6 and a default route.
 It adds these ranges to the generated `ImpNetwork` deny list alongside cloud
 metadata, discovered Pod CIDRs and the Kubernetes API Service IP. An empty
-list keeps the existing discovery behavior. The controller does not read
-ServiceCIDR objects. A referenced network retains its own firewall policy.
+list adds no other Service ranges. The controller does not read ServiceCIDR
+objects. A referenced network retains its own firewall policy.
+
+If listing Nodes fails or the controller cannot read a valid IPv4 ClusterIP
+for the `default/kubernetes` Service, reconciliation retries. Existing rules
+stay in place and new generated networks wait for discovery to succeed.
 
 Inspect `spec.firewall.denyCidrs` after changing the setting. Check traffic
 from a guest on each supported interface before relying on isolation. A
