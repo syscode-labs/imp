@@ -130,37 +130,7 @@ func TestWarmPoolReconciler_createsPoolVMs(t *testing.T) {
 		},
 	}
 
-	snap := &impdevv1alpha1.ImpVMSnapshot{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "my-snap",
-			Namespace: "default",
-		},
-		Spec: impdevv1alpha1.ImpVMSnapshotSpec{
-			SourceVMName:      "source-vm",
-			SourceVMNamespace: "default",
-			Storage:           impdevv1alpha1.SnapshotStorageSpec{Type: "node-local"},
-		},
-		Status: impdevv1alpha1.ImpVMSnapshotStatus{
-			BaseSnapshot: "my-snap-exec",
-		},
-	}
-
-	// Child execution snapshot with a SnapshotPath set.
-	childSnap := &impdevv1alpha1.ImpVMSnapshot{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "my-snap-exec",
-			Namespace: "default",
-		},
-		Spec: impdevv1alpha1.ImpVMSnapshotSpec{
-			SourceVMName:      "source-vm",
-			SourceVMNamespace: "default",
-			Storage:           impdevv1alpha1.SnapshotStorageSpec{Type: "node-local"},
-		},
-		Status: impdevv1alpha1.ImpVMSnapshotStatus{
-			Phase:        "Succeeded",
-			SnapshotPath: "/var/lib/imp/snapshots/my-snap-exec",
-		},
-	}
+	snap, childSnap := electedPoolSnapshots("default", "my-snap", "my-snap-exec")
 
 	tpl := &impdevv1alpha1.ImpVMTemplate{
 		ObjectMeta: metav1.ObjectMeta{
@@ -224,20 +194,7 @@ func TestWarmPoolReconciler_doesNotExceedSize(t *testing.T) {
 		},
 	}
 
-	snap := &impdevv1alpha1.ImpVMSnapshot{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "my-snap",
-			Namespace: "default",
-		},
-		Spec: impdevv1alpha1.ImpVMSnapshotSpec{
-			SourceVMName:      "source-vm",
-			SourceVMNamespace: "default",
-			Storage:           impdevv1alpha1.SnapshotStorageSpec{Type: "node-local"},
-		},
-		Status: impdevv1alpha1.ImpVMSnapshotStatus{
-			BaseSnapshot: "my-snap-exec",
-		},
-	}
+	snap, childSnap := electedPoolSnapshots("default", "my-snap", "my-snap-exec")
 
 	tpl := &impdevv1alpha1.ImpVMTemplate{
 		ObjectMeta: metav1.ObjectMeta{
@@ -285,7 +242,7 @@ func TestWarmPoolReconciler_doesNotExceedSize(t *testing.T) {
 	fakeClient := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithStatusSubresource(&impdevv1alpha1.ImpWarmPool{}, &impdevv1alpha1.ImpVM{}).
-		WithObjects(pool, snap, tpl, vm1, vm2).
+		WithObjects(pool, snap, childSnap, tpl, vm1, vm2).
 		Build()
 
 	r := &ImpWarmPoolReconciler{
@@ -344,14 +301,13 @@ func TestWarmPoolReconciler_accounting(t *testing.T) {
 			tpl := &impdevv1alpha1.ImpVMTemplate{ObjectMeta: metav1.ObjectMeta{Name: "tpl", Namespace: "ns"}}
 			tpl.Spec.Image = "image"
 			tpl.Spec.ClassRef.Name = "class"
-			snap := &impdevv1alpha1.ImpVMSnapshot{ObjectMeta: metav1.ObjectMeta{Name: "snap", Namespace: "ns"}}
-			snap.Status.BaseSnapshot = "selected"
+			snap, childSnap := electedPoolSnapshots("ns", "snap", "selected")
 			vm := &vmType{ObjectMeta: metav1.ObjectMeta{Name: "existing", Namespace: "ns", UID: "guest", Labels: map[string]string{impdevv1alpha1.LabelWarmPool: "pool"}}}
 			vm.Spec = impdevv1alpha1.ImpVMSpec{ClassRef: &tpl.Spec.ClassRef, Image: tpl.Spec.Image, SnapshotRef: snap.Status.BaseSnapshot}
 			vm.Status.Phase = impdevv1alpha1.VMPhaseRunning
 			require.NoError(t, ctrl.SetControllerReference(pool, vm, scheme))
 			tc.alter(vm)
-			c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(pool, vm).WithObjects(pool, tpl, snap, vm).Build()
+			c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(pool, vm).WithObjects(pool, tpl, snap, childSnap, vm).Build()
 			r := &ImpWarmPoolReconciler{Client: c, Scheme: scheme}
 			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(pool)}
 			ctx := t.Context()
@@ -395,6 +351,78 @@ func TestWarmPoolReconciler_accounting(t *testing.T) {
 				assert.Zero(t, pool.Status.ReadyCount)
 			}
 
+		})
+	}
+}
+
+func electedPoolSnapshots(ns, parent, selected string) (*impdevv1alpha1.ImpVMSnapshot, *impdevv1alpha1.ImpVMSnapshot) {
+	now := metav1.Now()
+	snap := &impdevv1alpha1.ImpVMSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: parent, Namespace: ns, UID: "parent-uid"},
+		Spec: impdevv1alpha1.ImpVMSnapshotSpec{
+			SourceVMName: "source-vm", SourceVMNamespace: ns,
+			Storage:      impdevv1alpha1.SnapshotStorageSpec{Type: "node-local"},
+			BaseSnapshot: selected,
+		},
+		Status: impdevv1alpha1.ImpVMSnapshotStatus{BaseSnapshot: selected},
+	}
+	execution := &impdevv1alpha1.ImpVMSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: selected, Namespace: ns, UID: "child-uid",
+			Labels:          map[string]string{impdevv1alpha1.LabelSnapshotParent: parent},
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(snap, impdevv1alpha1.GroupVersion.WithKind("ImpVMSnapshot"))}},
+		Spec: snap.Spec,
+		Status: impdevv1alpha1.ImpVMSnapshotStatus{
+			Phase: "Succeeded", TerminatedAt: &now,
+			SnapshotPath: "/var/lib/imp/snapshots/" + selected,
+		},
+	}
+	execution.Spec.BaseSnapshot = ""
+	return snap, execution
+}
+
+func TestWarmPoolReconciler_staleElection(t *testing.T) {
+	type snapshot = impdevv1alpha1.ImpVMSnapshot
+	for _, tc := range []struct {
+		name   string
+		change func(*snapshot, *snapshot)
+	}{
+		{"cleared", func(s, _ *snapshot) { s.Spec.BaseSnapshot = "" }},
+		{"reselecting", func(s, _ *snapshot) { s.Spec.BaseSnapshot = "new" }},
+		{"missing", func(_, c *snapshot) { c.Name = "other" }},
+		{"failed", func(_, c *snapshot) { c.Status.Phase = "Failed" }},
+		{"incomplete", func(_, c *snapshot) { c.Status.TerminatedAt = nil }},
+		{"deleting", func(_, c *snapshot) {
+			now := metav1.Now()
+			c.DeletionTimestamp = &now
+			c.Finalizers = []string{"test.imp.dev/pending"}
+		}},
+		{"unowned", func(_, c *snapshot) { c.OwnerReferences = nil }},
+		{"previous parent", func(_, c *snapshot) { c.OwnerReferences[0].UID = "old" }},
+		{"mislabeled", func(_, c *snapshot) { c.Labels = nil }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scheme := newWarmPoolTestScheme(t)
+			pool := &impdevv1alpha1.ImpWarmPool{ObjectMeta: metav1.ObjectMeta{Name: "pool", Namespace: "ns", UID: "pool-uid"}}
+			pool.Spec = impdevv1alpha1.ImpWarmPoolSpec{TemplateName: "tpl", SnapshotRef: "snap", Size: 2}
+			pool.Status.ReadyCount = 1
+			tpl := &impdevv1alpha1.ImpVMTemplate{ObjectMeta: metav1.ObjectMeta{Name: "tpl", Namespace: "ns"}}
+			tpl.Spec.ClassRef.Name = "class"
+			tpl.Spec.Image = "image"
+			parent, child := electedPoolSnapshots("ns", "snap", "selected")
+			tc.change(parent, child)
+			c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(pool).WithObjects(pool, tpl, parent, child).Build()
+			r := &ImpWarmPoolReconciler{Client: c, Scheme: scheme}
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(pool)}
+			ctx := t.Context()
+			for range 2 {
+				_, err := r.Reconcile(ctx, req)
+				require.NoError(t, err)
+				require.NoError(t, c.Get(ctx, req.NamespacedName, pool))
+				require.Zero(t, pool.Status.ReadyCount)
+				var vms impdevv1alpha1.ImpVMList
+				require.NoError(t, c.List(ctx, &vms))
+				require.Empty(t, vms.Items)
+			}
 		})
 	}
 }

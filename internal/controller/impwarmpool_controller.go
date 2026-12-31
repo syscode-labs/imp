@@ -68,10 +68,23 @@ func (r *ImpWarmPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, err
 	}
 
-	// Pool stays idle until a base snapshot has been elected.
+	// The parent can retain its last successful election after the spec
+	// changes or the execution disappears. Recheck both before refilling.
 	baseSnapshot := snap.Status.BaseSnapshot
-	if baseSnapshot == "" || !snap.DeletionTimestamp.IsZero() {
-		log.Info("No base snapshot elected yet, pool idle", "pool", pool.Name, "snapshotRef", pool.Spec.SnapshotRef)
+	if baseSnapshot == "" || baseSnapshot != snap.Spec.BaseSnapshot || !snap.DeletionTimestamp.IsZero() {
+		log.Info("Waiting for snapshot election", "pool", pool.Name, "snapshotRef", pool.Spec.SnapshotRef)
+		return r.reportReady(ctx, pool, 0)
+	}
+	child := &impv1alpha1.ImpVMSnapshot{}
+	if err := r.Get(ctx, client.ObjectKey{Namespace: pool.Namespace, Name: baseSnapshot}, child); err != nil {
+		if apierrors.IsNotFound(err) {
+			return r.reportReady(ctx, pool, 0)
+		}
+		return ctrl.Result{}, err
+	}
+	if !child.DeletionTimestamp.IsZero() || child.Status.Phase != "Succeeded" || child.Status.TerminatedAt == nil ||
+		child.Labels[impv1alpha1.LabelSnapshotParent] != snap.Name || !metav1.IsControlledBy(child, snap) {
+		log.Info("Elected execution is not ready or no longer belongs to the parent", "pool", pool.Name, "execution", child.Name)
 		return r.reportReady(ctx, pool, 0)
 	}
 
