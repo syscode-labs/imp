@@ -126,9 +126,8 @@ func TestGatewayCanceledConnectionWait(t *testing.T) {
 	s.waiting.release(maxWaitingBytes)
 }
 
-func TestGatewayExpiryDuringSessionSetup(t *testing.T) {
-	s, renewed, lis, vm := waitFixture(t)
-	expiry := time.Now().Truncate(time.Second).Add(2 * time.Second)
+func expiringCaller(t *testing.T, s *Server, vm *gwpb.VMRef, expiry time.Time) context.Context {
+	t.Helper()
 	bearer, err := IssueSession([]byte(testKey), "uid1", vm.Namespace, vm.VmName, expiry)
 	require.NoError(t, err)
 	md, ok := metadata.FromOutgoingContext(authed(t.Context(), "uid1", vm.Namespace, vm.VmName))
@@ -136,6 +135,27 @@ func TestGatewayExpiryDuringSessionSetup(t *testing.T) {
 	md.Set(metaAuthorization, "Bearer "+bearer)
 	ctx, err := s.authorize(metadata.NewIncomingContext(t.Context(), md))
 	require.NoError(t, err)
+	return ctx
+}
+
+func TestGatewayExpiryDuringHandshake(t *testing.T) {
+	s, _, _, vm := waitFixture(t)
+	expiry := time.Now().Truncate(time.Second).Add(2 * time.Second)
+	// The proxy never replies. The grant expires before the caller or setup budget.
+	ctx, cancel := context.WithDeadline(expiringCaller(t, s, vm, expiry), expiry.Add(time.Second))
+	defer cancel()
+	_, err := s.ReadFile(ctx, &gwpb.ReadFileRequest{Vm: vm, Path: "/file"})
+	require.Equal(t, codes.Unauthenticated, status.Code(err))
+	require.NoError(t, ctx.Err())
+	require.ErrorIs(t, err, errGrantExpired)
+	require.True(t, s.waiting.reserve(maxWaitingBytes))
+	s.waiting.release(maxWaitingBytes)
+}
+
+func TestGatewayExpiryDuringSessionSetup(t *testing.T) {
+	s, renewed, lis, vm := waitFixture(t)
+	expiry := time.Now().Truncate(time.Second).Add(2 * time.Second)
+	ctx := expiringCaller(t, s, vm, expiry)
 
 	var opened, closed, writes atomic.Int32
 	guest := grpc.NewServer(grpc.UnaryInterceptor(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handle grpc.UnaryHandler) (any, error) {
@@ -143,10 +163,12 @@ func TestGatewayExpiryDuringSessionSetup(t *testing.T) {
 		case *sandboxpb.OpenSessionRequest:
 			if opened.Add(1) == 1 {
 				// Complete setup at the caller's actual expiry boundary.
-				select {
-				case <-time.After(time.Until(expiry)):
-				case <-ctx.Done():
-					return nil, ctx.Err()
+				for time.Now().Before(expiry) {
+					select {
+					case <-time.After(time.Until(expiry)):
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
 				}
 			}
 		case *sandboxpb.CloseSessionRequest:
@@ -162,7 +184,7 @@ func TestGatewayExpiryDuringSessionSetup(t *testing.T) {
 	go func() { _ = guest.Serve(proxyListener{lis}) }()
 
 	req := &gwpb.WriteFileRequest{Vm: vm, Path: "/file", Content: []byte("x"), Append: true}
-	_, err = s.WriteFile(ctx, req)
+	_, err := s.WriteFile(ctx, req)
 	require.Equal(t, int32(1), opened.Load())
 	require.Zero(t, writes.Load(), "expired request reached the guest file handler")
 	require.Equal(t, codes.Unauthenticated, status.Code(err))

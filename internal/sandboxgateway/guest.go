@@ -29,6 +29,8 @@ const (
 	guestSetupTimeout  = 5 * time.Second
 )
 
+var errGrantExpired = status.Error(codes.Unauthenticated, "sandbox session expired")
+
 type guestWaits struct {
 	mu           sync.Mutex
 	count, bytes int
@@ -55,6 +57,8 @@ func (w *guestWaits) release(size int) {
 // Keep filesystem paths and raw transport errors off the public RPC.
 func guestSetupError(err error) error {
 	switch {
+	case errors.Is(err, errGrantExpired):
+		return errGrantExpired
 	case errors.Is(err, context.Canceled), status.Code(err) == codes.Canceled:
 		return status.Error(codes.Canceled, "guest setup canceled")
 	case errors.Is(err, context.DeadlineExceeded), status.Code(err) == codes.DeadlineExceeded:
@@ -72,9 +76,9 @@ func (s *Server) connectGuest(ctx context.Context, socket string, req proto.Mess
 	if err := ctx.Err(); err != nil {
 		return nil, "", guestSetupError(err)
 	}
-	credential, err := s.guestToken(ctx)
-	if err != nil {
-		return nil, "", err
+	p, ok := principalFromContext(ctx)
+	if !ok {
+		return nil, "", status.Error(codes.Unauthenticated, "missing authenticated sandbox identity")
 	}
 	size := proto.Size(req)
 	if !s.waiting.reserve(size) {
@@ -83,7 +87,11 @@ func (s *Server) connectGuest(ctx context.Context, socket string, req proto.Mess
 	defer s.waiting.release(size)
 	setup, cancel := context.WithTimeout(ctx, guestSetupTimeout)
 	defer cancel()
-	conn, err := vsock.DialReady(setup, socket, 10000)
+	// Stop waiting for the transport when the grant expires.
+	// Keep the setup budget for retrieving and closing a late session ID.
+	dial, stop := context.WithDeadlineCause(setup, p.expires, errGrantExpired)
+	conn, err := vsock.DialReady(dial, socket, 10000)
+	stop()
 	if err != nil {
 		return nil, "", guestSetupError(err)
 	}
@@ -93,6 +101,7 @@ func (s *Server) connectGuest(ctx context.Context, socket string, req proto.Mess
 		return nil, "", err
 	}
 	guest := sandboxpb.NewSandboxControlClient(conn)
+	credential := GuestToken(s.hmacKey, p.uid, p.namespace, p.vmName)
 	session, err := openGuestSession(setup, guest, credential)
 	if err != nil {
 		_ = conn.Close()
@@ -131,12 +140,4 @@ func closeGuestSession(ctx context.Context, c sandboxpb.SandboxControlClient, se
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 	defer cancel()
 	_, _ = c.CloseSession(ctx, &sandboxpb.CloseSessionRequest{SessionId: sessionID}) //nolint:errcheck
-}
-
-func (s *Server) guestToken(ctx context.Context) (string, error) {
-	p, ok := principalFromContext(ctx)
-	if !ok {
-		return "", status.Error(codes.Unauthenticated, "missing authenticated sandbox identity")
-	}
-	return GuestToken(s.hmacKey, p.uid, p.namespace, p.vmName), nil
 }
