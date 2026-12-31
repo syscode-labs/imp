@@ -28,6 +28,7 @@ type Options struct {
 type Server struct {
 	gwpb.UnimplementedSandboxGatewayServer
 	opts    Options
+	waiting guestWaits
 	hmacKey []byte
 }
 

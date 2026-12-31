@@ -3,10 +3,12 @@ package sandboxgateway
 import (
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -92,7 +94,8 @@ func startStack(t *testing.T, guest *fakeGuest) gwpb.SandboxGatewayClient {
 	t.Cleanup(func() { _ = os.RemoveAll(socketDir) })
 	vmSocket := VSOCKPath(socketDir, "ns1", "vm1")
 
-	guestLis, err := net.Listen("unix", vmSocket)
+	unixLis, err := net.Listen("unix", vmSocket)
+	guestLis := proxyListener{unixLis}
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = guestLis.Close() })
 	gs := grpc.NewServer()
@@ -246,4 +249,34 @@ func TestGateway_healthAndReflectionAuthGated(t *testing.T) {
 	hc := grpc_health_v1.NewHealthClient(conn)
 	_, err = hc.Check(context.Background(), &grpc_health_v1.HealthCheckRequest{})
 	assert.Equal(t, codes.Unauthenticated, status.Code(err))
+}
+
+// proxyListener requires the same handshake as the Firecracker host socket
+// before handing the stream to the fake guest service.
+type proxyListener struct{ net.Listener }
+
+func (l proxyListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	if err = conn.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	const req = "CONNECT 10000\n"
+	buf := make([]byte, len(req))
+	if _, err = io.ReadFull(conn, buf); err != nil || string(buf) != req {
+		_ = conn.Close()
+		return nil, fmt.Errorf("expected Firecracker CONNECT on the guest control port")
+	}
+	if _, err = io.WriteString(conn, "OK 40792\n"); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if err = conn.SetDeadline(time.Time{}); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return conn, nil
 }

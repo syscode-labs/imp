@@ -20,11 +20,14 @@ import (
 	"context"
 	"strconv"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -108,6 +111,29 @@ func TestReconcile_createsNetworkAndVM(t *testing.T) {
 	require.NoError(t, f.r.Get(context.Background(), types.NamespacedName{Namespace: "team-a", Name: "sb"}, sb))
 	assert.Equal(t, "sb", sb.Status.VMName)
 	assert.Equal(t, sandboxv1alpha1.TenancyStandard, sb.Status.EffectiveTenancy)
+}
+
+func TestReconcile_preservesSchedulerPlacement(t *testing.T) {
+	ctx := context.Background()
+	sb := newTestSandbox()
+	f := newFixture(t, sb)
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sb)}
+	_, err := f.r.Reconcile(ctx, req)
+	require.NoError(t, err)
+
+	vm := &impv1alpha1.ImpVM{}
+	require.NoError(t, f.r.Get(ctx, req.NamespacedName, vm))
+	vm.Spec.NodeName = "worker-a"
+	vm.Status.NodeName = "worker-a"
+	vm.Status.Phase = impv1alpha1.VMPhaseRunning
+	require.NoError(t, f.r.Update(ctx, vm))
+
+	_, err = f.r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.NoError(t, f.r.Get(ctx, req.NamespacedName, vm))
+	require.Equal(t, "worker-a", vm.Spec.NodeName)
+	require.NoError(t, f.r.Get(ctx, req.NamespacedName, sb))
+	require.True(t, apimeta.IsStatusConditionTrue(sb.Status.Conditions, ConditionReady))
 }
 
 func TestReconcile_recreatesDeletedVM(t *testing.T) {
@@ -342,8 +368,7 @@ func TestSessionSecret_mintedAndDelivered(t *testing.T) {
 
 	sec := &corev1.Secret{}
 	require.NoError(t, f.r.Get(context.Background(), types.NamespacedName{Namespace: "team-a", Name: "sb-session"}, sec))
-	want := sandboxgateway.Token([]byte("test-cluster-key-32-bytes-long!!"), "uid-1234", "team-a", "sb")
-	assert.Equal(t, want, string(sec.Data["token"]))
+	assert.True(t, sandboxgateway.Verify(f.r.SessionHMACKey, string(sb.UID), sb.Namespace, sb.Name, string(sec.Data["token"])))
 
 	vm := &impv1alpha1.ImpVM{}
 	require.NoError(t, f.r.Get(context.Background(), types.NamespacedName{Namespace: "team-a", Name: "sb"}, vm))
@@ -388,5 +413,74 @@ func TestSessionSecret_rotatesOnKeyChange(t *testing.T) {
 
 	sec := &corev1.Secret{}
 	require.NoError(t, f.r.Get(context.Background(), types.NamespacedName{Namespace: "team-a", Name: "sb-session"}, sec))
-	assert.Equal(t, sandboxgateway.Token([]byte("new-key-new-key-new-key-new-key!!"), "uid-rotate", "team-a", "sb"), string(sec.Data["token"]))
+	assert.True(t, sandboxgateway.Verify(f.r.SessionHMACKey, string(sb.UID), sb.Namespace, sb.Name, string(sec.Data["token"])))
+}
+
+// The chart allows Secret updates but does not grant patch on Secrets.
+type sessionChartClient struct {
+	client.Client
+	t *testing.T
+}
+
+func (c sessionChartClient) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+	if _, ok := obj.(*corev1.Secret); ok {
+		c.t.Fatal("the installed sandbox controller cannot patch Secrets")
+	}
+	return c.Client.Patch(ctx, obj, patch, opts...)
+}
+
+func TestSessionSecret_refreshesBeforeExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sb := newTestSandbox()
+		sb.UID = "test-uid"
+		f := newFixture(t, sb)
+		f.r.Client = sessionChartClient{Client: f.r.Client, t: t}
+		f.r.SessionHMACKey = []byte("controller-fixture")
+		ctx := t.Context()
+		reconcile := func() (ctrl.Result, *corev1.Secret) {
+			res, err := f.r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sb)})
+			require.NoError(t, err)
+			sec := &corev1.Secret{}
+			require.NoError(t, f.r.Get(ctx, client.ObjectKey{Namespace: sb.Namespace, Name: sessionSecretName(sb.Name)}, sec))
+			return res, sec
+		}
+		valid := func(sec *corev1.Secret) bool {
+			return sandboxgateway.Verify(f.r.SessionHMACKey, string(sb.UID), sb.Namespace, sb.Name, string(sec.Data["token"]))
+		}
+		result, first := reconcile()
+		require.True(t, valid(first))
+		require.Equal(t, 10*time.Minute, result.RequeueAfter)
+		time.Sleep(3 * time.Minute)
+		res, unchanged := reconcile()
+		require.Equal(t, first.ResourceVersion, unchanged.ResourceVersion, "early reconcile rewrote session")
+		require.Equal(t, 7*time.Minute, res.RequeueAfter, "reconcile must preserve renewal deadline")
+		unchanged.Data["extra"] = []byte("preserve")
+		require.NoError(t, f.r.Update(ctx, unchanged))
+		time.Sleep(res.RequeueAfter)
+		_, next := reconcile()
+		require.NotEqual(t, unchanged.ResourceVersion, next.ResourceVersion)
+		require.Equal(t, unchanged.Data["extra"], next.Data["extra"])
+		require.True(t, valid(first), "old bearer must survive the handover until its deadline")
+		require.True(t, valid(next))
+		time.Sleep(5 * time.Minute)
+		require.False(t, valid(first))
+		require.True(t, valid(next))
+		time.Sleep(time.Hour)
+		_, recovered := reconcile()
+		require.False(t, valid(next))
+		require.True(t, valid(recovered), "controller must recover after missing a renewal")
+	})
+}
+
+func TestSessionSecret_doesNotAdoptForeignSecret(t *testing.T) {
+	sb := newTestSandbox()
+	sb.UID = "current"
+	foreign := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: sb.Namespace, Name: sessionSecretName(sb.Name)}}
+	f := newFixture(t, sb, foreign)
+	f.r.SessionHMACKey = []byte("controller-fixture")
+	_, err := f.r.ensureSessionSecret(t.Context(), sb)
+	require.ErrorContains(t, err, "not owned")
+	require.NoError(t, f.r.Get(t.Context(), client.ObjectKeyFromObject(foreign), foreign))
+	require.Empty(t, foreign.OwnerReferences)
+	require.Empty(t, foreign.Data)
 }

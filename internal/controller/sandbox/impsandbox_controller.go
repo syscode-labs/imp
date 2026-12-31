@@ -21,7 +21,6 @@ package sandbox
 
 import (
 	"context"
-	"crypto/subtle"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -77,6 +76,9 @@ const generatedSubnetBase = "10.214"
 // If multi-VM sandboxes are ever introduced, this becomes configurable.
 const generatedSubnetPrefixLen = 30
 
+// DefaultSessionTTL bounds the lifetime of a gateway bearer.
+const DefaultSessionTTL = 15 * time.Minute
+
 // ImpSandboxReconciler reconciles ImpSandbox objects into owned base-group
 // ImpVM and ImpNetwork resources.
 type ImpSandboxReconciler struct {
@@ -93,6 +95,8 @@ type ImpSandboxReconciler struct {
 	// controller mints per-sandbox session tokens with it. Empty disables
 	// session-secret minting (gateway-less installs).
 	SessionHMACKey []byte
+	// SessionTTL can shorten the default bearer lifetime.
+	SessionTTL time.Duration
 }
 
 // +kubebuilder:rbac:groups=sandbox.imp.dev,resources=impsandboxes,verbs=get;list;watch;create;update;patch;delete
@@ -195,60 +199,66 @@ func (r *ImpSandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		setReadyFromPhase(s, vm.Status.Phase)
 	})
 
-	if len(r.SessionHMACKey) > 0 {
-		if err := r.ensureSessionSecret(ctx, sb); err != nil {
-			return ctrl.Result{}, err
-		}
-	}
-
 	log.Info("Reconciled sandbox", "vm", vmName, "network", networkName, "tenancy", effective)
-	return ctrl.Result{}, nil
+	if len(r.SessionHMACKey) == 0 {
+		return ctrl.Result{}, nil
+	}
+	return r.ensureSessionSecret(ctx, sb)
 }
 
-// sessionSecretName is the per-sandbox Secret carrying the data-plane token.
 func sessionSecretName(sandboxName string) string { return sandboxName + "-session" }
 
-// ensureSessionSecret creates or reconciles the per-sandbox session token
-// Secret. The token is deterministic HMAC(clusterKey, sandboxUID): the
-// Secret exists so SDKs with namespace read access can fetch it; the
-// gateway verifies by recomputation, so deleting the Secret revokes SDK
-// access without touching the gateway.
-func (r *ImpSandboxReconciler) ensureSessionSecret(ctx context.Context, sb *sandboxv1alpha1.ImpSandbox) error {
-	token := sandboxgateway.Token(r.SessionHMACKey, string(sb.UID), sb.Namespace, sb.Name)
-	desired := func(sec *corev1.Secret) {
-		sec.Type = corev1.SecretTypeOpaque
-		sec.Data = map[string][]byte{"token": []byte(token)}
+// Renew after two thirds of the lifetime. Reconciles between renewals keep
+// the same deadline so unrelated VM updates never postpone a refresh.
+func (r *ImpSandboxReconciler) ensureSessionSecret(ctx context.Context, sb *sandboxv1alpha1.ImpSandbox) (ctrl.Result, error) {
+	ttl := r.SessionTTL
+	if ttl == 0 {
+		ttl = DefaultSessionTTL
 	}
-
-	existing := &corev1.Secret{}
-	err := r.Get(ctx, client.ObjectKey{Namespace: sb.Namespace, Name: sessionSecretName(sb.Name)}, existing)
-	switch {
-	case apierrors.IsNotFound(err):
-		sec := &corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      sessionSecretName(sb.Name),
-				Namespace: sb.Namespace,
-				Labels:    sandboxLabels(sb),
-			},
-		}
-		desired(sec)
+	key := client.ObjectKey{Namespace: sb.Namespace, Name: sessionSecretName(sb.Name)}
+	sec := &corev1.Secret{}
+	err := r.Get(ctx, key, sec)
+	create := apierrors.IsNotFound(err)
+	if err != nil && !create {
+		return ctrl.Result{}, err
+	}
+	if create {
+		sec.ObjectMeta = metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace, Labels: sandboxLabels(sb)}
 		if err := controllerutil.SetControllerReference(sb, sec, r.Scheme); err != nil {
-			return err
+			return ctrl.Result{}, err
 		}
-		return r.Create(ctx, sec)
-	case err != nil:
-		return err
+	} else {
+		if !metav1.IsControlledBy(sec, sb) {
+			return ctrl.Result{}, fmt.Errorf("session Secret %s is not owned by this sandbox", key)
+		}
+		if expiry, valid := sandboxgateway.SessionExpiry(r.SessionHMACKey, string(sb.UID), sb.Namespace, sb.Name, string(sec.Data["token"])); valid {
+			remaining := time.Until(expiry)
+			if remaining > ttl/3 && remaining <= ttl {
+				return ctrl.Result{RequeueAfter: remaining - ttl/3}, nil
+			}
+		}
 	}
-
-	if subtle.ConstantTimeCompare(existing.Data["token"], []byte(token)) == 1 {
-		return nil
+	expiry := time.Now().Add(ttl).Truncate(time.Second)
+	token, err := sandboxgateway.IssueSession(r.SessionHMACKey, string(sb.UID), sb.Namespace, sb.Name, expiry)
+	if err != nil {
+		return ctrl.Result{}, err
 	}
-	before := existing.DeepCopy()
-	desired(existing)
-	if err := controllerutil.SetControllerReference(sb, existing, r.Scheme); err != nil {
-		return err
+	sec.Type = corev1.SecretTypeOpaque
+	if sec.Data == nil {
+		sec.Data = make(map[string][]byte)
 	}
-	return r.Patch(ctx, existing, client.MergeFrom(before))
+	sec.Data["token"] = []byte(token)
+	if create {
+		err = r.Create(ctx, sec)
+	} else {
+		// The chart grants update. Keep the resource version read above so
+		// the API rejects concurrent writes or a replacement Secret.
+		err = r.Update(ctx, sec)
+	}
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{RequeueAfter: max(time.Second, time.Until(expiry)-ttl/3)}, nil
 }
 
 func (r *ImpSandboxReconciler) reconcileDelete(ctx context.Context, sb *sandboxv1alpha1.ImpSandbox) (ctrl.Result, error) {
@@ -385,6 +395,8 @@ func (r *ImpSandboxReconciler) ensureVM(ctx context.Context, sb *sandboxv1alpha1
 	desired := func(vm *impv1alpha1.ImpVM) {
 		vm.Labels = mergeLabels(vm.Labels, sandboxLabels(sb))
 		vm.Spec = impv1alpha1.ImpVMSpec{
+			// The scheduler owns placement. Admission rejects clearing a bound node.
+			NodeName:     vm.Spec.NodeName,
 			TemplateRef:  sb.Spec.TemplateRef,
 			ClassRef:     sb.Spec.ClassRef,
 			Image:        sb.Spec.Image,

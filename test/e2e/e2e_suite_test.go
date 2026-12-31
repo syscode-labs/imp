@@ -157,6 +157,10 @@ var _ = BeforeSuite(func() {
 		"--set", "gateway.image.repository="+gatewayImageRepo,
 		"--set", "gateway.image.tag="+gatewayImageTag,
 		"--wait", "--timeout", "5m")
+	if os.Getenv("IMP_E2E_GATEWAY_TLS") == "true" {
+		// Non-KVM Kind has a single unlabeled node and no node agent.
+		sandboxCmd.Args = append(sandboxCmd.Args, "--set", "gateway.nodeSelector=null", "--set", "gateway.sessionTTL=30s")
+	}
 	_, err = utils.RunWithTimeout(6*time.Minute, sandboxCmd)
 	Expect(err).NotTo(HaveOccurred(), "helm install imp-sandbox failed")
 

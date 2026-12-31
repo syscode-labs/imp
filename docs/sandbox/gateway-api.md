@@ -14,25 +14,14 @@ OpenSpec task B.1.1 is complete.
 
 ## Release Status
 
-The RPC implementation and its unit/integration coverage exist. The sandbox
-controller derives a distinct per-sandbox guest-control token from its cluster
-HMAC key and injects it into the backing VM; the gateway derives the same token
-only after authenticating the caller's sandbox scope. The gateway serves
-plaintext gRPC through a node `hostPort` by default and now supports an opt-in
-TLS mode: when `gateway.tls.enabled=true` the DaemonSet serves gRPC over TLS
-with a minimum of TLS 1.3 using `gateway.tls.certManager`-issued material
-(secret `gateway.tls.secretName` or `{{ fullname }}-gateway-tls`). When TLS
-values are unset, plaintext is preserved for compatibility and internal
-preview. Production endpoint discovery (which node-IP/host to dial for a
-backing `ImpVM`) remains unresolved and is not claimed by this slice.
+The chart requires TLS 1.3 for the gateway. The controller and gateway derive
+a separate guest credential bound to each sandbox. The caller authenticates
+with a VM-scoped bearer token. Keep the host port on a trusted network.
 
-Do not expose port `9600` outside a trusted cluster network. Do not build a
-production integration on this API. The release gate is:
-
-1. Protected endpoint discovery plus TLS or mTLS transport (TLS server-side
-   opt-in now exists; endpoint discovery and client trust/mTLS are still open).
-2. A chart-installed end-to-end gateway test.
-3. A published, versioned TypeScript SDK and executable quickstart.
+An internal Go client resolves placement. A supported release still requires
+execution against a chart-installed gateway and a real guest, plus a versioned
+TypeScript SDK with a tested quickstart. The guestless Kind smoke test covers
+transport, authorization and the handover between expiring credentials.
 
 ## Contract Source
 
@@ -48,50 +37,86 @@ surface today. Those are design proposals, not current behavior.
 ## Data Path
 
 ```
-client -> node-local gRPC gateway -> /run/imp/<namespace>-<vm>.vsock -> guest agent
+client -> node-local gRPC gateway -> /run/imp/sockets/<namespace>-<vm>.vsock -> guest agent
 ```
 
-The gateway runs only on nodes selected with `imp/enabled=true`. A request can
-reach only a guest on the same node as that gateway instance. Future SDKs will
-resolve the backing `ImpVM` node and select the corresponding gateway; callers
-must not guess or scan node endpoints. The current Helm `Certificate` is issued
-for in-cluster DNS `{{ fullname }}-gateway.<namespace>.svc` (and
-`.cluster.local`); node-IP SANs are not populated by default and client-side
-endpoint discovery is still the open gap — extra `ipAddresses`/`dnsNames` can
-be supplied via `gateway.tls.certManager` but do not by themselves solve
-placement-aware dialing.
+The gateway and runtime must agree on the socket directory. The chart
+mounts `gateway.socketDir` read-only. Match it to the runtime setting
+`FC_SOCK_DIR` if you override the default. The gateway negotiates a
+Firecracker connection to guest port 10000 before starting gRPC.
 
-## TLS (Opt-In Preview)
+The gateway must also be able to connect as its non-root user. In the
+[hosted KVM check](https://github.com/syscode-labs/imp/actions/runs/52823146222/job/163513727910)
+the VM booted but Linux denied access to the root-owned VSOCK socket.
+Waiting longer for guest startup cannot resolve a socket access denial.
+Do not grant access to the entire directory. It includes management sockets.
 
-The gateway binary accepts `--tls-cert-file` and `--tls-key-file`. When both
-are provided the server loads the keypair and enforces TLS 1.3 minimum
-(`tls.Config.MinVersion = TLS 1.3`); when absent it preserves plaintext. The
-chart exposes this as:
+The chart targets nodes labeled `imp/enabled=true` by default. The
+[internal client](../../internal/sandboxclient/client.go) reads a Ready
+sandbox and the VM named by `status.vmName`. It checks the VM and session
+Secret controller references against the sandbox UID, name and kind. A
+running VM must have matching desired and observed node names and report
+both `Ready=True` and `NodeHealthy=True`. The assigned Node must itself
+report `Ready=True` and must not report `NetworkUnavailable=True`. These
+checks apply when resolving the endpoint. Without an application probe,
+VM readiness alone cannot prove that the guest service is accepting calls.
+The client selects an InternalIP on that Node and uses the configured
+gateway DNS authority for the TLS handshake. It accepts no external address
+fallback.
 
-```yaml
-gateway:
-  tls:
-    enabled: true
-    secretName: "" # default {{ fullname }}-gateway-tls
-    certManager:
-      enabled: true
-      issuerRef: { group: cert-manager.io, kind: Issuer, name: "" } # chart self-signed
-      dnsNames: []  # override default svc DNS SANs if needed
-      ipAddresses: []
-```
+The returned connection is lazy. Set RPC deadlines. Close the connection and
+resolve again if placement changes. Do not replay an operation with unknown
+side effects automatically.
 
-Set `certManager.enabled=false` to bring your own `Secret` (keys `tls.crt` /
-`tls.key`) without creating a `Certificate`. The DaemonSet mounts the secret at
-`/etc/imp-sandbox-gateway/tls` and passes the flags automatically. Clients must
-present the same sandbox bearer metadata even over TLS; TLS does not replace
-per-sandbox HMAC auth and mTLS (client certificates) is not implemented in this
-slice.
+## Gateway trust and rotation
+
+An enabled chart gateway listens on port 9443 by default. Remove any stored
+`gateway.tls.enabled=false` setting before upgrading. Check port overrides,
+network policy and client trust. The standalone binary still supports
+plaintext for isolated development. The chart and client require TLS.
+
+The default issuer uses a dedicated cert-manager CA, independent of the
+webhook. Its serving certificate covers `{{ fullname }}-gateway.<namespace>.svc`
+and the corresponding `.cluster.local` name. The authority must match a DNS
+SAN. Set `gateway.tls.certManager.issuerRef` for an existing issuer or
+disable `gateway.tls.certManager.enabled` and provide a serving Secret via
+`gateway.tls.secretName`.
+
+Supply the client a trusted PEM bundle through operator-controlled
+configuration. For a chart-generated CA, distribute only the public CA
+certificate. Keep the CA and serving key Secrets private. When rotating a
+CA, distribute both trust anchors first, renew the serving certificate,
+roll the gateway pods and verify fresh connections before retiring the old
+anchor. The server loads its key pair at startup. A renewed serving Secret
+also requires a rolling restart. Monitor both expiry dates.
 
 ## Authentication And Authorization
 
 Each sandbox controller mints a session token into the Secret named by
 `ImpSandbox.status.sessionSecretRef`, in the sandbox's namespace. Kubernetes
-RBAC controls who may read that Secret.
+RBAC controls who may read that Secret. Treat the bearer as opaque.
+The controller signs sandbox UID, namespace, VM name, audience and expiry.
+The gateway checks the signature, scope and deadline at the start of every
+RPC. It verifies the bearer again before and after opening a guest session.
+Expiration blocks a pending request. An operation already sent to the
+guest can finish.
+
+The default lifetime is 15 minutes. Set `gateway.sessionTTL` between `30s`
+and `15m`. The controller renews after two thirds of the lifetime. With the
+default settings a replacement is available after 10 minutes and the
+previous bearer works until minute 15. Synchronize clocks on controller and
+gateway nodes. Changing the configured lifetime affects newly issued tokens.
+
+The internal client reads the Secret when constructing a connection. On
+`Unauthenticated`, close it and resolve again to fetch the current bearer.
+Do not automatically replay a command or a write. Deleting the Secret or
+sandbox does not immediately revoke a copied credential. Rotating the
+shared signing key affects all sandboxes and their guest credentials.
+
+For upgrades, roll the controller and gateway together. Earlier releases
+use a non-expiring token format that the updated gateway rejects. Clients
+must reload the renewed Secret. Sessions may be unavailable while the
+components use different formats.
 
 Every gateway request requires exactly one value for each gRPC metadata key:
 
@@ -102,8 +127,7 @@ Every gateway request requires exactly one value for each gRPC metadata key:
 | `imp-sandbox-namespace` | sandbox namespace |
 | `imp-sandbox-vm-name` | backing VM name |
 
-The token is an HMAC bound to all three identity fields: sandbox UID,
-namespace, and VM name. The gateway compares the authenticated scope with the
+The gateway compares the authenticated scope with the
 request's `VMRef` before opening a VSOCK connection. A valid token for one
 sandbox cannot access a different sandbox, including one scheduled on the same
 node.
@@ -142,35 +166,42 @@ incremental output latency until the streaming implementation is released.
 | Concern | Current behavior |
 | --- | --- |
 | File read/write payload | 1 MiB maximum in the guest agent. Oversize operations return `ResourceExhausted`. |
-| Exec timeout | `timeout_seconds` is capped at 60 seconds; zero or out-of-range values use the 60-second cap. |
+| Guest setup | After checking identity and VM, each gateway waits up to 5 seconds for transport readiness and a guest session. An earlier caller deadline takes precedence. The connection wait also ends at bearer expiry. |
+| Waiting requests | Up to 32 concurrent requests and 8 MiB total encoded protobuf size per gateway during setup. These limits exclude active operations and gRPC transport buffers. |
+| Exec timeout | `timeout_seconds` includes guest setup and is capped at 60 seconds. Zero or out-of-range values use the 60-second cap. |
 | File transfer | No chunked transfer or upload/download resumability. |
-| Paths | The guest agent enforces file-operation behavior. Callers must not rely on host-path access; the gateway mounts the host socket directory read-only only. |
+| Paths | The guest agent enforces file-operation behavior. The gateway mounts the host socket directory read-only. |
 
 ## Errors And Retries
 
-The gateway returns standard gRPC status codes. Follow the gRPC status-code
-guidance: retry only transient failures and never automatically retry a
-non-idempotent write or command without an application-level idempotency plan.
+The gateway retries a VSOCK handshake while a guest boots. If the bearer
+expires before HTTP/2 is ready, the gateway frees the waiting capacity
+and returns `Unauthenticated`. If the guest returns a session ID after
+expiry, the gateway attempts to close it and skips the operation.
+A wait cannot start a suspended VM. The gateway never retries a command
+or file operation after dispatch.
+Check whether a write or command ran before deciding to retry.
 
 | Code | Meaning | Caller action |
 | --- | --- | --- |
-| `Unauthenticated` | Missing or invalid scoped bearer metadata. | Refresh credentials and verify all metadata values. |
+| `Unauthenticated` | Missing, invalid or expired bearer metadata. | Refresh credentials and verify all metadata values. |
 | `PermissionDenied` | `VMRef` does not match the authenticated sandbox scope. | Do not retry; correct the target sandbox. |
 | `InvalidArgument` | Missing VM identity, command, or other malformed request data. | Correct the request. |
-| `Unavailable` | The guest socket is absent from the selected node. | Re-resolve placement, then retry with bounded backoff. |
-| `FailedPrecondition` | The guest control session cannot be opened or gateway guest credential is absent. | Fix deployment/session state before retrying. |
-| `ResourceExhausted` | File payload exceeds the 1 MiB limit. | Split data outside the current API, or use a supported transfer mechanism when released. |
-| `DeadlineExceeded` | The caller or execution deadline expired. | Determine whether the operation may have completed before retrying. |
+| `Unavailable` | The socket is missing or guest transport is unavailable. | Re-resolve placement. Retry only safe operations with bounded backoff. |
+| `FailedPrecondition` | The gateway lacks socket access or the guest rejected session setup. | Check the gateway identity, socket access and guest configuration before retrying. |
+| `ResourceExhausted` | The gateway wait limit or 1 MiB guest file limit was reached. | Back off on overload. Check file size before retrying. |
+| `DeadlineExceeded` | The caller, setup or execution deadline expired. | Determine whether the operation may have completed before retrying. |
 
 Reference: [gRPC status codes](https://grpc.io/docs/guides/status-codes/).
 
 ## Kubernetes Prerequisites
 
-Before a future SDK can operate a sandbox, it will need read access to:
+The internal client needs individual Kubernetes GET permissions for these objects.
 
 1. The target `ImpSandbox`, to read its UID and `status.sessionSecretRef`.
 2. The referenced Secret's `data.token` in the same namespace.
 3. The backing `ImpVM`, to resolve its node placement.
+4. The assigned Node, a cluster-scoped resource, to read its InternalIP.
 
 Grant these permissions narrowly by namespace and resource name where your RBAC
 model permits it. A client must never receive cluster-wide Secret list access
@@ -186,9 +217,7 @@ not available in this preview:
 - Public ingress, browser access, REST, JSON, or Connect RPC.
 - Background process handles or reattachment.
 - Chunked files larger than 1 MiB.
-- Production endpoint discovery and node-IP dialing (TLS server opt-in now
-  exists via `gateway.tls.*` with TLS 1.3 minimum; client trust wiring and
-  placement-aware discovery remain open, and mTLS is not implemented).
+- Automatic trust distribution, key reload or mutual TLS.
 
 When the SDK is released, this page will define its supported version range,
 deprecation policy, migration notes, and runnable examples.

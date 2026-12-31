@@ -3,6 +3,8 @@ package sandboxgateway
 import (
 	"context"
 
+	"google.golang.org/protobuf/proto"
+
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -26,19 +28,18 @@ func (s *Server) requireVM(ctx context.Context, vm *gwpb.VMRef) (string, error) 
 }
 
 // withSession runs fn with a freshly opened guest session for socket.
-func (s *Server) withSession(ctx context.Context, socket string, fn func(ctx context.Context, c sandboxpb.SandboxControlClient, sessionID string) error) error {
-	guestToken, err := s.guestToken(ctx)
+func (s *Server) withSession(ctx context.Context, socket string, req proto.Message, fn func(context.Context, sandboxpb.SandboxControlClient, string) error) error {
+	conn, session, err := s.connectGuest(ctx, socket, req)
 	if err != nil {
 		return err
 	}
-	return withGuestConn(socket, func(ctx context.Context, c sandboxpb.SandboxControlClient) error {
-		session, err := openGuestSession(ctx, c, guestToken)
-		if err != nil {
-			return err
-		}
-		defer closeGuestSession(ctx, c, session)
-		return fn(ctx, c, session)
-	})
+	defer func() { _ = conn.Close() }()
+	c := sandboxpb.NewSandboxControlClient(conn)
+	defer closeGuestSession(ctx, c, session)
+	if err = ctx.Err(); err != nil {
+		return guestSetupError(err)
+	}
+	return fn(ctx, c, session)
 }
 
 func (s *Server) ReadFile(ctx context.Context, req *gwpb.ReadFileRequest) (*gwpb.ReadFileResponse, error) {
@@ -47,7 +48,7 @@ func (s *Server) ReadFile(ctx context.Context, req *gwpb.ReadFileRequest) (*gwpb
 		return nil, err
 	}
 	var resp *gwpb.ReadFileResponse
-	err = s.withSession(ctx, socket, func(ctx context.Context, c sandboxpb.SandboxControlClient, session string) error {
+	err = s.withSession(ctx, socket, req, func(ctx context.Context, c sandboxpb.SandboxControlClient, session string) error {
 		r, err := c.ReadFile(ctx, &sandboxpb.ReadFileRequest{SessionId: session, Path: req.GetPath()})
 		if err != nil {
 			return err
@@ -64,7 +65,7 @@ func (s *Server) WriteFile(ctx context.Context, req *gwpb.WriteFileRequest) (*gw
 		return nil, err
 	}
 	var resp *gwpb.WriteFileResponse
-	err = s.withSession(ctx, socket, func(ctx context.Context, c sandboxpb.SandboxControlClient, session string) error {
+	err = s.withSession(ctx, socket, req, func(ctx context.Context, c sandboxpb.SandboxControlClient, session string) error {
 		w, err := c.WriteFile(ctx, &sandboxpb.WriteFileRequest{
 			SessionId: session,
 			Path:      req.GetPath(),
@@ -87,7 +88,7 @@ func (s *Server) ListDir(ctx context.Context, req *gwpb.ListDirRequest) (*gwpb.L
 		return nil, err
 	}
 	var resp *gwpb.ListDirResponse
-	err = s.withSession(ctx, socket, func(ctx context.Context, c sandboxpb.SandboxControlClient, session string) error {
+	err = s.withSession(ctx, socket, req, func(ctx context.Context, c sandboxpb.SandboxControlClient, session string) error {
 		l, err := c.ListDir(ctx, &sandboxpb.ListDirRequest{SessionId: session, Path: req.GetPath()})
 		if err != nil {
 			return err
@@ -113,7 +114,7 @@ func (s *Server) Stat(ctx context.Context, req *gwpb.StatRequest) (*gwpb.StatRes
 		return nil, err
 	}
 	var resp *gwpb.StatResponse
-	err = s.withSession(ctx, socket, func(ctx context.Context, c sandboxpb.SandboxControlClient, session string) error {
+	err = s.withSession(ctx, socket, req, func(ctx context.Context, c sandboxpb.SandboxControlClient, session string) error {
 		st, err := c.Stat(ctx, &sandboxpb.StatRequest{SessionId: session, Path: req.GetPath()})
 		if err != nil {
 			return err
@@ -134,7 +135,7 @@ func (s *Server) Remove(ctx context.Context, req *gwpb.RemoveRequest) (*gwpb.Rem
 	if err != nil {
 		return nil, err
 	}
-	err = s.withSession(ctx, socket, func(ctx context.Context, c sandboxpb.SandboxControlClient, session string) error {
+	err = s.withSession(ctx, socket, req, func(ctx context.Context, c sandboxpb.SandboxControlClient, session string) error {
 		_, err := c.Remove(ctx, &sandboxpb.RemoveRequest{
 			SessionId: session,
 			Path:      req.GetPath(),

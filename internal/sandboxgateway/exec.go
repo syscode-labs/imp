@@ -23,24 +23,15 @@ func (s *Server) Exec(req *gwpb.ExecRequest, stream gwpb.SandboxGateway_ExecServ
 	if len(req.GetCommand()) == 0 {
 		return status.Error(codes.InvalidArgument, "command is required")
 	}
-	guestToken, err := s.guestToken(stream.Context())
-	if err != nil {
-		return err
-	}
 	timeout := time.Duration(req.GetTimeoutSeconds()) * time.Second
 	if timeout <= 0 || timeout > execTimeout {
 		timeout = execTimeout
 	}
 
 	var execResp *sandboxpb.ExecResponse
-	err = withGuestConn(socket, func(ctx context.Context, c sandboxpb.SandboxControlClient) error {
-		gCtx, cancel := context.WithTimeout(ctx, timeout)
-		defer cancel()
-		session, err := openGuestSession(gCtx, c, guestToken)
-		if err != nil {
-			return err
-		}
-		defer closeGuestSession(gCtx, c, session)
+	ctx, cancel := context.WithTimeout(stream.Context(), timeout)
+	defer cancel()
+	err = s.withSession(ctx, socket, req, func(gCtx context.Context, c sandboxpb.SandboxControlClient, session string) error {
 		execResp, err = c.Exec(gCtx, &sandboxpb.ExecRequest{
 			SessionId:      session,
 			Command:        req.GetCommand(),

@@ -26,6 +26,7 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
+	"time"
 
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 
@@ -95,11 +96,13 @@ func main() {
 	var enableWebhooks bool
 	var probeAddr string
 	var sessionHMACKeyFile string
+	var sessionTTL time.Duration
 
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8090", "The address the metrics endpoint binds to.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8091", "The address the probe endpoint binds to.")
 	flag.BoolVar(&enableLeaderElection, "leader-elect", true, "Enable leader election for controller manager.")
 	flag.BoolVar(&enableWebhooks, "enable-webhooks", true, "Enable admission webhooks.")
+	flag.DurationVar(&sessionTTL, "session-ttl", sandboxcontroller.DefaultSessionTTL, "Gateway bearer lifetime (30s to 15m).")
 	flag.StringVar(&sessionHMACKeyFile, "session-hmac-key-file", "", "File containing the cluster HMAC key used to mint sandbox session tokens. Empty disables session-secret minting.")
 
 	opts := zap.Options{Development: true}
@@ -127,6 +130,10 @@ func main() {
 	// provisioned (mounted from the gateway-hmac Secret by the chart).
 	var sessionKey []byte
 	if sessionHMACKeyFile != "" {
+		if sessionTTL < 30*time.Second || sessionTTL > sandboxcontroller.DefaultSessionTTL {
+			setupLog.Error(errors.New("expected 30s to 15m"), "invalid session TTL")
+			os.Exit(1)
+		}
 		key, err := os.ReadFile(filepath.Clean(sessionHMACKeyFile))
 		if err != nil {
 			setupLog.Error(err, "unable to read session hmac key", "file", sessionHMACKeyFile)
@@ -145,6 +152,7 @@ func main() {
 		Recorder:       mgr.GetEventRecorderFor("impsandbox-controller"), //nolint:staticcheck
 		CNIStore:       cniStore,
 		SessionHMACKey: sessionKey,
+		SessionTTL:     sessionTTL,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "ImpSandbox")
 		os.Exit(1)

@@ -1,4 +1,47 @@
 {{- if and .Values.gateway.enabled .Values.gateway.tls.enabled .Values.gateway.tls.certManager.enabled }}
+{{- if not .Values.gateway.tls.certManager.issuerRef.name }}
+{{- $name := include "impsandbox.fullname" . }}
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ $name }}-gateway-bootstrap
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "impsandbox.labels" . | nindent 4 }}
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $name }}-gateway-ca
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "impsandbox.labels" . | nindent 4 }}
+spec:
+  isCA: true
+  commonName: {{ $name }}-gateway-ca
+  secretName: {{ $name }}-gateway-ca
+  duration: 87600h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  issuerRef:
+    name: {{ $name }}-gateway-bootstrap
+    kind: Issuer
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ $name }}-gateway-ca
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "impsandbox.labels" . | nindent 4 }}
+spec:
+  ca:
+    secretName: {{ $name }}-gateway-ca
+---
+{{- end }}
 apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:
@@ -28,7 +71,7 @@ spec:
     {{- if .Values.gateway.tls.certManager.issuerRef.name }}
     {{- toYaml .Values.gateway.tls.certManager.issuerRef | nindent 4 }}
     {{- else }}
-    name: {{ include "impsandbox.fullname" . }}-selfsigned
+    name: {{ include "impsandbox.fullname" . }}-gateway-ca
     kind: Issuer
     group: cert-manager.io
     {{- end }}
