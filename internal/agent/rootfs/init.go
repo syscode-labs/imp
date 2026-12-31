@@ -2,9 +2,9 @@
 package rootfs
 
 import (
+	"crypto/rand"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 
 	v1 "github.com/google/go-containerregistry/pkg/v1"
@@ -34,12 +34,31 @@ func writeInit(img v1.Image, dir string) error {
 
 	script := "#!/bin/sh\n[ -f /.imp/env ] && . /.imp/env\nexec " + strings.Join(quoted, " ") + " \"$@\"\n"
 
-	initPath := filepath.Join(dir, "sbin", "init")
-	if err := os.MkdirAll(filepath.Dir(initPath), 0o755); err != nil { //nolint:gosec // G301: sbin directory must be world-traversable in the VM rootfs
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return fmt.Errorf("open guest root: %w", err)
+	}
+	defer func() { _ = root.Close() }()
+	if err := root.MkdirAll("sbin", 0o755); err != nil {
 		return fmt.Errorf("mkdir sbin: %w", err)
 	}
-	if err := os.WriteFile(initPath, []byte(script), 0o755); err != nil { //nolint:gosec // G306: init script must be executable
+
+	// Image init entries can link to a shared program such as BusyBox.
+	// Install a new file in the guest tree without writing through that link.
+	name := ".imp-init-" + rand.Text()
+	f, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o755)
+	if err != nil {
+		return fmt.Errorf("create init: %w", err)
+	}
+	if _, err := f.WriteString(script); err != nil {
+		_ = f.Close()
 		return fmt.Errorf("write init: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close init: %w", err)
+	}
+	if err := root.Rename(name, "sbin/init"); err != nil {
+		return fmt.Errorf("install init: %w", err)
 	}
 	return nil
 }

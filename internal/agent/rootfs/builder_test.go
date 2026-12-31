@@ -18,6 +18,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/empty"
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/tarball"
+	"github.com/stretchr/testify/require"
 )
 
 // startRegistry starts an in-memory OCI registry and returns the server + address prefix.
@@ -440,6 +441,46 @@ func TestWriteInit(t *testing.T) {
 					t.Errorf("init script = %q, want to contain %q", content, tc.wantScript)
 				}
 			}
+		})
+	}
+}
+
+func TestWriteInitPreservesLinkedProgram(t *testing.T) {
+	for _, kind := range []string{"symlink", "hardlink"} {
+		t.Run(kind, func(t *testing.T) {
+			dir := t.TempDir()
+			sbin := filepath.Join(dir, "sbin")
+			if kind == "symlink" {
+				// Some images also link sbin to usr/sbin.
+				require.NoError(t, os.MkdirAll(filepath.Join(dir, "usr", "sbin"), 0o755))
+				require.NoError(t, os.Symlink("usr/sbin", sbin))
+			} else {
+				require.NoError(t, os.Mkdir(sbin, 0o755))
+			}
+			program := filepath.Join(sbin, "dispatcher")
+			require.NoError(t, os.WriteFile(program, []byte("original program"), 0o600))
+			initPath := filepath.Join(sbin, "init")
+			if kind == "symlink" {
+				require.NoError(t, os.Symlink("dispatcher", initPath))
+			} else {
+				require.NoError(t, os.Link(program, initPath))
+			}
+			stat := func(path string) os.FileInfo {
+				info, err := os.Stat(path)
+				require.NoError(t, err)
+				return info
+			}
+			require.NoError(t, writeInit(makeImage(t, nil, nil), dir))
+			require.True(t, os.SameFile(stat(initPath), stat(program)), "no command must preserve the original init")
+
+			require.NoError(t, writeInit(makeImage(t, []string{"/bin/app"}, nil), dir))
+			data, err := os.ReadFile(program)
+			require.NoError(t, err)
+			require.Equal(t, "original program", string(data))
+			info, err := os.Lstat(initPath)
+			require.NoError(t, err)
+			require.True(t, info.Mode().IsRegular())
+			require.NotZero(t, info.Mode()&0o111)
 		})
 	}
 }
