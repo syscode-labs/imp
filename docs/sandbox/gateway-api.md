@@ -97,7 +97,9 @@ Each sandbox controller mints a session token into the Secret named by
 RBAC controls who may read that Secret. Treat the bearer as opaque.
 The controller signs sandbox UID, namespace, VM name, audience and expiry.
 The gateway checks the signature, scope and deadline at the start of every
-RPC. Expiration does not cancel an RPC already in progress.
+RPC. It verifies the bearer again before and after opening a guest session.
+Expiration blocks a pending request. An operation already sent to the
+guest can finish.
 
 The default lifetime is 15 minutes. Set `gateway.sessionTTL` between `30s`
 and `15m`. The controller renews after two thirds of the lifetime. With the
@@ -164,7 +166,7 @@ incremental output latency until the streaming implementation is released.
 | Concern | Current behavior |
 | --- | --- |
 | File read/write payload | 1 MiB maximum in the guest agent. Oversize operations return `ResourceExhausted`. |
-| Guest setup | After checking identity and VM, each gateway waits up to 5 seconds for transport readiness and a guest session. An earlier caller deadline takes precedence. |
+| Guest setup | After checking identity and VM, each gateway waits up to 5 seconds for transport readiness and a guest session. An earlier caller deadline takes precedence. The connection wait also ends at bearer expiry. |
 | Waiting requests | Up to 32 concurrent requests and 8 MiB total encoded protobuf size per gateway during setup. These limits exclude active operations and gRPC transport buffers. |
 | Exec timeout | `timeout_seconds` includes guest setup and is capped at 60 seconds. Zero or out-of-range values use the 60-second cap. |
 | File transfer | No chunked transfer or upload/download resumability. |
@@ -172,9 +174,12 @@ incremental output latency until the streaming implementation is released.
 
 ## Errors And Retries
 
-The gateway waits for HTTP/2 readiness when a booting guest closes the
-VSOCK handshake. It rechecks the bearer before opening a guest session.
-It does not start a suspended VM or replay a command or file operation.
+The gateway retries a VSOCK handshake while a guest boots. If the bearer
+expires before HTTP/2 is ready, the gateway frees the waiting capacity
+and returns `Unauthenticated`. If the guest returns a session ID after
+expiry, the gateway attempts to close it and skips the operation.
+A wait cannot start a suspended VM. The gateway never retries a command
+or file operation after dispatch.
 Check whether a write or command ran before deciding to retry.
 
 | Code | Meaning | Caller action |
@@ -185,7 +190,7 @@ Check whether a write or command ran before deciding to retry.
 | `Unavailable` | The socket is missing or guest transport is unavailable. | Re-resolve placement. Retry only safe operations with bounded backoff. |
 | `FailedPrecondition` | The gateway lacks socket access or the guest rejected session setup. | Check the gateway identity, socket access and guest configuration before retrying. |
 | `ResourceExhausted` | The gateway wait limit or 1 MiB guest file limit was reached. | Back off on overload. Check file size before retrying. |
-| `DeadlineExceeded` | The caller or execution deadline expired. | Determine whether the operation may have completed before retrying. |
+| `DeadlineExceeded` | The caller, setup or execution deadline expired. | Determine whether the operation may have completed before retrying. |
 
 Reference: [gRPC status codes](https://grpc.io/docs/guides/status-codes/).
 
