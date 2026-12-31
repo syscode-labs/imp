@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -20,6 +21,44 @@ import (
 	impdevv1alpha1 "github.com/syscode-labs/imp/api/v1alpha1"
 	"github.com/syscode-labs/imp/internal/runtimeapi"
 )
+
+func TestRuntimeWakeSourcePacing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		start := time.Now()
+		call := 0
+		next := runtimeWakeSource(func(_ context.Context, ack uint64) (runtimeapi.WakeHitsReply, error) {
+			elapsed := time.Since(start)
+			call++
+			switch call {
+			case 1:
+				time.Sleep(time.Second) // idle long poll
+			case 2:
+				if elapsed != time.Second || ack != 0 {
+					t.Errorf("after idle poll: elapsed=%v ack=%d", elapsed, ack)
+				}
+				return runtimeapi.WakeHitsReply{Sequence: 7, IPs: []string{"192.0.2.1"}}, nil
+			case 3:
+				if elapsed != 1100*time.Millisecond || ack != 7 {
+					t.Errorf("after blocked handoff: elapsed=%v ack=%d", elapsed, ack)
+				}
+				// A legacy runtime can return an empty batch immediately.
+			case 4:
+				if elapsed != 1150*time.Millisecond || ack != 0 {
+					t.Errorf("after immediate reply: elapsed=%v ack=%d", elapsed, ack)
+				}
+				cancel()
+			default:
+				t.Fatal("read after cancellation")
+			}
+			return runtimeapi.WakeHitsReply{}, nil
+		})
+		if err := next.Run(ctx, func(string) { time.Sleep(100 * time.Millisecond) }, nil); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
 
 func TestScaleToZeroRuntimeWakeSourceWakesOnRuntimeObservedFrame(t *testing.T) {
 	t.Parallel()

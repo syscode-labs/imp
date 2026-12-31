@@ -193,18 +193,17 @@ func NewLinuxScaleToZero(bufSize int, interval time.Duration) *ScaleToZero {
 func NewLinuxScaleToZeroWithRuntime(client *runtimeapi.Client, bufSize int, interval time.Duration) *ScaleToZero {
 	return newScaleToZero(func(iface string) (uint64, error) {
 		return client.LinkStats(context.Background(), iface)
-	}, runtimeWakeSource{client: client}, interval, bufSize)
+	}, runtimeWakeSource(client.NextWakeHits), interval, bufSize)
 }
 
-// The runtime holds one request open until traffic arrives or the idle wait
-// expires. A short delay batches busy hosts and prevents spinning against old
-// runtimes that return empty results immediately.
-type runtimeWakeSource struct{ client *runtimeapi.Client }
+// The runtime holds one request open until traffic arrives or the idle wait expires.
+type runtimeWakeSource func(context.Context, uint64) (runtimeapi.WakeHitsReply, error)
 
-func (r runtimeWakeSource) Run(ctx context.Context, onDstIP func(string), onNeighbor func(network.NeighborRequest)) error {
+func (next runtimeWakeSource) Run(ctx context.Context, onDstIP func(string), onNeighbor func(network.NeighborRequest)) error {
 	var ack uint64
-	for {
-		batch, err := r.client.NextWakeHits(ctx, ack)
+	for ctx.Err() == nil {
+		start := time.Now()
+		batch, err := next(ctx, ack)
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -220,10 +219,15 @@ func (r runtimeWakeSource) Run(ctx context.Context, onDstIP func(string), onNeig
 		// The callbacks may block on the bounded wake queue. Only acknowledge
 		// after every hit was handed off, never when the RPC first returns.
 		ack = batch.Sequence
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-time.After(50 * time.Millisecond):
+		// Limit socket opens on busy hosts and fast-returning legacy runtimes.
+		// Time spent in the RPC or blocked on the queue already counts.
+		if remaining := 50*time.Millisecond - time.Since(start); remaining > 0 {
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(remaining):
+			}
 		}
 	}
+	return nil
 }
