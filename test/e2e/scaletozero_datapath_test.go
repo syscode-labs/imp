@@ -154,7 +154,10 @@ spec:
   idleTimeout: 15s
 `, targetName, className, networkName)
 		if checkHTTP {
-			targetManifest = strings.Replace(targetManifest, "desiredState: ScaleToZero", "desiredState: Running", 1)
+			setWakeLabel(true)
+			DeferCleanup(func() { setWakeLabel(false) })
+			targetManifest = strings.Replace(targetManifest, "desiredState: ScaleToZero",
+				"desiredState: Running\n  nodeSelector:\n    "+wakeLabel+": \"\"", 1)
 		}
 		Eventually(func(g Gomega) {
 			applyTarget := exec.Command("kubectl", "apply", "-f", "-")

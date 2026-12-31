@@ -77,7 +77,7 @@ func verifyNeighborWake(target, ip, warm, senderManifest string, restartAgent fu
 	}
 	markSender(warm)
 	code, out, err := execInVM(target, "/bin/sh", "-ec", `mkdir -p /run/imp-wake
-for name in ready warm cold burst-a burst-b limited; do
+for name in ready warm cold burst-a burst-b limited selector; do
   cat /proc/sys/kernel/random/boot_id > "/run/imp-wake/$name"
 done
 cat > /run/imp-wake/nginx.conf <<'CONF'
@@ -207,22 +207,32 @@ CONF
 	}
 	GinkgoWriter.Println("Reconnected callers reached original boot, one application log entry per route")
 
-	phase("Suspended")
-	By("holding a fourth wake while both running callers occupy all available slots")
-	limitedWake(target, warm, boot, request)
-	phase("Running")
-	Expect(readBoot(target)).To(Equal(boot))
-	code, out, err = execInVM(target, "/bin/cat", "/run/imp-wake/access")
-	Expect(err).NotTo(HaveOccurred())
-	Expect(code).To(BeZero(), out)
-	hits := 0
-	for _, route := range strings.Fields(out) {
-		if route == "/limited" {
-			hits++
+	verifyQueued := func(route string, release func()) {
+		queuedWake(target, warm, boot, route, request, release)
+		phase("Running")
+		Expect(readBoot(target)).To(Equal(boot))
+		code, out, err := execInVM(target, "/bin/cat", "/run/imp-wake/access")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(code).To(BeZero(), out)
+		hits := 0
+		for _, line := range strings.Fields(out) {
+			if line == "/"+route {
+				hits++
+			}
 		}
+		Expect(hits).To(Equal(1), route)
+		GinkgoWriter.Printf("%s matched original boot marker, application request count=1\n", route)
 	}
-	Expect(hits).To(Equal(1))
-	GinkgoWriter.Println("Capacity released, original guest served the queued route once")
+
+	phase("Suspended")
+	By("holding a wake while both running callers occupy all available slots")
+	setWakeLimit(2)
+	verifyQueued("limited", func() { setWakeLimit(3) })
+
+	phase("Suspended")
+	By("holding a wake with a free slot until the original node regains its required label")
+	setWakeLabel(false)
+	verifyQueued("selector", func() { setWakeLabel(true) })
 
 	By("distinguishing a single ICMP echo from the wake it triggers")
 	count := func(vm, field string) uint64 {
@@ -289,13 +299,27 @@ spec:
 	})
 }
 
-func limitedWake(target, warm, boot string, request func(string, string) (int32, string, error)) {
-	setLimit := func(patch string) {
-		_, err := utils.Run(exec.Command("kubectl", "--context", "kind-imp-e2e", "patch",
-			"clusterimpnodeprofile", "imp-e2e-control-plane", "--type=merge", "-p", patch))
-		Expect(err).NotTo(HaveOccurred())
+// Only the manual wake review uses this label on its disposable Kind node.
+const wakeLabel = "e2e.imp.dev/wake"
+
+func setWakeLabel(present bool) {
+	assignment := wakeLabel + "-"
+	if present {
+		assignment = wakeLabel + "="
 	}
-	setLimit(`{"spec":{"maxImpVMs":2}}`)
+	_, err := utils.Run(exec.Command("kubectl", "--context", "kind-imp-e2e", "label",
+		"node", "imp-e2e-control-plane", assignment))
+	Expect(err).NotTo(HaveOccurred())
+}
+
+func setWakeLimit(slots int) {
+	_, err := utils.Run(exec.Command("kubectl", "--context", "kind-imp-e2e", "patch",
+		"clusterimpnodeprofile", "imp-e2e-control-plane", "--type=merge", "-p",
+		fmt.Sprintf(`{"spec":{"maxImpVMs":%d}}`, slots)))
+	Expect(err).NotTo(HaveOccurred())
+}
+
+func queuedWake(target, warm, boot, route string, request func(string, string) (int32, string, error), release func()) {
 	type result struct {
 		code int32
 		out  string
@@ -304,7 +328,7 @@ func limitedWake(target, warm, boot string, request func(string, string) (int32,
 	start := time.Now()
 	response := make(chan result, 1)
 	go func() {
-		code, out, err := request(warm, "limited")
+		code, out, err := request(warm, route)
 		response <- result{code, out, err}
 	}()
 	queued := func(g Gomega) {
@@ -316,15 +340,16 @@ func limitedWake(target, warm, boot string, request func(string, string) (int32,
 	}
 	Eventually(queued, "5s", "200ms").Should(Succeed())
 	firstObserved := time.Since(start)
+	// Observe a full two-second admission retry before lifting either constraint.
 	Consistently(queued, "2300ms", "250ms").Should(Succeed())
-	GinkgoWriter.Println("Capacity full, wake stayed suspended with a pending request and no reported PID")
-	setLimit(`{"spec":{"maxImpVMs":3}}`)
+	GinkgoWriter.Printf("%s stayed suspended with a pending request and no reported PID\n", route)
+	release()
 	reopened := time.Since(start)
 	var reply result
 	Eventually(response, "20s").Should(Receive(&reply))
 	elapsed := time.Since(start)
-	GinkgoWriter.Printf("Client observations since request launch: queue=%s slotUpdateAck=%s response=%s\n", firstObserved, reopened, elapsed)
-	GinkgoWriter.Printf("Limited wake HTTP exit=%d transportOK=%t markerOK=%t elapsed=%s\n", reply.code, reply.err == nil, strings.TrimSpace(reply.out) == boot, elapsed)
+	GinkgoWriter.Printf("%s observations since request launch: queue=%s updateAck=%s response=%s\n", route, firstObserved, reopened, elapsed)
+	GinkgoWriter.Printf("%s wake HTTP exit=%d transportOK=%t markerOK=%t elapsed=%s\n", route, reply.code, reply.err == nil, strings.TrimSpace(reply.out) == boot, elapsed)
 	Expect(reply.err).NotTo(HaveOccurred())
 	Expect(reply.code).To(BeZero(), reply.out)
 	Expect(strings.TrimSpace(reply.out)).To(Equal(boot))

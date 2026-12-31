@@ -31,7 +31,7 @@ jobs:
           lease=d7bb9a97085ff1dae453caf77f532dcd32ff5a84
           disk=48acf727572790bfb514eab41e7aebf04644f927
           resume=efb69ffa82963a4b4ea4aaef18c7b9fdeac16dd6
-          capacity=ca4ecda4d8288ade93b96fefe7442c8ae455e1d7
+          capacity=e46a813a03470ff6e7596faf6600bc8c99110a63
           git fetch --no-tags --depth=1 origin "$base" "$wake" "$lease" "$disk" "$resume" "$capacity"
           git diff --binary "$base" "$wake" -- internal/agent internal/noderuntime internal/runtimeapi | git apply --whitespace=error -
           git diff --binary "$base" "$lease" -- internal/agent | git apply --whitespace=error -
