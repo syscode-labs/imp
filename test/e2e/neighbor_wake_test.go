@@ -3,9 +3,13 @@
 package e2e
 
 import (
+	"fmt"
 	"net/netip"
 	"os/exec"
+	"slices"
+	"strconv"
 	"strings"
+	"testing"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -87,8 +91,7 @@ CONF
 	_, err = utils.Run(exec.Command("kubectl", "patch", "impvm", target, "-n", "default", "--type=merge", "-p", `{"spec":{"desiredState":"ScaleToZero"}}`))
 	Expect(err).NotTo(HaveOccurred())
 
-	attempt := func(sender, path string, expectCached bool) {
-		By("checking the " + path + " sender's neighbor table before its only application request")
+	checkNeighbor := func(sender string, expectCached bool) {
 		code, out, err := execInVM(sender, "/bin/cat", "/proc/net/arp")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(code).To(BeZero(), out)
@@ -104,10 +107,14 @@ CONF
 		current, observed := vmPhaseAndIP(NewWithT(GinkgoT()), target)
 		Expect(current).To(Equal("Suspended"))
 		Expect(observed).To(Equal(ip))
+	}
+	attempt := func(sender, path string, expectCached bool) {
+		By("checking the " + path + " sender's neighbor table before its only application request")
+		checkNeighbor(sender, expectCached)
 		start := time.Now()
-		code, out, err = request(sender, path)
+		code, out, err := request(sender, path)
 		elapsed := time.Since(start)
-		GinkgoWriter.Printf("%s cached=%t first HTTP result exit=%d transportOK=%t markerOK=%t elapsed=%s\n", path, cached, code, err == nil, strings.TrimSpace(out) == boot, elapsed)
+		GinkgoWriter.Printf("%s cached=%t first HTTP result exit=%d transportOK=%t markerOK=%t elapsed=%s\n", path, expectCached, code, err == nil, strings.TrimSpace(out) == boot, elapsed)
 		// Check the outcome of the one attempt separately from eventual VM state.
 		// Never retry the application request, even if the original response was lost.
 		phase("Running")
@@ -200,6 +207,47 @@ CONF
 	}
 	Expect(hits).To(Equal(1))
 	GinkgoWriter.Println("Capacity released, original guest served the queued route once")
+
+	By("distinguishing a single ICMP echo from the wake it triggers")
+	count := func(vm, field string) uint64 {
+		code, out, err := execInVM(vm, "/bin/cat", "/proc/net/snmp")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(code).To(BeZero(), out)
+		n, err := icmpEchoCount(out, field)
+		Expect(err).NotTo(HaveOccurred())
+		return n
+	}
+	// Guest exec uses VSOCK. Counter reads do not send overlay traffic.
+	ping := func() bool {
+		sent := count(warm, "OutEchos")
+		code, out, err := execInVM(warm, "/bin/ping", "-c", "1", "-W", "3", ip)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(code).To(BeElementOf(int32(0), int32(1)), out)
+		Expect(count(warm, "OutEchos")).To(Equal(sent + 1))
+		return code == 0
+	}
+	control := func() uint64 {
+		before := count(target, "InEchos")
+		Expect(ping()).To(BeTrue(), "running guest must reply to the control echo")
+		after := count(target, "InEchos")
+		Expect(after).To(Equal(before + 1))
+		return after
+	}
+
+	baseline := control()
+	phase("Suspended")
+	checkNeighbor(warm, true)
+	replied := ping()
+	GinkgoWriter.Printf("Single echo to suspended guest: sent=1 reply=%t\n", replied)
+	phase("Running")
+	Expect(readBoot(target)).To(Equal(boot))
+	received := count(target, "InEchos") - baseline
+	Expect(received).To(BeNumerically("<=", 1))
+	if replied {
+		Expect(received).To(Equal(uint64(1)))
+	}
+	control()
+	GinkgoWriter.Printf("Single echo wake: original boot and IP, received=%d reply=%t controls=2/2\n", received, replied)
 }
 
 // Only called after verifying the disposable Kind context and node.
@@ -319,5 +367,37 @@ func simultaneousWake(warm, cold, boot string, request func(string, string) (int
 		Expect(r.code).To(BeZero(), r.body)
 		Expect(strings.TrimSpace(r.body)).To(Equal(boot))
 		Expect(r.elapsed).To(BeNumerically("<", 20*time.Second))
+	}
+}
+
+// Linux adds fields between kernel versions. A missing counter is not zero.
+func icmpEchoCount(snmp, field string) (uint64, error) {
+	lines := strings.Split(snmp, "\n")
+	for i, line := range lines {
+		if !strings.HasPrefix(line, "Icmp:") || i+1 == len(lines) {
+			continue
+		}
+		names, values := strings.Fields(line), strings.Fields(lines[i+1])
+		index := slices.Index(names, field)
+		if index > 0 && len(values) == len(names) && values[0] == "Icmp:" {
+			return strconv.ParseUint(values[index], 10, 64)
+		}
+		break
+	}
+	return 0, fmt.Errorf("missing ICMP counter %s", field)
+}
+
+func TestICMPEchoCount(t *testing.T) {
+	const sample = "Ip: InReceives OutRequests\nIp: 142 190\nIcmp: InEchos InEchoReps OutEchos OutEchoReps\nIcmp: 0 20 21 22\nIcmpMsg: InType8\nIcmpMsg: 99\n"
+	for field, want := range map[string]uint64{"InEchos": 0, "OutEchos": 21} {
+		got, err := icmpEchoCount(sample, field)
+		if err != nil || got != want {
+			t.Fatalf("%s: got %d, %v, want %d", field, got, err, want)
+		}
+	}
+	for _, bad := range []string{"", "Icmp: InEchos\nIcmp: 2", "Icmp: OutEchos\nIcmpMsg: 4", "Icmp: OutEchos InMsgs\nIcmp: 0", "Icmp: OutEchos\nIcmp: invalid"} {
+		if _, err := icmpEchoCount(bad, "OutEchos"); err == nil {
+			t.Errorf("accepted missing or invalid counter in %q", bad)
+		}
 	}
 }
