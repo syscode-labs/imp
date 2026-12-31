@@ -267,3 +267,49 @@ func TestResumeAdmissionRequiresLiveProcess(t *testing.T) {
 		})
 	}
 }
+
+func TestResumeAdmissionChecksLiveExpiry(t *testing.T) {
+	now := time.Now()
+	past := meta.NewTime(now.Add(-time.Hour))
+	future := meta.NewTime(now.Add(time.Hour))
+	ttl := &meta.Duration{Duration: time.Minute}
+	for _, tc := range []struct {
+		name          string
+		ttl           *meta.Duration
+		first, expiry *meta.Time
+		start         bool
+	}{
+		{"expired grant", ttl, &past, &past, false},
+		{"deadline pending", ttl, &past, nil, false},
+		{"stored deadline wins", ttl, &past, &future, true},
+		{"disabled", &meta.Duration{}, &past, &past, true},
+		{"unset", nil, &past, &past, true},
+		{"no first run", ttl, nil, &past, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, cache, vms := admissionFixture(t, 1)
+			vm := vms[0]
+			ctx := t.Context()
+			key := client.ObjectKeyFromObject(vm)
+			require.NoError(t, cache.Get(ctx, key, vm))
+			vm.Status.Phase = imp.VMPhaseResuming
+			require.NoError(t, cache.Status().Update(ctx, vm))
+
+			// Only the live read has the lifetime information.
+			vm.Spec.ExpireAfter, vm.Status.RunningAt, vm.Status.ExpiresAt = tc.ttl, tc.first, tc.expiry
+			live := fake.NewClientBuilder().WithScheme(cache.Scheme()).WithObjects(vm).Build()
+			driver := agent.NewStubDriver()
+			a := &agent.ImpVMReconciler{Client: cache, APIReader: live, NodeName: "home", Driver: driver}
+			_, err := a.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+			require.NoError(t, err)
+			state, err := driver.Inspect(ctx, vm)
+			require.NoError(t, err)
+			require.Equal(t, tc.start, state.Running)
+			if !tc.start {
+				after := &imp.ImpVM{}
+				require.NoError(t, cache.Get(ctx, key, after))
+				require.Equal(t, vm.ResourceVersion, after.ResourceVersion)
+			}
+		})
+	}
+}

@@ -702,6 +702,17 @@ func (r *ImpVMReconciler) handleResuming(ctx context.Context, vm *impdevv1alpha1
 	if !live.Status.ResumeRequest.CurrentFor(live) {
 		return ctrl.Result{}, errors.New("restore needs current operator admission")
 	}
+	// Admission can outlive the deadline. Leave the slot and snapshot for
+	// expiry cleanup, even if an earlier Start lost its reply.
+	if ttl := live.Spec.ExpireAfter; ttl != nil && ttl.Duration > 0 && live.Status.RunningAt != nil {
+		deadline := live.Status.RunningAt.Add(ttl.Duration)
+		if expiry := live.Status.ExpiresAt; expiry != nil {
+			deadline = expiry.Time
+		}
+		if !time.Now().Before(deadline) {
+			return ctrl.Result{}, nil
+		}
+	}
 	vm = live
 
 	// Start restores from status.suspendSnapshotPath (set on suspend).
