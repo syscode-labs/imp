@@ -17,6 +17,19 @@ import (
 	impdevv1alpha1 "github.com/syscode-labs/imp/api/v1alpha1"
 )
 
+// Simulate an informer still returning the previous phase after suspension.
+type suspendingCache struct{ client.Client }
+
+func (c suspendingCache) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if err := c.Client.Get(ctx, key, obj, opts...); err != nil {
+		return err
+	}
+	if vm, ok := obj.(*impdevv1alpha1.ImpVM); ok && vm.Status.Phase == impdevv1alpha1.VMPhaseSuspended {
+		vm.Status.Phase = impdevv1alpha1.VMPhaseSuspending
+	}
+	return nil
+}
+
 var _ = Describe("ImpVM Agent: scale-to-zero", func() {
 	ctx := context.Background()
 
@@ -181,6 +194,9 @@ var _ = Describe("ImpVM Agent: scale-to-zero", func() {
 		var wake event.GenericEvent
 		Eventually(sz.reg.events).Should(Receive(&wake))
 		Expect(client.ObjectKeyFromObject(wake.Object)).To(Equal(key))
+		// A stale Suspending read must not clear this hit or snapshot a stopped VM.
+		r.Client = suspendingCache{k8sClient}
+		r.APIReader = k8sClient
 
 		// Suspended + pending wake → Resuming.
 		_, err = r.Reconcile(ctx, req)

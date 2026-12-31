@@ -95,7 +95,14 @@ func (r *ImpVMReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 	log := logf.FromContext(ctx).WithValues("node", r.NodeName)
 
 	vm := &impdevv1alpha1.ImpVM{}
-	if err = r.Get(ctx, req.NamespacedName, vm); err != nil {
+	err = r.Get(ctx, req.NamespacedName, vm)
+	// The cache can still say Suspending after we registered a wake and
+	// stopped the guest. Confirm before clearing a hit or snapshotting again.
+	if err == nil && vm.Spec.NodeName == r.NodeName && vm.Status.Phase == impdevv1alpha1.VMPhaseSuspending && r.APIReader != nil {
+		vm = &impdevv1alpha1.ImpVM{}
+		err = r.APIReader.Get(ctx, req.NamespacedName, vm)
+	}
+	if err != nil {
 		if r.SZ != nil && apierrors.IsNotFound(err) {
 			r.SZ.reg.clear(req.NamespacedName)
 			r.SZ.resetIdle(req.NamespacedName)
