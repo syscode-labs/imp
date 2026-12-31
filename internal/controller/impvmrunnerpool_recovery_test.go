@@ -12,7 +12,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	impv1alpha1 "github.com/syscode-labs/imp/api/v1alpha1"
@@ -27,17 +26,6 @@ type runnerCleanupClient struct {
 	bounded bool
 	guarded bool
 	deleted types.UID
-}
-
-func (c *runnerCleanupClient) Create(ctx context.Context, obj client.Object, opts ...client.CreateOption) error {
-	if _, ok := obj.(*impv1alpha1.ImpVM); ok {
-		uid := types.UID("created-runner")
-		if c.deleted != "" {
-			uid = "replacement-runner"
-		}
-		obj.SetUID(uid)
-	}
-	return c.Client.Create(ctx, obj, opts...)
 }
 
 func (c *runnerCleanupClient) Delete(ctx context.Context, obj client.Object, opts ...client.DeleteOption) error {
@@ -172,7 +160,7 @@ func TestRunnerRecovery(t *testing.T) {
 			}
 
 			scheme := newRunnerPoolTestScheme(t)
-			c := fake.NewClientBuilder().WithScheme(scheme).
+			c := runnerClientBuilder().WithScheme(scheme).
 				WithObjects(pool, tpl, vm, previous, unowned).WithStatusSubresource(pool).Build()
 			r := &ImpVMRunnerPoolReconciler{
 				Client: c, Scheme: scheme,
@@ -261,11 +249,45 @@ func TestRunnerRecoveryRejectsStaleDelete(t *testing.T) {
 	}}
 	vm.Status.Phase = impv1alpha1.VMPhaseSucceeded
 	r := jitReconciler(t, &fakeJITDriver{})
-	r.Client = runnerOwnerChangeClient{fake.NewClientBuilder().WithScheme(r.Scheme).
+	r.Client = runnerOwnerChangeClient{runnerClientBuilder().WithScheme(r.Scheme).
 		WithObjects(pool, tpl, vm).WithStatusSubresource(pool).Build()}
 	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(pool)})
 	require.True(t, apierrors.IsConflict(err), "expected a conflict after owner change, got %v", err)
 	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(vm), vm))
 	require.Empty(t, vm.OwnerReferences)
 	require.Nil(t, vm.DeletionTimestamp)
+}
+
+func TestRunnerRecoveryDelayedHandoff(t *testing.T) {
+	ctx := context.Background()
+	for name, replace := range map[string]bool{"same VM updated": false, "same name reused": true} {
+		t.Run(name, func(t *testing.T) {
+			vm := &impv1alpha1.ImpVM{ObjectMeta: metav1.ObjectMeta{Name: "runner", Namespace: "ci", UID: "original"}}
+			r := jitReconciler(t, &fakeJITDriver{}, vm)
+			key := client.ObjectKeyFromObject(vm)
+			require.NoError(t, r.Get(ctx, key, vm))
+			current := vm.DeepCopy()
+			if replace {
+				require.NoError(t, r.Delete(ctx, current))
+				current.UID = "replacement"
+				current.ResourceVersion = ""
+				require.NoError(t, r.Create(ctx, current))
+			} else {
+				current.Annotations = map[string]string{"example.com/observed": "yes"}
+				require.NoError(t, r.Update(ctx, current))
+			}
+			err := r.patchRunnerSecretReference(ctx, vm, "original-config")
+			var found impv1alpha1.ImpVM
+			require.NoError(t, r.Get(ctx, key, &found))
+			require.Equal(t, current.UID, found.UID)
+			if replace {
+				require.Empty(t, found.Spec.RunnerConfigSecret)
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, "original-config", found.Spec.RunnerConfigSecret)
+				require.Equal(t, current.Annotations, found.Annotations)
+			}
+		})
+	}
 }

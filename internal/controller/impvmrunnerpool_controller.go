@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
@@ -27,6 +28,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -334,6 +336,9 @@ func (r *ImpVMRunnerPoolReconciler) createRunnerVM(ctx context.Context, pool *im
 	if err := r.Create(ctx, vm); err != nil {
 		return err
 	}
+	if vm.UID == "" {
+		return fmt.Errorf("created runner VM %s/%s has no UID", vm.Namespace, vm.Name)
+	}
 	if err := r.mintRunnerConfig(ctx, pool, vm); err != nil {
 		// Registration may have timed out or been canceled after VM creation.
 		// Give cleanup its own deadline and never delete a same-name replacement.
@@ -421,9 +426,6 @@ func (r *ImpVMRunnerPoolReconciler) mintRunnerConfig(
 
 func runnerSecretName(vm *impv1alpha1.ImpVM) string {
 	identity := string(vm.UID)
-	if identity == "" {
-		identity = vm.Name
-	}
 	return "impvm-" + strings.ToLower(strings.ReplaceAll(identity, "_", "-")) + "-jit"
 }
 
@@ -445,9 +447,16 @@ func (r *ImpVMRunnerPoolReconciler) validateRunnerSecret(ctx context.Context, vm
 }
 
 func (r *ImpVMRunnerPoolReconciler) patchRunnerSecretReference(ctx context.Context, vm *impv1alpha1.ImpVM, name string) error {
-	base := vm.DeepCopy()
-	vm.Spec.RunnerConfigSecret = name
-	if err := r.Patch(ctx, vm, client.MergeFrom(base)); err != nil {
+	// Registration can finish after a same-name replacement. Test the UID in
+	// the same request as the write, allowing unrelated status updates.
+	data, err := json.Marshal([]map[string]string{
+		{"op": "test", "path": "/metadata/uid", "value": string(vm.UID)},
+		{"op": "add", "path": "/spec/runnerConfigSecret", "value": name},
+	})
+	if err != nil {
+		return err
+	}
+	if err := r.Patch(ctx, vm, client.RawPatch(types.JSONPatchType, data)); err != nil {
 		return fmt.Errorf("patch runner JIT Secret reference: %w", err)
 	}
 	return nil

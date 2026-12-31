@@ -9,13 +9,27 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/uuid"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	impv1alpha1 "github.com/syscode-labs/imp/api/v1alpha1"
 	"github.com/syscode-labs/imp/internal/runner"
 )
+
+// The fake client does not assign UIDs on create like the API server does.
+func runnerClientBuilder() *fake.ClientBuilder {
+	return fake.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if obj.GetUID() == "" {
+				obj.SetUID(uuid.NewUUID())
+			}
+			return c.Create(ctx, obj, opts...)
+		},
+	})
+}
 
 func newRunnerPoolTestScheme(t *testing.T) *runtime.Scheme {
 	t.Helper()
@@ -54,7 +68,7 @@ func TestRunnerPoolReconciler_createsMinIdleVMs(t *testing.T) {
 	}
 
 	scheme := newRunnerPoolTestScheme(t)
-	c := fake.NewClientBuilder().WithScheme(scheme).
+	c := runnerClientBuilder().WithScheme(scheme).
 		WithObjects(pool, tpl).WithStatusSubresource(pool).Build()
 	r := &ImpVMRunnerPoolReconciler{Client: c, Scheme: scheme, DriverFactory: func(_ context.Context, _ client.Client, _ *impv1alpha1.ImpVMRunnerPool) (runnerQueueDepthReader, error) {
 		return &stubRunnerQueueDepthReader{}, nil
@@ -108,7 +122,7 @@ func TestRunnerPoolReconciler_deletesTerminalVMs(t *testing.T) {
 	doneVM.Status.Phase = impv1alpha1.VMPhaseSucceeded
 
 	scheme := newRunnerPoolTestScheme(t)
-	c := fake.NewClientBuilder().WithScheme(scheme).
+	c := runnerClientBuilder().WithScheme(scheme).
 		WithObjects(pool, tpl, doneVM).WithStatusSubresource(pool).Build()
 	r := &ImpVMRunnerPoolReconciler{Client: c, Scheme: scheme, DriverFactory: func(_ context.Context, _ client.Client, _ *impv1alpha1.ImpVMRunnerPool) (runnerQueueDepthReader, error) {
 		return &stubRunnerQueueDepthReader{}, nil
@@ -152,7 +166,7 @@ func TestRunnerPoolReconciler_respectsMaxConcurrent(t *testing.T) {
 	}
 
 	scheme := newRunnerPoolTestScheme(t)
-	c := fake.NewClientBuilder().WithScheme(scheme).
+	c := runnerClientBuilder().WithScheme(scheme).
 		WithObjects(pool, tpl).WithStatusSubresource(pool).Build()
 	r := &ImpVMRunnerPoolReconciler{Client: c, Scheme: scheme, DriverFactory: func(_ context.Context, _ client.Client, _ *impv1alpha1.ImpVMRunnerPool) (runnerQueueDepthReader, error) {
 		return &stubRunnerQueueDepthReader{}, nil
@@ -201,7 +215,7 @@ func TestRunnerPoolReconciler_propagatesCompositeLayers(t *testing.T) {
 	}
 
 	scheme := newRunnerPoolTestScheme(t)
-	c := fake.NewClientBuilder().WithScheme(scheme).
+	c := runnerClientBuilder().WithScheme(scheme).
 		WithObjects(pool, tpl).WithStatusSubresource(pool).Build()
 	r := &ImpVMRunnerPoolReconciler{Client: c, Scheme: scheme, DriverFactory: func(_ context.Context, _ client.Client, _ *impv1alpha1.ImpVMRunnerPool) (runnerQueueDepthReader, error) {
 		return &stubRunnerQueueDepthReader{}, nil
@@ -258,7 +272,7 @@ func TestRunnerPoolReconciler_scalingWebhookUsesStepLimit(t *testing.T) {
 	}
 
 	scheme := newRunnerPoolTestScheme(t)
-	c := fake.NewClientBuilder().WithScheme(scheme).
+	c := runnerClientBuilder().WithScheme(scheme).
 		WithObjects(pool, tpl).WithStatusSubresource(pool).Build()
 	r := &ImpVMRunnerPoolReconciler{Client: c, Scheme: scheme, DriverFactory: func(_ context.Context, _ client.Client, _ *impv1alpha1.ImpVMRunnerPool) (runnerQueueDepthReader, error) {
 		return &stubRunnerQueueDepthReader{}, nil
@@ -305,7 +319,7 @@ func TestRunnerPoolReconciler_scalingPollingUsesQueueDepth(t *testing.T) {
 	}
 
 	scheme := newRunnerPoolTestScheme(t)
-	c := fake.NewClientBuilder().WithScheme(scheme).
+	c := runnerClientBuilder().WithScheme(scheme).
 		WithObjects(pool, tpl).WithStatusSubresource(pool).Build()
 	r := &ImpVMRunnerPoolReconciler{
 		Client: c,
@@ -348,7 +362,7 @@ func TestRunnerPoolReconciler_webhookOnlyMintsPerVMAndSkipsQueue(t *testing.T) {
 	tpl := &impv1alpha1.ImpVMTemplate{ObjectMeta: metav1.ObjectMeta{Name: "webhook-template", Namespace: "ci"}, Spec: impv1alpha1.ImpVMTemplateSpec{ClassRef: impv1alpha1.ClusterObjectRef{Name: "standard"}, Image: "ubuntu:22.04"}}
 	driver := &stubRunnerQueueDepthReader{jitConfig: &runner.JITConfig{EncodedConfig: "encoded", RunnerName: "runner"}}
 	scheme := newRunnerPoolTestScheme(t)
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pool, tpl).WithStatusSubresource(pool).Build()
+	c := runnerClientBuilder().WithScheme(scheme).WithObjects(pool, tpl).WithStatusSubresource(pool).Build()
 	r := &ImpVMRunnerPoolReconciler{Client: c, Scheme: scheme, DriverFactory: func(context.Context, client.Client, *impv1alpha1.ImpVMRunnerPool) (runnerQueueDepthReader, error) {
 		return driver, nil
 	}}
@@ -389,7 +403,7 @@ func TestRunnerPoolReconciler_defaultFactoryAuthFailureLeavesNoVM(t *testing.T) 
 	pool := &impv1alpha1.ImpVMRunnerPool{ObjectMeta: metav1.ObjectMeta{Name: "auth-failure", Namespace: "ci", Annotations: map[string]string{AnnotationRunnerDemand: "1"}}, Spec: impv1alpha1.ImpVMRunnerPoolSpec{TemplateName: "template", Platform: impv1alpha1.RunnerPlatformSpec{Type: "github-actions", TokenSource: "github_app", CredentialsSecret: "missing-credentials"}, Scaling: &impv1alpha1.RunnerScalingSpec{Mode: impv1alpha1.RunnerScalingModeWebhook, MinIdle: ptrInt32(0), MaxConcurrent: ptrInt32(1), ScaleUpStep: ptrInt32(1), CooldownSeconds: ptrInt32(30), Webhook: &impv1alpha1.RunnerWebhookSpec{Enabled: true, SecretRef: "webhook"}}}}
 	tpl := &impv1alpha1.ImpVMTemplate{ObjectMeta: metav1.ObjectMeta{Name: "template", Namespace: "ci"}, Spec: impv1alpha1.ImpVMTemplateSpec{ClassRef: impv1alpha1.ClusterObjectRef{Name: "standard"}, Image: "ubuntu:22.04"}}
 	scheme := newRunnerPoolTestScheme(t)
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pool, tpl).WithStatusSubresource(pool).Build()
+	c := runnerClientBuilder().WithScheme(scheme).WithObjects(pool, tpl).WithStatusSubresource(pool).Build()
 	r := &ImpVMRunnerPoolReconciler{Client: c, Scheme: scheme}
 	if _, err := r.Reconcile(context.Background(), reconcile.Request{NamespacedName: types.NamespacedName{Name: pool.Name, Namespace: pool.Namespace}}); err == nil {
 		t.Fatal("expected default factory authentication failure")
