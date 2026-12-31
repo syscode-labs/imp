@@ -307,6 +307,10 @@ The gateway retries a VSOCK handshake while a guest boots. If the bearer
 expires before HTTP/2 is ready, the gateway frees the waiting capacity
 and returns `Unauthenticated`. If the guest returns a session ID after
 expiry, the gateway attempts to close it and skips the operation.
+An updated guest agent also retires sessions when it detects that their
+gateway connection closed, even if the gateway never received the session
+ID. Reconnecting requires a fresh session. A stalled connection can remain
+open until the transport detects a disconnect.
 A wait cannot start a suspended VM. The gateway never retries a command
 or file operation after dispatch.
 Check whether a write or command ran before deciding to retry.
