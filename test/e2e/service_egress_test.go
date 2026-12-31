@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"testing"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -17,7 +18,7 @@ import (
 )
 
 var _ = Describe("Guest Service egress", Label("service-egress"), func() {
-	It("drops the original ClusterIP and preserves an allowed path to the same backend", func() {
+	It("checks both Service addresses and translated Pod destinations against guest policy", func() {
 		if os.Getenv("IMP_E2E_REAL_AGENT") != "true" || os.Getenv("IMP_E2E_SERVICE_EGRESS") != "true" {
 			Skip("requires the disposable service egress job")
 		}
@@ -109,39 +110,112 @@ spec:
 		DeferCleanup(func() { _ = pf.Process.Kill(); _ = pf.Wait() })
 		runtimePod := kubectl("get", "pods", "-n", namespace, "-l", "app.kubernetes.io/component=runtime", "-o", "jsonpath={.items[0].metadata.name}")
 		Expect(runtimePod).NotTo(BeEmpty())
-		drops := func() uint64 {
-			// The packaged runtime uses iptables. A timeout alone is not a policy result.
-			lines := kubectl("exec", "-n", namespace, runtimePod, "--", "iptables", "-t", "mangle", "-n", "-v", "-x", "-L", "IMP_SB_10_45_0_0_24")
-			for _, line := range strings.Split(lines, "\n") {
-				f := strings.Fields(line)
-				if len(f) >= 9 && f[2] == "DROP" && strings.TrimSuffix(f[8], "/32") == denied {
-					count, err := strconv.ParseUint(f[0], 10, 64)
-					Expect(err).NotTo(HaveOccurred())
-					return count
-				}
-			}
-			Fail("missing pre-DNAT destination drop for the denied Service")
-			return 0
+		drops := func(table, chain, target string) uint64 {
+			lines := kubectl("exec", "-n", namespace, runtimePod, "--", "iptables", "-t", table, "-n", "-v", "-x", "-L", chain)
+			count, err := destinationDrops(lines, target)
+			Expect(err).NotTo(HaveOccurred(), "%s/%s", table, chain)
+			return count
 		}
-		request := func(ip string) (int32, string, error) {
-			return execInVM(name, "/bin/busybox", "wget", "-T", "3", "-q", "-O", "-", "http://"+ip+":8080/health")
+		request := func(vm, ip string) (int32, string, error) {
+			return execInVM(vm, "/bin/busybox", "wget", "-T", "3", "-q", "-O", "-", "http://"+ip+":8080/health")
 		}
-		checkAllowed := func(g Gomega) {
-			code, out, err := request(allowed)
+		checkAllowed := func(g Gomega, ip string) {
+			code, out, err := request(name, ip)
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(code).To(BeZero(), out)
 			g.Expect(strings.TrimSpace(out)).To(Equal("OK"))
 		}
-		By("verifying guest HTTP access to the allowed ClusterIP")
-		Eventually(checkAllowed, "90s", "2s").Should(Succeed())
-		before := drops()
-		By("requiring both a failed guest request and a new drop for the denied ClusterIP")
-		code, out, err := request(denied)
+		checkDenied := func(vm, ip, table, chain, target string) {
+			// A failed HTTP request alone does not establish enforcement.
+			before := drops(table, chain, target)
+			code, out, err := request(vm, ip)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(code).NotTo(BeZero(), out)
+			after := drops(table, chain, target)
+			Expect(after).To(BeNumerically(">", before))
+			GinkgoWriter.Printf("Guest %s HTTP denied, %s/%s drop count %d to %d\n", vm, table, chain, before, after)
+		}
+		By("verifying guest HTTP access around a pre-DNAT denial of the second ClusterIP")
+		Eventually(func(g Gomega) { checkAllowed(g, allowed) }, "90s", "2s").Should(Succeed())
+		checkDenied(name, denied, "mangle", "IMP_SB_10_45_0_0_24", denied+"/32")
+		checkAllowed(NewWithT(GinkgoT()), allowed)
+
+		By("starting a sandbox with a controller-generated network and Pod CIDR deny policy")
+		const sandbox = "imp-e2e-pod-deny"
+		create(`apiVersion: sandbox.imp.dev/v1alpha1
+kind: ImpSandbox
+metadata:
+  name: imp-e2e-pod-deny
+  namespace: default
+spec:
+  classRef:
+    name: imp-e2e-egress
+  image: docker.io/library/alpine:3.21
+  tenancy: standard
+`)
+		DeferCleanup(func() { kubectl("delete", "impsandbox", sandbox, "-n", "default", "--ignore-not-found") })
+		Eventually(func(g Gomega) {
+			phase, ip := vmPhaseAndIP(g, sandbox)
+			g.Expect(phase).To(Equal("Running"))
+			g.Expect(ip).NotTo(BeEmpty())
+			code, _, err := execInVM(sandbox, "/bin/busybox", "true")
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(code).To(BeZero())
+		}, "4m", "3s").Should(Succeed())
+
+		subnet, err := netip.ParsePrefix(kubectl("get", "impnetwork", sandbox+"-net", "-n", "default", "-o", "jsonpath={.spec.subnet}"))
 		Expect(err).NotTo(HaveOccurred())
-		Expect(code).NotTo(BeZero(), out)
-		after := drops()
-		Expect(after).To(BeNumerically(">", before))
-		checkAllowed(NewWithT(GinkgoT()))
-		GinkgoWriter.Printf("Guest HTTP OK before and after denial, pre-DNAT drop count %d to %d\n", before, after)
+		chain := "IMP_SB_" + strings.NewReplacer(".", "_", "/", "_").Replace(subnet.String())
+		pods, err := netip.ParsePrefix(kubectl("get", "node", vmNodeName(name), "-o", "jsonpath={.spec.podCIDR}"))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(pods.Addr().Is4()).To(BeTrue())
+		Expect(pods.Contains(netip.MustParseAddr(allowed))).To(BeFalse())
+		endpoints := strings.Fields(kubectl("get", "endpointslices", "-n", "kube-system", "-l", "kubernetes.io/service-name=imp-e2e-allow",
+			"-o", "jsonpath={.items[*].endpoints[?(@.conditions.ready==true)].addresses[*]}"))
+		Expect(endpoints).NotTo(BeEmpty())
+		for _, ip := range endpoints {
+			Expect(pods.Contains(netip.MustParseAddr(ip))).To(BeTrue())
+		}
+		backend := endpoints[0]
+		g := NewWithT(GinkgoT())
+		checkAllowed(g, allowed)
+		checkAllowed(g, backend)
+		By("requiring a post-DNAT Pod drop when the sandbox requests the working Service")
+		checkDenied(sandbox, allowed, "filter", chain, pods.String())
+		By("requiring a pre-DNAT Pod drop when the sandbox requests a ready backend directly")
+		checkDenied(sandbox, backend, "mangle", chain, pods.String())
+		checkAllowed(g, backend)
+		checkAllowed(g, allowed)
+		GinkgoWriter.Printf("Guest HTTP OK via Service and direct Pod before and after sandbox denials\n")
 	})
 })
+
+// destinationDrops reads the exact destination column of iptables -nvxL.
+// iptables may omit the /32 suffix for an individual IPv4 address.
+func destinationDrops(lines, target string) (uint64, error) {
+	for _, line := range strings.Split(lines, "\n") {
+		f := strings.Fields(line)
+		if len(f) >= 9 && f[2] == "DROP" && strings.TrimSuffix(f[8], "/32") == strings.TrimSuffix(target, "/32") {
+			return strconv.ParseUint(f[0], 10, 64)
+		}
+	}
+	return 0, fmt.Errorf("missing destination drop for %s", target)
+}
+
+func TestDestinationDrops(t *testing.T) {
+	const sample = ` pkts bytes target prot opt in out source destination
+   19  1120 ACCEPT all -- * * 0.0.0.0/0 192.0.2.0/24
+   13   800 DROP all -- * * 192.0.2.0/24 198.51.100.1
+    0     0 DROP all -- * * 0.0.0.0/0 192.0.2.0/24
+    7   400 DROP all -- * * 0.0.0.0/0 203.0.113.5/32`
+	for target, want := range map[string]uint64{"192.0.2.0/24": 0, "198.51.100.1/32": 13, "203.0.113.5/32": 7} {
+		if got, err := destinationDrops(sample, target); err != nil || got != want {
+			t.Errorf("%s got %d, %v, want %d", target, got, err, want)
+		}
+	}
+	for _, input := range []string{sample, "bad 0 DROP all -- * * 0.0.0.0/0 192.0.2.0/25"} {
+		if _, err := destinationDrops(input, "192.0.2.0/25"); err == nil {
+			t.Error("missing or invalid counter must fail")
+		}
+	}
+}
