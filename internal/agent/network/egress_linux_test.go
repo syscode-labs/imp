@@ -116,6 +116,27 @@ func TestEgressDenyBeforeAndAfterDNAT(t *testing.T) {
 	}
 }
 
+func TestRetainDropsUntilBothHooksReady(t *testing.T) {
+	for _, tc := range []struct{ backend, add, fail string }{
+		{"iptables", "-t mangle -A IMP_SB_192_0_2_0_24 -d 203.0.113.0/24", "-t filter -A"},
+		{"nftables", "ip daddr 203.0.113.0/24", "-a list chain ip imp_sandbox_fw forward"},
+	} {
+		t.Run(tc.backend, func(t *testing.T) {
+			trace := recordFirewall(t, tc.backend)
+			t.Setenv("PRESENT", "yes")
+			t.Setenv("FAIL_HOOK", tc.fail)
+			err := NewLinuxNetManager().EnsureEgressDeny(t.Context(), "192.0.2.0/24", []string{"192.0.2.1/32", "203.0.113.0/24"})
+			got := trace()
+			if i := strings.Index(got, tc.add); err == nil || i < 0 || strings.Index(got, tc.fail) <= i {
+				t.Fatalf("did not reach the second hook after adding the drop: %v\n%s", err, got)
+			}
+			if strings.Contains(got, " -D ") || strings.Contains(got, "delete rule") {
+				t.Fatalf("removed a drop before both hooks were ready:\n%s", got)
+			}
+		})
+	}
+}
+
 func TestEgressFailsClosedWithoutPrerouting(t *testing.T) {
 	for backend, hook := range map[string]string{"nftables": "prerouting", "iptables": "PREROUTING"} {
 		t.Run(backend, func(t *testing.T) {

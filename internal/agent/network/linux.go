@@ -342,14 +342,6 @@ func ensureEgressDenyNftables(subnet string, denyCIDRs []string) error {
 			}
 		}
 	}
-	for target, handle := range existing {
-		if !desired[target] {
-			//nolint:gosec // G204: handle parsed from nft output
-			if out, err := exec.Command("nft", "delete", "rule", "ip", nftSandboxTable, chain, "handle", handle).CombinedOutput(); err != nil {
-				return fmt.Errorf("nft delete stale drop %s: %w: %s", target, err, out)
-			}
-		}
-	}
 	for _, hook := range []string{nftPreChain, nftBaseChain} {
 		baseOut, err := exec.Command("nft", "-a", "list", "chain", "ip", nftSandboxTable, hook).Output() //nolint:gosec
 		if err != nil {
@@ -361,6 +353,15 @@ func ensureEgressDenyNftables(subnet string, denyCIDRs []string) error {
 		jump := fmt.Sprintf("ip saddr %s jump %s", subnet, chain)
 		if out, err := exec.Command("nft", "add", "rule", "ip", nftSandboxTable, hook, jump).CombinedOutput(); err != nil { //nolint:gosec
 			return fmt.Errorf("nft add jump in %s: %w: %s", hook, err, out)
+		}
+	}
+	// Keep the previous drops until both hooks reach the updated chain.
+	for target, handle := range existing {
+		if !desired[target] {
+			//nolint:gosec // G204: handle parsed from nft output
+			if out, err := exec.Command("nft", "delete", "rule", "ip", nftSandboxTable, chain, "handle", handle).CombinedOutput(); err != nil {
+				return fmt.Errorf("nft delete stale drop %s: %w: %s", target, err, out)
+			}
 		}
 	}
 	return nil
@@ -445,48 +446,53 @@ func (h denyHook) command(args ...string) *exec.Cmd {
 }
 
 func ensureEgressDenyIptables(subnet string, denyCIDRs []string) error {
-	for _, hook := range denyHooks {
-		if err := hook.ensure(subnet, denyCIDRs); err != nil {
+	chain := egressChainName("iptables", subnet)
+	stale := make([]map[string]bool, len(denyHooks))
+	for i, hook := range denyHooks {
+		targets, err := hook.stage(subnet, chain, denyCIDRs)
+		if err != nil {
 			return fmt.Errorf("iptables %s %s: %w", hook.table, hook.chain, err)
+		}
+		stale[i] = targets
+	}
+	// A failure staging FORWARD must not prune the old PREROUTING drops.
+	for i, hook := range denyHooks {
+		for target := range stale[i] {
+			if out, err := hook.command("-D", chain, "-d", target, "-j", "DROP").CombinedOutput(); err != nil {
+				return fmt.Errorf("iptables %s %s: remove drop %s: %w: %s", hook.table, hook.chain, target, err, out)
+			}
 		}
 	}
 	return nil
 }
 
-func (h denyHook) ensure(subnet string, denyCIDRs []string) error {
-	chain := egressChainName("iptables", subnet)
+// stage installs missing drops and the jump, returning only obsolete destinations.
+func (h denyHook) stage(subnet, chain string, denyCIDRs []string) (map[string]bool, error) {
 	if err := h.command("-L", chain, "-n").Run(); err != nil {
 		if out, err := h.command("-N", chain).CombinedOutput(); err != nil {
-			return fmt.Errorf("create %s: %w: %s", chain, err, out)
+			return nil, fmt.Errorf("create %s: %w: %s", chain, err, out)
 		}
 	}
 	listOut, err := h.command("-S", chain).Output()
 	if err != nil {
-		return fmt.Errorf("list %s: %w", chain, err)
+		return nil, fmt.Errorf("list %s: %w", chain, err)
 	}
 	existing := existingIptDropTargets(string(listOut), chain)
-	desired := map[string]bool{}
 	for _, cidr := range denyCIDRs {
-		desired[cidr] = true
-		if !existing[cidr] {
-			if out, err := h.command("-A", chain, "-d", cidr, "-j", "DROP").CombinedOutput(); err != nil {
-				return fmt.Errorf("add drop %s: %w: %s", cidr, err, out)
-			}
+		if existing[cidr] {
+			delete(existing, cidr)
+			continue
 		}
-	}
-	for target := range existing {
-		if !desired[target] {
-			if out, err := h.command("-D", chain, "-d", target, "-j", "DROP").CombinedOutput(); err != nil {
-				return fmt.Errorf("remove drop %s: %w: %s", target, err, out)
-			}
+		if out, err := h.command("-A", chain, "-d", cidr, "-j", "DROP").CombinedOutput(); err != nil {
+			return nil, fmt.Errorf("add drop %s: %w: %s", cidr, err, out)
 		}
 	}
 	if h.command("-C", h.chain, "-s", subnet, "-j", chain).Run() != nil {
 		if out, err := h.command("-I", h.chain, "1", "-s", subnet, "-j", chain).CombinedOutput(); err != nil {
-			return fmt.Errorf("install jump: %w: %s", err, out)
+			return nil, fmt.Errorf("install jump: %w: %s", err, out)
 		}
 	}
-	return nil
+	return existing, nil
 }
 
 // existingIptDropTargets extracts daddr targets from `iptables -S CHAIN` output.
