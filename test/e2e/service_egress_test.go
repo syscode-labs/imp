@@ -209,7 +209,8 @@ spec:
   image: docker.io/library/alpine:3.21
   tenancy: standard
 `)
-		DeferCleanup(func() { kubectl("delete", "impsandbox", sandbox, "-n", "default", "--ignore-not-found") })
+		removeBaseline := func() { kubectl("delete", "impsandbox", sandbox, "-n", "default", "--ignore-not-found") }
+		DeferCleanup(removeBaseline)
 		Eventually(func(g Gomega) {
 			phase, ip := vmPhaseAndIP(g, sandbox)
 			g.Expect(phase).To(Equal("Running"))
@@ -265,6 +266,10 @@ spec:
 
 		checkAllowed(g, sandbox, controlIP)
 		GinkgoWriter.Printf("Sandbox local health control passed before and after denials on %s\n", firewall)
+
+		// Its rules are captured. Free its VM slot before adding the two
+		// peers so the fixture never needs four concurrent guests.
+		removeBaseline()
 
 		By("checking the peer destination rule on two dedicated networks in different namespaces")
 		// Exercise the packet path independently of Cilium admission. Mirror the
