@@ -8,9 +8,9 @@ gRPC service that relays authenticated requests to Imp’s node runtime.
 Only the runtime connects to the guest agent over VSOCK.
 
 This page records the current wire contract and its safety requirements.
-The [TypeScript preview](../../sdk/typescript/README.md) is a private,
-source-only module. The installed guest path still needs verification
-before a supported SDK quickstart can be published.
+The [TypeScript preview](../../sdk/typescript/README.md) can be packed locally.
+The isolated guest workflow tests the archive with the installed broker.
+The client remains private and has no supported cluster quickstart.
 
 ## Release Status
 

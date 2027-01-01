@@ -287,6 +287,10 @@ var _ = Describe("Sandbox gateway on Firecracker", Label("gateway-guest"), func(
 		verifyBrokerProcess(ctx, gateway, vm)
 		fmt.Println("Verified PTY resize and input, early guest exit, process cancellation and handle retirement")
 
+		By("checking the packed TypeScript client against the installed guest")
+		verifyPackedClient(ctx, key, opts)
+		fmt.Println("Verified all 11 packaged TypeScript operations through the installed guest broker")
+
 		By("observing expiry on the original connection and renewal through fresh discovery")
 		stat := func(c gwpb.SandboxGatewayClient) codes.Code {
 			probe, cancel := context.WithTimeout(ctx, 8*time.Second)
@@ -512,4 +516,20 @@ exit 9`)
 	Expect(stderr).To(Equal("diagnostic"))
 	_, err := stream.Recv()
 	Expect(err).To(MatchError(io.EOF))
+}
+
+// The child reads only fixture objects. Never print a kubectl response or a process error body.
+func verifyPackedClient(ctx context.Context, key client.ObjectKey, opts sandboxclient.Options) {
+	ctx, cancel := context.WithTimeout(ctx, 75*time.Second)
+	defer cancel()
+	script := os.Getenv("IMP_E2E_PACKED_CLIENT")
+	Expect(script).NotTo(BeEmpty())
+	cmd := exec.CommandContext(ctx, "node", script, opts.Authority, key.Namespace, key.Name)
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME"), "KUBECONFIG=" + os.Getenv("KUBECONFIG")}
+	cmd.Stdin = bytes.NewReader(opts.CA)
+	var result bytes.Buffer
+	cmd.Stdout = &result
+	err := cmd.Run()
+	Expect(err).NotTo(HaveOccurred())
+	Expect(result.String() == "ok").To(BeTrue(), "packed gateway client did not finish")
 }
