@@ -48,6 +48,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	corev1 "k8s.io/api/core/v1"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/clientcmd"
@@ -546,7 +547,17 @@ func verifyRuntimeLoss(ctx context.Context, k8s client.Client, sb *sandbox.ImpSa
 	Eventually(func(g Gomega) { old = runtimePod(g) }, time.Minute, time.Second).Should(Succeed())
 	loss, cancel := context.WithTimeout(ctx, 40*time.Second)
 	defer cancel()
-	conn, vm, err := sandboxclient.New(loss, k8s, client.ObjectKeyFromObject(sb), opts)
+	key := client.ObjectKeyFromObject(sb)
+	var original imp.ImpVM
+	Expect(k8s.Get(loss, key, &original)).To(Succeed())
+	Expect(original.UID).NotTo(BeEmpty())
+	Expect(metav1.IsControlledBy(&original, sb)).To(BeTrue())
+	Expect(original.DeletionTimestamp).To(BeNil())
+	Expect(original.Spec.Lifecycle).To(Equal(imp.VMLifecyclePersistent))
+	Expect(original.Spec.RestartPolicy).To(BeNil())
+	Expect(original.Spec.NodeName).To(Equal(old.Spec.NodeName))
+	Expect(original.Status.Phase).To(Equal(imp.VMPhaseRunning))
+	conn, vm, err := sandboxclient.New(loss, k8s, key, opts)
 	Expect(err).NotTo(HaveOccurred())
 	defer func() { _ = conn.Close() }()
 	c := gwpb.NewSandboxGatewayClient(conn)
@@ -596,6 +607,54 @@ func verifyRuntimeLoss(ctx context.Context, k8s client.Client, sb *sandbox.ImpSa
 	Expect(status.Code(err)).To(Equal(codes.NotFound))
 	fmt.Println("Verified active command and terminal loss on runtime replacement and absent peer marker in the new guest")
 	fmt.Println("Verified runtime loss during 32 pending terminal setups and fresh guest access after restart")
+
+	By("checking failure reporting for the same previously running peer")
+	var marked bool
+	Eventually(ctx, func(g Gomega) {
+		marked = checkLostPeer(g, ctx, k8s, sb, &original)
+	}, time.Minute, time.Second).Should(Succeed())
+	denied, _, err := sandboxclient.New(ctx, k8s, key, opts)
+	if denied != nil {
+		_ = denied.Close()
+	}
+	Expect(err).To(MatchError("sandbox has no ready VM and session"))
+	fmt.Printf("Verified original running peer Failed, sandbox VMFailed and discovery refusal, watch probe applied=%t\n", marked)
+}
+
+// Check the original VM only after the replacement runtime served a new guest.
+// A metadata event can trigger reconciliation. This does not time automatic detection.
+func checkLostPeer(g Gomega, ctx context.Context, k8s client.Client, sb *sandbox.ImpSandbox, original *imp.ImpVM) bool {
+	key := client.ObjectKeyFromObject(sb)
+	var vm imp.ImpVM
+	g.Expect(k8s.Get(ctx, key, &vm)).To(Succeed())
+	g.Expect(vm.UID).To(Equal(original.UID))
+	g.Expect(vm.Generation).To(Equal(original.Generation))
+	g.Expect(metav1.IsControlledBy(&vm, sb)).To(BeTrue())
+	g.Expect(vm.DeletionTimestamp).To(BeNil())
+	g.Expect(vm.Spec.NodeName).To(Equal(original.Spec.NodeName))
+	g.Expect(vm.Spec.Lifecycle).To(Equal(imp.VMLifecyclePersistent))
+	g.Expect(vm.Spec.RestartPolicy).To(BeNil())
+
+	const probe = "e2e.imp.dev/runtime-loss-probe"
+	g.Expect(original.Annotations).NotTo(HaveKey(probe))
+	marked := vm.Annotations[probe] == string(original.UID)
+	if vm.Status.Phase == imp.VMPhaseRunning && !marked {
+		g.Expect(vm.Annotations).NotTo(HaveKey(probe))
+		base := vm.DeepCopy()
+		metav1.SetMetaDataAnnotation(&vm.ObjectMeta, probe, string(original.UID))
+		g.Expect(k8s.Patch(ctx, &vm, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))).To(Succeed())
+	}
+	g.Expect(vm.Status.Phase).To(Equal(imp.VMPhaseFailed))
+	var current sandbox.ImpSandbox
+	g.Expect(k8s.Get(ctx, key, &current)).To(Succeed())
+	g.Expect(current.UID).To(Equal(sb.UID))
+	g.Expect(current.DeletionTimestamp).To(BeNil())
+	g.Expect(current.Status.VMName).To(Equal(vm.Name))
+	ready := apimeta.FindStatusCondition(current.Status.Conditions, "Ready")
+	g.Expect(ready).NotTo(BeNil())
+	g.Expect(ready.Status).To(Equal(metav1.ConditionFalse))
+	g.Expect(ready.Reason).To(Equal("VMFailed"))
+	return marked
 }
 
 // Check the admitted pod and its live filesystem after the guest echo succeeds.
