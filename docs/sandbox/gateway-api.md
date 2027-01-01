@@ -58,7 +58,10 @@ The default is empty and leaves the broker off. Enabling it trusts the
 runtime on each selected node with the shared signing key. The runtime
 can start before the add-on creates the Secret. It reads the projected
 key on each authorization check and rejects missing or invalid keys.
-A healthy TLS listener alone does not establish guest readiness.
+A successful authenticated health check covers the gateway alone. If the
+runtime sees a different signing key during rotation, it rejects guest
+operations until the keys and client credentials agree. Allow for projection
+delay. Mount the whole Secret volume so key updates reach the runtime.
 
 The runtime looks up a live local VM by namespace and name, checks its
 sandbox owner UID and VM UID against the signed session and uses the

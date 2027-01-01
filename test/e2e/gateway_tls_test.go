@@ -22,6 +22,7 @@ package e2e
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	_ "embed"
@@ -159,6 +160,29 @@ func checkInstalledGateway(name string) {
 	Expect(resp.Status).To(Equal(healthpb.HealthCheckResponse_SERVING))
 }
 
+const brokerProjectionName = "imp-e2e-guest-broker"
+
+// Never rotate the signing Secret. This isolated test owns only a temporary
+// projection for the runtime. Keep key material and API error bodies out of CI.
+func createBrokerFixtureKey(ctx context.Context, k8s client.Client) *corev1.Secret {
+	var source corev1.Secret
+	err := k8s.Get(ctx, client.ObjectKey{Namespace: namespace, Name: "imp-sandbox-gateway-hmac"}, &source)
+	Expect(err == nil).To(BeTrue(), "could not read the fixture signing Secret")
+	Expect(len(source.Data["hmac-key"]) >= 32).To(BeTrue(), "missing or invalid fixture signing key")
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: brokerProjectionName},
+		Data:       map[string][]byte{"hmac-key": source.Data["hmac-key"]},
+	}
+	// Fail closed on a collision. Never adopt or remove an existing Secret.
+	Expect(k8s.Create(ctx, secret) == nil).To(BeTrue(), "could not create disposable broker key")
+	uid := secret.UID
+	DeferCleanup(func(ctx SpecContext) {
+		err := k8s.Delete(ctx, secret, client.Preconditions{UID: &uid})
+		Expect(client.IgnoreNotFound(err) == nil).To(BeTrue(), "could not remove disposable broker key")
+	})
+	return secret
+}
+
 // This spec runs only in the dedicated one-node Kind datapath fixture. The
 // gateway gets the VM and session from the controller, with no test identity.
 var _ = Describe("Sandbox gateway on Firecracker", Label("gateway-guest"), func() {
@@ -174,6 +198,7 @@ var _ = Describe("Sandbox gateway on Firecracker", Label("gateway-guest"), func(
 		Expect(err).NotTo(HaveOccurred())
 		k8s, err := client.New(cfg, client.Options{Scheme: scheme})
 		Expect(err).NotTo(HaveOccurred())
+		brokerKey := createBrokerFixtureKey(ctx, k8s)
 		const name = "gateway-guest"
 		class := &imp.ImpVMClass{ObjectMeta: metav1.ObjectMeta{Name: name}}
 		class.Spec.VCPU = 1
@@ -253,6 +278,11 @@ var _ = Describe("Sandbox gateway on Firecracker", Label("gateway-guest"), func(
 		verifyBrokerFileStream(ctx, gateway, vm)
 		fmt.Println("Verified 1048577-byte streaming upload, download, removal and NotFound")
 
+		By("checking terminal resize, input and background process ownership")
+		verifyBrokerTerminal(ctx, gateway, vm)
+		verifyBrokerProcess(ctx, gateway, vm)
+		fmt.Println("Verified PTY resize and input, early guest exit, process cancellation and handle retirement")
+
 		By("observing expiry on the original connection and renewal through fresh discovery")
 		stat := func(c gwpb.SandboxGatewayClient) codes.Code {
 			probe, cancel := context.WithTimeout(ctx, 8*time.Second)
@@ -261,6 +291,9 @@ var _ = Describe("Sandbox gateway on Firecracker", Label("gateway-guest"), func(
 			return status.Code(err)
 		}
 		Eventually(func() codes.Code { return stat(gateway) }, 135*time.Second, 2*time.Second).Should(Equal(codes.Unauthenticated))
+		// Revocation checks below rely on health requiring the same authentication.
+		_, err = healthpb.NewHealthClient(conn).Check(ctx, &healthpb.HealthCheckRequest{})
+		Expect(status.Code(err)).To(Equal(codes.Unauthenticated))
 		renewed, _, err := sandboxclient.New(ctx, k8s, key, opts)
 		Expect(err).NotTo(HaveOccurred())
 		defer func() { _ = renewed.Close() }()
@@ -294,7 +327,36 @@ var _ = Describe("Sandbox gateway on Firecracker", Label("gateway-guest"), func(
 		}, time.Minute, 2*time.Second).Should(Succeed())
 		Expect(stat(beforeReplacement)).To(Equal(codes.Unavailable))
 		fmt.Println("Verified same-name VM replacement, previous session denial and fresh guest access")
-	}, SpecTimeout(10*time.Minute))
+
+		By("checking broker key revocation and recovery without changing the controller key")
+		originalKey := brokerKey.Data["hmac-key"]
+		replacementKey := make([]byte, 32)
+		_, err = rand.Read(replacementKey)
+		Expect(err).NotTo(HaveOccurred())
+		for _, step := range []struct {
+			key  []byte
+			want codes.Code
+		}{{replacementKey, codes.Unauthenticated}, {originalKey, codes.OK}} {
+			brokerKey.Data["hmac-key"] = step.key
+			Expect(k8s.Update(ctx, brokerKey) == nil).To(BeTrue(), "could not update disposable broker key")
+			// Kubelet projects Secrets asynchronously. Rediscover for every read so
+			// an expired client cannot masquerade as successful key revocation.
+			Eventually(func(g Gomega) {
+				probe, cancel := context.WithTimeout(ctx, 8*time.Second)
+				defer cancel()
+				fresh, target, err := sandboxclient.New(probe, k8s, key, opts)
+				g.Expect(err).NotTo(HaveOccurred())
+				defer func() { _ = fresh.Close() }()
+				_, err = gwpb.NewSandboxGatewayClient(fresh).Stat(probe, &gwpb.StatRequest{Vm: target, Path: "/tmp"})
+				g.Expect(status.Code(err)).To(Equal(step.want))
+				// Authenticated health uses the same session but stops at the gateway.
+				health, err := healthpb.NewHealthClient(fresh).Check(probe, &healthpb.HealthCheckRequest{})
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(health.GetStatus()).To(Equal(healthpb.HealthCheckResponse_SERVING))
+			}, 3*time.Minute, 2*time.Second).Should(Succeed())
+		}
+		fmt.Println("Verified independent broker key rejection and recovery with gateway authentication intact")
+	}, SpecTimeout(16*time.Minute))
 })
 
 func verifyBrokerFileStream(ctx context.Context, gateway gwpb.SandboxGatewayClient, vm *gwpb.VMRef) {
@@ -334,5 +396,65 @@ func verifyBrokerFileStream(ctx context.Context, gateway gwpb.SandboxGatewayClie
 	_, err = gateway.Remove(ctx, &gwpb.RemoveRequest{Vm: vm, Path: path})
 	Expect(err).NotTo(HaveOccurred())
 	_, err = gateway.ReadFile(ctx, &gwpb.ReadFileRequest{Vm: vm, Path: path})
+	Expect(status.Code(err)).To(Equal(codes.NotFound))
+}
+
+func verifyBrokerTerminal(ctx context.Context, gateway gwpb.SandboxGatewayClient, vm *gwpb.VMRef) {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+
+	ts, err := gateway.Terminal(ctx)
+	Expect(err).NotTo(HaveOccurred())
+	script := "read -r v && printf 'REPLY:%s\\n' \"$v\" && stty size"
+	Expect(ts.Send(&gwpb.TerminalRequest{Vm: vm, Command: []string{"/bin/sh", "-c", script}, Rows: 40, Cols: 100})).To(Succeed())
+	Expect(ts.Send(&gwpb.TerminalRequest{Rows: 24, Cols: 80})).To(Succeed())
+	Expect(ts.Send(&gwpb.TerminalRequest{Input: []byte("VQ7\n")})).To(Succeed())
+
+	var out strings.Builder
+	for {
+		frame, err := ts.Recv()
+		Expect(err).NotTo(HaveOccurred())
+		out.Write(frame.GetOutput())
+		if frame.GetFinal() {
+			Expect(frame.GetExitCode()).To(BeZero())
+			break
+		}
+	}
+	// Leave input open. An early guest exit must still complete the RPC.
+	_, err = ts.Recv()
+	Expect(err).To(MatchError(io.EOF))
+	Expect(strings.Contains(out.String(), "REPLY:VQ7")).To(BeTrue(), "missing reply from the guest shell")
+	Expect(strings.Contains(out.String(), "24 80")).To(BeTrue(), "guest did not observe the PTY resize")
+}
+
+func verifyBrokerProcess(ctx context.Context, gateway gwpb.SandboxGatewayClient, vm *gwpb.VMRef) {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+
+	stream, err := gateway.RunProcess(ctx, &gwpb.ExecRequest{
+		Vm:             vm,
+		Command:        []string{"/bin/sleep", "60"},
+		TimeoutSeconds: 15,
+	})
+	Expect(err).NotTo(HaveOccurred())
+
+	first, err := stream.Recv()
+	Expect(err).NotTo(HaveOccurred())
+	handle := first.GetHandle()
+	Expect(handle != "" && !first.GetFinal()).To(BeTrue(), "launch must report a live handle")
+
+	request := &gwpb.CancelProcessRequest{Vm: vm, Handle: handle}
+	_, err = gateway.CancelProcess(ctx, request)
+	Expect(err).NotTo(HaveOccurred())
+
+	final, err := stream.Recv()
+	Expect(err).NotTo(HaveOccurred())
+	Expect(final.GetHandle() == handle && final.GetFinal() && final.GetCanceled()).
+		To(BeTrue(), "cancellation must retire the same handle with a canceled final event")
+
+	_, err = stream.Recv()
+	Expect(err).To(MatchError(io.EOF))
+
+	_, err = gateway.CancelProcess(ctx, request)
 	Expect(status.Code(err)).To(Equal(codes.NotFound))
 }
