@@ -137,6 +137,13 @@ spec:
 		DeferCleanup(func() { _ = pf.Process.Kill(); _ = pf.Wait() })
 		firewall := getenvOrDefault("IMP_E2E_EGRESS_BACKEND", "iptables")
 		Expect(firewall).To(BeElementOf("iptables", "nftables"))
+		denyChain := func(table, chain string) (string, string) {
+			if firewall == "nftables" {
+				// Both nft hooks share one chain. Count the exact destination.
+				return "imp_sandbox_fw", "sb_" + strings.TrimPrefix(chain, "IMP_SB_")
+			}
+			return table, chain
+		}
 		drops := func(table, chain, target string) uint64 {
 			var lines string
 			if firewall == "nftables" {
@@ -178,11 +185,7 @@ spec:
 		}
 		checkDenied := func(vm, ip, table, chain, target string) {
 			// A failed HTTP request alone does not establish enforcement.
-			if firewall == "nftables" {
-				// Both nft hooks share one chain. Count the exact destination.
-				table = "imp_sandbox_fw"
-				chain = "sb_" + strings.TrimPrefix(chain, "IMP_SB_")
-			}
+			table, chain = denyChain(table, chain)
 			before := drops(table, chain, target)
 			code, out, err := request(vm, ip)
 			Expect(err).NotTo(HaveOccurred())
@@ -328,17 +331,18 @@ spec:
 			startHTTP(p.ns, "peer")
 		}
 		controls := func(g Gomega) {
-			checkMarker := func(vm, ip, marker string) {
-				code, body, err := request(vm, ip)
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(code).To(BeZero())
-				g.Expect(strings.TrimSpace(body)).To(Equal(marker))
-			}
-			// Check both directions over routed guest links with the deny in
-			// place throughout. Each source /30 has just one guest.
 			for _, p := range pair {
-				checkMarker(name, p.ip, p.ns)
-				checkMarker(p.ns+"/peer", outside, "default")
+				// Pin the source outside the deny block. A node request
+				// using the local bridge address would block the reply.
+				body, err := utils.Run(exec.Command("docker", "exec", "imp-e2e-control-plane",
+					"curl", "-fsS", "--noproxy", "*", "--max-time", "3", "--interface", controlIP,
+					"http://"+p.ip+":8080/health"))
+				g.Expect(err).NotTo(HaveOccurred(), "node to %s: %s", p.ns, body)
+				g.Expect(strings.TrimSpace(body)).To(Equal(p.ns))
+				code, body, err := request(p.ns+"/peer", outside)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(code).To(BeZero(), "%s to outside guest: %s", p.ns, body)
+				g.Expect(strings.TrimSpace(body)).To(Equal("default"))
 				checkAllowed(g, p.ns+"/peer", controlIP)
 			}
 		}
@@ -347,6 +351,22 @@ spec:
 			checkDenied(p.ns+"/peer", pair[1-i].ip, "mangle", chainFor(p.cidr), peers)
 		}
 		controls(g)
+		// Check the reverse path separately. If the third VM cannot
+		// retrieve a marker, require evidence of a dropped reply from
+		// that peer. A timeout by itself is never a pass.
+		for _, p := range pair {
+			table, chain := denyChain("mangle", chainFor(p.cidr))
+			before := drops(table, chain, peers)
+			code, body, err := request(name, p.ip)
+			Expect(err).NotTo(HaveOccurred())
+			after := drops(table, chain, peers)
+			if code == 0 {
+				Expect(strings.TrimSpace(body)).To(Equal(p.ns))
+			} else {
+				Expect(after).To(BeNumerically(">", before), "outside guest to %s failed without a peer drop", p.ns)
+			}
+			GinkgoWriter.Printf("Outside guest to %s exit %d, peer range drops %d to %d\n", p.ns, code, before, after)
+		}
 		GinkgoWriter.Printf("Verified both peer denials with live guest endpoints and off-block controls on %s\n", firewall)
 
 		By("rechecking both network commands in the original runtime after guest image builds")
