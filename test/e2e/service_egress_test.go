@@ -3,6 +3,8 @@
 package e2e
 
 import (
+	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"net/netip"
 	"os"
@@ -136,6 +138,13 @@ spec:
 		DeferCleanup(func() { _ = pf.Process.Kill(); _ = pf.Wait() })
 		firewall := getenvOrDefault("IMP_E2E_EGRESS_BACKEND", "iptables")
 		Expect(firewall).To(BeElementOf("iptables", "nftables"))
+		denyChain := func(table, chain string) (string, string) {
+			if firewall == "nftables" {
+				// Both nft hooks share one chain. Count the exact destination.
+				return "imp_sandbox_fw", "sb_" + strings.TrimPrefix(chain, "IMP_SB_")
+			}
+			return table, chain
+		}
 		drops := func(table, chain, target string) uint64 {
 			var lines string
 			if firewall == "nftables" {
@@ -159,7 +168,11 @@ spec:
 					return 0, "", err
 				}
 			}
-			return execInVM(vm, "/bin/busybox", "wget", "-Y", "off", "-T", "3", "-q", "-O", "-", url)
+			ns, obj, qualified := strings.Cut(vm, "/")
+			if !qualified {
+				ns, obj = "default", vm
+			}
+			return execInNamespace(ns, obj, "/bin/busybox", "wget", "-Y", "off", "-T", "3", "-q", "-O", "-", url)
 		}
 		checkAllowed := func(g Gomega, vm, ip string) {
 			code, out, err := request(vm, ip)
@@ -173,11 +186,7 @@ spec:
 		}
 		checkDenied := func(vm, ip, table, chain, target string) {
 			// A failed HTTP request alone does not establish enforcement.
-			if firewall == "nftables" {
-				// Both nft hooks share one chain. Count the exact destination.
-				table = "imp_sandbox_fw"
-				chain = "sb_" + strings.TrimPrefix(chain, "IMP_SB_")
-			}
+			table, chain = denyChain(table, chain)
 			before := drops(table, chain, target)
 			code, out, err := request(vm, ip)
 			Expect(err).NotTo(HaveOccurred())
@@ -204,11 +213,14 @@ spec:
   image: docker.io/library/alpine:3.21
   tenancy: standard
 `)
-		DeferCleanup(func() { kubectl("delete", "impsandbox", sandbox, "-n", "default", "--ignore-not-found") })
+		removeBaseline := func() { kubectl("delete", "impsandbox", sandbox, "-n", "default", "--ignore-not-found") }
+		DeferCleanup(removeBaseline)
+		var baselineIP string
 		Eventually(func(g Gomega) {
 			phase, ip := vmPhaseAndIP(g, sandbox)
 			g.Expect(phase).To(Equal("Running"))
 			g.Expect(ip).NotTo(BeEmpty())
+			baselineIP = ip
 			code, _, err := execInVM(sandbox, "/bin/busybox", "true")
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(code).To(BeZero())
@@ -216,7 +228,10 @@ spec:
 
 		subnet, err := netip.ParsePrefix(kubectl("get", "impnetwork", sandbox+"-net", "-n", "default", "-o", "jsonpath={.spec.subnet}"))
 		Expect(err).NotTo(HaveOccurred())
-		chain := "IMP_SB_" + strings.NewReplacer(".", "_", "/", "_").Replace(subnet.String())
+		chainFor := func(cidr string) string {
+			return "IMP_SB_" + strings.NewReplacer(".", "_", "/", "_").Replace(cidr)
+		}
+		chain := chainFor(subnet.String())
 		rules := kubectl("get", "impnetwork", sandbox+"-net", "-n", "default", "-o", "jsonpath={.spec.firewall.denyCidrs[*]}")
 		Expect(strings.Fields(rules)).To(ContainElement(egressServiceRange))
 		pods, err := netip.ParsePrefix(kubectl("get", "node", vmNodeName(name), "-o", "jsonpath={.spec.podCIDR}"))
@@ -231,6 +246,17 @@ spec:
 		}
 		backend := endpoints[0]
 		g := NewWithT(GinkgoT())
+		checkNIC := func(ns, vm, ip string, network netip.Prefix) {
+			addr, err := netip.ParseAddr(ip)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(network.Contains(addr)).To(BeTrue())
+			code, raw, err := execInNamespace(ns, vm, "/bin/busybox", "ip", "addr", "show")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(code).To(BeZero(), "ip addr show failed in %s/%s", ns, vm)
+			Expect(singleGuestNIC(raw, netip.PrefixFrom(addr, network.Bits()).String())).To(Succeed(), "%s/%s", ns, vm)
+			GinkgoWriter.Printf("Verified single guest interface and assigned IPv4 prefix for %s/%s\n", ns, vm)
+		}
+		checkNIC("default", sandbox, baselineIP, subnet)
 		By("confirming the sandbox itself can reach the local control address")
 		checkAllowed(g, sandbox, controlIP)
 		checkAllowed(g, name, allowed)
@@ -258,11 +284,233 @@ spec:
 		checkAllowed(g, sandbox, controlIP)
 		GinkgoWriter.Printf("Sandbox local health control passed before and after denials on %s\n", firewall)
 
+		checkNIC("default", sandbox, baselineIP, subnet)
+
+		// Its rules are captured. Free its VM slot before adding the two
+		// peers so the fixture never needs four concurrent guests.
+		removeBaseline()
+
+		By("checking the peer destination rule on two dedicated networks in different namespaces")
+		// Exercise the packet path independently of Cilium admission. Mirror the
+		// generated baseline plus the reserved sandbox block on explicit networks.
+		const peers = "10.214.0.0/16"
+		Expect(strings.Fields(rules)).NotTo(ContainElement(peers))
+		deny, err := json.Marshal(append(strings.Fields(rules), peers))
+		Expect(err).NotTo(HaveOccurred())
+		startHTTP := func(ns, vm string) {
+			code, out, err := execInNamespace(ns, vm, "/bin/sh", "-ec", peerHTTP, "sh", ns)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(code).To(BeZero(), out)
+		}
+		startHTTP("default", name)
+		_, outside := vmPhaseAndIP(g, name)
+		Expect(outside).To(HavePrefix("10.45.0."))
+		type peer struct{ ns, cidr, ip string }
+		pair := []peer{{ns: "imp-peer-a", cidr: "10.214.1.0/30"}, {ns: "imp-peer-b", cidr: "10.214.1.4/30"}}
+		for i := range pair {
+			p := &pair[i]
+			kubectl("create", "namespace", p.ns)
+			DeferCleanup(func() { kubectl("delete", "namespace", p.ns, "--wait=false") })
+			create(fmt.Sprintf(`apiVersion: imp.dev/v1alpha1
+kind: ImpNetwork
+metadata:
+  namespace: %[1]s
+  name: peer
+spec:
+  subnet: %[2]s
+  nat:
+    enabled: true
+  firewall:
+    denyCidrs: %[3]s
+---
+apiVersion: sandbox.imp.dev/v1alpha1
+kind: ImpSandbox
+metadata:
+  namespace: %[1]s
+  name: peer
+spec:
+  classRef:
+    name: imp-e2e-egress
+  image: docker.io/library/nginx:alpine
+  networkRef:
+    name: peer
+`, p.ns, p.cidr, deny))
+			Eventually(func(g Gomega) {
+				phase, ip := vmPhaseAndIPInNamespace(g, p.ns, "peer")
+				g.Expect(phase).To(Equal("Running"))
+				addr, err := netip.ParseAddr(ip)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(netip.MustParsePrefix(p.cidr).Contains(addr)).To(BeTrue())
+				checkAllowed(g, p.ns+"/peer", controlIP)
+				p.ip = ip
+			}, "4m", "3s").Should(Succeed())
+			checkNIC(p.ns, "peer", p.ip, netip.MustParsePrefix(p.cidr))
+			startHTTP(p.ns, "peer")
+		}
+		controls := func(g Gomega) {
+			for _, p := range pair {
+				vm := p.ns + "/peer"
+				// Verify the actual listener and guest address independently
+				// of whether an incoming connection can get a reply.
+				for _, endpoint := range []struct{ ip, marker string }{{p.ip, p.ns}, {outside, "default"}} {
+					code, body, err := request(vm, endpoint.ip)
+					g.Expect(err).NotTo(HaveOccurred())
+					g.Expect(code).To(BeZero(), "%s to %s: %s", p.ns, endpoint.marker, body)
+					g.Expect(strings.TrimSpace(body)).To(Equal(endpoint.marker))
+				}
+				checkAllowed(g, vm, controlIP)
+			}
+		}
+		Eventually(controls, "45s", "1s").Should(Succeed())
+		for i, p := range pair {
+			checkDenied(p.ns+"/peer", pair[1-i].ip, "mangle", chainFor(p.cidr), peers)
+		}
+		controls(g)
+
+		// A client outside the block may still have a translated source.
+		// Account for these requests separately, after the egress checks.
+		// Query only the fixture listener in this guest. A prior half-open
+		// connection would make a later observation ambiguous.
+		pending := func(p peer) string {
+			endpoint := procHTTP(netip.MustParseAddr(p.ip))
+			code, out, err := execInNamespace(p.ns, "peer", "/bin/busybox", "awk", "-v", "endpoint="+endpoint,
+				`$2 == endpoint && $4 == "03" { print $3 }`, "/proc/net/tcp")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(code).To(BeZero(), out)
+			return strings.TrimSpace(out)
+		}
+		for _, p := range pair {
+			Expect(pending(p)).To(BeEmpty(), "stale SYN_RECV on %s", p.ns)
+			table, chain := denyChain("mangle", chainFor(p.cidr))
+			before := drops(table, chain, peers)
+			code, body, err := request(name, p.ip)
+			Expect(err).NotTo(HaveOccurred())
+			after := drops(table, chain, peers)
+			GinkgoWriter.Printf("Outside guest to %s exit %d, peer range drops %d to %d\n", p.ns, code, before, after)
+			if code == 0 {
+				Expect(strings.TrimSpace(body)).To(Equal(p.ns))
+			} else {
+				Expect(after).To(BeNumerically(">", before), "outside guest to %s failed without a peer drop", p.ns)
+				seen, err := pendingSource(pending(p))
+				Expect(err).NotTo(HaveOccurred(), "missing or ambiguous SYN_RECV on %s", p.ns)
+				gateway := netip.MustParsePrefix(p.cidr).Addr().Next()
+				GinkgoWriter.Printf("Reverse request to %s, client %s, SYN_RECV source %s, subnet gateway %s\n", p.ns, outside, seen, gateway)
+				Expect(seen).To(Equal(gateway), "unexplained return path on %s", p.ns)
+			}
+		}
+		for _, p := range pair {
+			checkNIC(p.ns, "peer", p.ip, netip.MustParsePrefix(p.cidr))
+		}
+		GinkgoWriter.Printf("Verified both peer denials with live guest endpoints and off-block controls on %s\n", firewall)
+
 		By("rechecking both network commands in the original runtime after guest image builds")
 		Expect(checkRuntimeTools()).To(Equal(runtimeID), "a restarted runtime could hide a broken tool")
-		GinkgoWriter.Printf("Runtime ip and BusyBox ip passed before and after both guest builds in the same container\n")
+		GinkgoWriter.Printf("Runtime ip and BusyBox ip passed before and after all guest builds in the same container\n")
 	})
 })
+
+// Read all links, including down interfaces with no addresses. A filtered
+// address query could hide a second path out of the guest.
+func singleGuestNIC(raw, expected string) error {
+	links, addresses := 0, 0
+	guest := false
+	for line := range strings.SplitSeq(raw, "\n") {
+		f := strings.Fields(line)
+		if len(f) == 0 {
+			continue
+		}
+		if strings.HasSuffix(f[0], ":") {
+			if len(f) < 2 || !strings.HasSuffix(f[1], ":") {
+				return fmt.Errorf("malformed guest link header")
+			}
+			guest = f[1] != "lo:"
+			if guest {
+				links++
+			}
+		} else if guest && f[0] == "inet" {
+			if len(f) < 2 || f[1] != expected {
+				return fmt.Errorf("expected guest IPv4 prefix %s", expected)
+			}
+			addresses++
+		}
+	}
+	if links != 1 || addresses != 1 {
+		return fmt.Errorf("expected one non-loopback link with one IPv4 address, got %d links and %d addresses", links, addresses)
+	}
+	return nil
+}
+
+func TestSingleGuestNIC(t *testing.T) {
+	const want = "192.0.2.2/30"
+	const lo = "1: lo: <LOOPBACK,UP> mtu 65536\n    inet 127.0.0.1/8 scope host lo\n"
+	const link = "2: ens3: <UP> mtu 1500\n"
+	const addr = "    inet " + want + " brd 192.0.2.3 scope global ens3\n"
+	good := lo + link + addr
+	if err := singleGuestNIC(good+"    inet6 fe80::1/64 scope link\n", want); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{
+		lo, lo + link, lo + addr + link, lo + "2:\n" + addr,
+		good + "3: eth1: <DOWN> mtu 1500\n", good + addr, good + "    inet\n",
+		strings.Replace(good, "/30", "/24", 1), strings.Replace(good, ".2/30", ".3/30", 1),
+	} {
+		if singleGuestNIC(bad, want) == nil {
+			t.Errorf("unexpectedly accepted %q", bad)
+		}
+	}
+}
+
+// The disposable x86 guest prints IPv4 in host order and the port as hex.
+func procHTTP(ip netip.Addr) string {
+	return fmt.Sprintf("%08X:1F90", binary.LittleEndian.Uint32(ip.AsSlice()))
+}
+
+func pendingSource(raw string) (netip.Addr, error) {
+	host, port, _ := strings.Cut(raw, ":")
+	ip, err := strconv.ParseUint(host, 16, 32)
+	p, portErr := strconv.ParseUint(port, 16, 16)
+	if len(host) != 8 || err != nil || len(port) != 4 || portErr != nil || p == 0 {
+		return netip.Addr{}, fmt.Errorf("expected one IPv4 source for pending HTTP connection, got %q", raw)
+	}
+	var b [4]byte
+	binary.LittleEndian.PutUint32(b[:], uint32(ip))
+	return netip.AddrFrom4(b), nil
+}
+
+func TestPendingSource(t *testing.T) {
+	if got := procHTTP(netip.MustParseAddr("10.214.1.2")); got != "0201D60A:1F90" {
+		t.Fatal(got)
+	}
+	for row, want := range map[string]string{"0101D60A:C001": "10.214.1.1", "0501D60A:9C40": "10.214.1.5", "02002D0A:C002": "10.45.0.2"} {
+		got, err := pendingSource(row)
+		if err != nil || got.String() != want {
+			t.Fatalf("%s: got %v, %v", row, got, err)
+		}
+	}
+	for _, bad := range []string{"", "0101D60A", "0101D60A:", "0101D60A:FFFF\n0501D60A:C002", "0101D60A:ZZZZ", "0101D60A:0000", "0101D60G:C001", "101D60A:C001"} {
+		if _, err := pendingSource(bad); err == nil {
+			t.Fatalf("accepted %q", bad)
+		}
+	}
+}
+
+// Use a separate PID file and keep the marker out of the nginx configuration.
+const peerHTTP = `printf %s "$1" >/tmp/imp-peer-health
+cat >/tmp/imp-peer.conf <<'CONF'
+pid /tmp/imp-peer.pid;
+error_log /tmp/imp-peer-error.log;
+events {}
+http {
+  access_log off;
+  server {
+    listen 8080;
+    location = /health { alias /tmp/imp-peer-health; }
+    location / { return 404; }
+  }
+}
+CONF
+nginx -t -q -c /tmp/imp-peer.conf
+exec nginx -c /tmp/imp-peer.conf`
 
 // Match only drops for this destination. Either backend can omit /32 on a host.
 func destinationDrops(lines, target string) (uint64, error) {
