@@ -171,6 +171,9 @@ var _ = BeforeSuite(func() {
 		// Non-KVM Kind has a single unlabeled node and no node agent.
 		sandboxCmd.Args = append(sandboxCmd.Args, "--set", "gateway.nodeSelector=null", "--set", "gateway.sessionTTL=30s")
 	}
+	if os.Getenv("IMP_E2E_INSPECT_KIND_GUEST") == "true" {
+		sandboxCmd.Args = append(sandboxCmd.Args, "--set", "gateway.sessionTTL=2m")
+	}
 	_, err = utils.RunWithTimeout(6*time.Minute, sandboxCmd)
 	Expect(err).NotTo(HaveOccurred(), "helm install imp-sandbox failed")
 

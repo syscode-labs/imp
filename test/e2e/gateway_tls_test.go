@@ -20,6 +20,7 @@ limitations under the License.
 package e2e
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -31,6 +32,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"time"
 
@@ -160,9 +162,9 @@ func checkInstalledGateway(name string) {
 // This spec runs only in the dedicated one-node Kind datapath fixture. The
 // gateway gets the VM and session from the controller, with no test identity.
 var _ = Describe("Sandbox gateway on Firecracker", Label("gateway-guest"), func() {
-	It("resolves the backing VM and runs a command through TLS and VSOCK", func(ctx SpecContext) {
-		if os.Getenv("IMP_E2E_REAL_AGENT") != "true" {
-			Skip("requires the real KVM agent")
+	It("executes, streams files and rechecks the session across renewal and VM replacement", func(ctx SpecContext) {
+		if os.Getenv("IMP_E2E_REAL_AGENT") != "true" || os.Getenv("IMP_E2E_INSPECT_KIND_GUEST") != "true" {
+			Skip("requires the isolated gateway guest Kind fixture")
 		}
 		scheme := runtime.NewScheme()
 		Expect(corev1.AddToScheme(scheme)).To(Succeed())
@@ -189,9 +191,7 @@ var _ = Describe("Sandbox gateway on Firecracker", Label("gateway-guest"), func(
 		}
 		Eventually(func() error { return k8s.Create(ctx, sb) }, time.Minute, 2*time.Second).Should(Succeed())
 		DeferCleanup(func(ctx SpecContext) { Expect(client.IgnoreNotFound(k8s.Delete(ctx, sb))).To(Succeed()) })
-		if os.Getenv("IMP_E2E_INSPECT_KIND_GUEST") == "true" {
-			DeferCleanup(inspectGatewayGuest)
-		}
+		DeferCleanup(inspectGatewayGuest)
 		opts := sandboxclient.Options{Authority: gatewayAuthority, CA: gatewayFixtureCA()}
 		key := client.ObjectKeyFromObject(sb)
 		By("waiting for a ready VM and a guest-confirmed response")
@@ -248,5 +248,91 @@ var _ = Describe("Sandbox gateway on Firecracker", Label("gateway-guest"), func(
 		_, err = gateway.ReadFile(ctx, &gwpb.ReadFileRequest{Vm: other, Path: path})
 		Expect(status.Code(err)).To(Equal(codes.PermissionDenied))
 		fmt.Println("Verified sandbox placement, TLS, guest echo, file round trip and foreign target denial through the runtime broker")
-	}, SpecTimeout(7*time.Minute))
+
+		By("streaming a file above the unary limit and verifying removal")
+		verifyBrokerFileStream(ctx, gateway, vm)
+		fmt.Println("Verified 1048577-byte streaming upload, download, removal and NotFound")
+
+		By("observing expiry on the original connection and renewal through fresh discovery")
+		stat := func(c gwpb.SandboxGatewayClient) codes.Code {
+			probe, cancel := context.WithTimeout(ctx, 8*time.Second)
+			defer cancel()
+			_, err := c.Stat(probe, &gwpb.StatRequest{Vm: vm, Path: "/tmp"})
+			return status.Code(err)
+		}
+		Eventually(func() codes.Code { return stat(gateway) }, 135*time.Second, 2*time.Second).Should(Equal(codes.Unauthenticated))
+		renewed, _, err := sandboxclient.New(ctx, k8s, key, opts)
+		Expect(err).NotTo(HaveOccurred())
+		defer func() { _ = renewed.Close() }()
+		beforeReplacement := gwpb.NewSandboxGatewayClient(renewed)
+		Expect(stat(beforeReplacement)).To(Equal(codes.OK))
+		fmt.Println("Verified expired connection rejection and controller renewal on the installed guest")
+
+		By("replacing only the owned backing VM and rejecting the still-valid previous session")
+		var original imp.ImpVM
+		Expect(k8s.Get(ctx, key, &original)).To(Succeed())
+		Expect(metav1.IsControlledBy(&original, sb)).To(BeTrue())
+		// A two-minute token renews after 80s. Observing expiry of its predecessor
+		// leaves about 80s to distinguish a stale VM binding from token expiry.
+		replaceCtx, stop := context.WithTimeout(ctx, time.Minute)
+		defer stop()
+		Expect(k8s.Delete(replaceCtx, &original, client.Preconditions{UID: &original.UID})).To(Succeed())
+		Eventually(func(g Gomega) {
+			attempt, cancel := context.WithTimeout(replaceCtx, 8*time.Second)
+			defer cancel()
+			var replacement imp.ImpVM
+			g.Expect(k8s.Get(attempt, key, &replacement)).To(Succeed())
+			g.Expect(replacement.UID).NotTo(Equal(original.UID))
+			g.Expect(metav1.IsControlledBy(&replacement, sb)).To(BeTrue())
+			fresh, target, err := sandboxclient.New(attempt, k8s, key, opts)
+			g.Expect(err).NotTo(HaveOccurred())
+			defer func() { _ = fresh.Close() }()
+			current := gwpb.NewSandboxGatewayClient(fresh)
+			info, err := current.Stat(attempt, &gwpb.StatRequest{Vm: target, Path: "/tmp"})
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(info.GetIsDir()).To(BeTrue())
+		}, time.Minute, 2*time.Second).Should(Succeed())
+		Expect(stat(beforeReplacement)).To(Equal(codes.Unavailable))
+		fmt.Println("Verified same-name VM replacement, previous session denial and fresh guest access")
+	}, SpecTimeout(10*time.Minute))
 })
+
+func verifyBrokerFileStream(ctx context.Context, gateway gwpb.SandboxGatewayClient, vm *gwpb.VMRef) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	const payloadSize = 1<<20 + 1
+	const chunkSize = 64 << 10
+	payload := make([]byte, payloadSize)
+	for i := range payload {
+		payload[i] = byte(i % 251)
+	}
+	path := fmt.Sprintf("/tmp/imp-e2e-stream-%d.bin", time.Now().UnixNano())
+
+	up, err := gateway.UploadFile(ctx)
+	Expect(err).NotTo(HaveOccurred())
+	Expect(up.Send(&gwpb.UploadFileRequest{Vm: vm, Path: path, Size: payloadSize})).To(Succeed())
+	for chunk := range slices.Chunk(payload, chunkSize) {
+		Expect(up.Send(&gwpb.UploadFileRequest{Content: chunk})).To(Succeed())
+	}
+	receipt, err := up.CloseAndRecv() // half-close commits per the wire contract
+	Expect(err).NotTo(HaveOccurred())
+	Expect(receipt.GetBytesWritten()).To(Equal(int64(payloadSize)))
+
+	down, err := gateway.DownloadFile(ctx, &gwpb.ReadFileRequest{Vm: vm, Path: path})
+	Expect(err).NotTo(HaveOccurred())
+	for chunk := range slices.Chunk(payload, chunkSize) {
+		frame, err := down.Recv()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(frame.GetSize()).To(Equal(int64(payloadSize)))
+		Expect(frame.GetTruncated()).To(BeFalse())
+		Expect(bytes.Equal(frame.GetContent(), chunk)).To(BeTrue(), "download chunk differs")
+	}
+	_, err = down.Recv()
+	Expect(err).To(MatchError(io.EOF))
+
+	_, err = gateway.Remove(ctx, &gwpb.RemoveRequest{Vm: vm, Path: path})
+	Expect(err).NotTo(HaveOccurred())
+	_, err = gateway.ReadFile(ctx, &gwpb.ReadFileRequest{Vm: vm, Path: path})
+	Expect(status.Code(err)).To(Equal(codes.NotFound))
+}
