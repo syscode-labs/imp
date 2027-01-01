@@ -396,7 +396,11 @@ func (r *ImpSandboxReconciler) ensureVM(ctx context.Context, sb *sandboxv1alpha1
 		vm.Labels = mergeLabels(vm.Labels, sandboxLabels(sb))
 		vm.Spec = impv1alpha1.ImpVMSpec{
 			// The scheduler owns placement. Admission rejects clearing a bound node.
-			NodeName:     vm.Spec.NodeName,
+			NodeName: vm.Spec.NodeName,
+			// Operators and the pressure controller can suspend the backing VM.
+			// Sandbox reconciliation must not resume it or reset its idle policy.
+			DesiredState: vm.Spec.DesiredState,
+			IdleTimeout:  vm.Spec.IdleTimeout,
 			TemplateRef:  sb.Spec.TemplateRef,
 			ClassRef:     sb.Spec.ClassRef,
 			Image:        sb.Spec.Image,
