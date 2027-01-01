@@ -195,6 +195,30 @@ jobs:
         if: inputs.gateway_guest
         uses: azure/setup-helm@v5
 
+      - name: Set up Node for the packaged guest client
+        if: inputs.gateway_guest
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Pack the guest client with its locked runtime dependencies
+        if: inputs.gateway_guest
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/imp-guest-sdk"
+          mkdir "$stage"
+          cp test/e2e/gateway_guest_sdk.mjs "$stage/"
+          cd sdk/typescript
+          npm ci --ignore-scripts --no-fund --no-audit
+          npm pack --pack-destination "$stage"
+          npm prune --offline --omit=dev --ignore-scripts --no-fund --no-audit
+          mv node_modules "$stage/"
+          pkg="$stage/node_modules/@syscode-labs/imp-sandbox"
+          mkdir -p "$pkg"
+          tar -xzf "$stage"/*.tgz --strip-components=1 -C "$pkg"
+          cmp ../../internal/proto/sandboxgateway/gateway.proto "$pkg/dist/.generated/gateway.proto"
+
       - name: Prepare the isolated gateway guest node
         if: inputs.gateway_guest
         env:
@@ -221,6 +245,7 @@ jobs:
         timeout-minutes: 35
         env:
           IMP_E2E_INSPECT_KIND_GUEST: "true"
+          IMP_E2E_PACKED_CLIENT: ${{ runner.temp }}/imp-guest-sdk/gateway_guest_sdk.mjs
         run: |
           set -euo pipefail
           make load-test-images KIND_CLUSTER=imp-e2e
