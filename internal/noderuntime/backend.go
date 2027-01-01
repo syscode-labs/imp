@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	impdevv1alpha1 "github.com/syscode-labs/imp/api/v1alpha1"
 	"github.com/syscode-labs/imp/internal/agent"
@@ -53,7 +54,16 @@ func (b *Backend) RefreshSandboxEgress(ctx context.Context, vm *impdevv1alpha1.I
 		return err
 	}
 	defer b.lifecycle.finish(op)
-	return b.Driver.RefreshSandboxEgress(ctx, vm)
+	// The RPC can outlive its caller. Share one deadline across the API
+	// read and all firewall commands. Keep the claim until the driver
+	// returns, even if a command takes longer to exit after cancellation.
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	err = b.Driver.RefreshSandboxEgress(ctx, vm)
+	if ctx.Err() != nil {
+		return fmt.Errorf("refresh sandbox egress: %w", ctx.Err())
+	}
+	return err
 }
 
 func (b *Backend) Stop(ctx context.Context, vm *impdevv1alpha1.ImpVM) error {

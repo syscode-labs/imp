@@ -3,10 +3,15 @@
 package network
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 // Capture only the commands emitted by the manager. Never touch the host firewall.
@@ -20,6 +25,9 @@ func recordFirewall(t *testing.T, backend string) func() string {
 	}
 	const script = `#!/bin/sh
 echo "$*" >> "$TRACE"
+case "$*" in
+ *"$BLOCK_ADD"*) if [ -n "$BLOCK_ADD" ]; then echo 1 > "$TRACE.ready"; read -r _ < "$TRACE.fifo"; fi ;;
+esac
 case "$*" in
  *"$FAIL_HOOK"*) if [ -n "$FAIL_HOOK" ]; then exit 2; fi ;;
 esac
@@ -50,6 +58,7 @@ exit 0
 	t.Setenv("PATH", dir)
 	t.Setenv("TRACE", logFile)
 	t.Setenv("FAIL_HOOK", "")
+	t.Setenv("BLOCK_ADD", "")
 	t.Setenv("PRESENT", "")
 	return func() string {
 		b, err := os.ReadFile(logFile)
@@ -57,6 +66,52 @@ exit 0
 			t.Fatal(err)
 		}
 		return string(b)
+	}
+}
+
+func TestCancelRunningDenyThenRetry(t *testing.T) {
+	for _, backend := range []string{"nftables", "iptables"} {
+		t.Run(backend, func(t *testing.T) {
+			trace := recordFirewall(t, backend)
+			t.Setenv("PRESENT", "yes")
+			const subnet, target = "192.0.2.0/24", "203.0.113.0/24"
+			t.Setenv("BLOCK_ADD", target)
+			// Keep the gate open through cancellation so EOF cannot release
+			// the shell builtin. No other process inherits the output pipe.
+			pipe := func(suffix string) *os.File {
+				path := os.Getenv("TRACE") + suffix
+				require.NoError(t, syscall.Mkfifo(path, 0600))
+				f, err := os.OpenFile(path, os.O_RDWR|syscall.O_NONBLOCK, 0)
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = f.Close() })
+				return f
+			}
+			ready := pipe(".ready")
+			pipe(".fifo")
+			m := NewLinuxNetManager()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- m.AddEgressDeny(ctx, subnet, []string{target}) }()
+			require.NoError(t, ready.SetReadDeadline(time.Now().Add(5*time.Second)))
+			_, err := ready.Read(make([]byte, 1))
+			require.NoError(t, err)
+			cancel()
+			select {
+			case err := <-done:
+				require.Error(t, err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("add ignored cancellation")
+			}
+			before := trace()
+			require.Equal(t, 1, strings.Count(before, target))
+			t.Setenv("BLOCK_ADD", "")
+			require.NoError(t, m.AddEgressDeny(t.Context(), subnet, []string{target}))
+			retry := trace()[len(before):]
+			require.Contains(t, retry, target)
+			require.NotContains(t, trace(), " -D ")
+			require.NotContains(t, trace(), "delete rule")
+		})
 	}
 }
 
