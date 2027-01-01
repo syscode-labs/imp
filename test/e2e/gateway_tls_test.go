@@ -48,6 +48,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	corev1 "k8s.io/api/core/v1"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/clientcmd"
@@ -455,8 +456,8 @@ func verifyGuestSuspend(ctx context.Context, k8s client.Client, sb, peer *sandbo
 	Expect(active.Err()).NotTo(HaveOccurred())
 	cancel()
 
-	By("interrupting pending peer terminals and verifying a fresh guest on the replacement runtime")
-	verifyRuntimeLoss(ctx, k8s, peer, opts)
+	By("interrupting active and pending peer calls and checking a new guest on the replacement runtime")
+	verifyRuntimeLoss(ctx, k8s, peer, path, opts)
 
 	By("resuming the original suspended VM from the same snapshot")
 	request(ctx, imp.VMDesiredStateRunning, imp.VMPhaseRunning)
@@ -523,7 +524,7 @@ func waitingTerminals(ctx context.Context, c gwpb.SandboxGatewayClient, vm *gwpb
 
 // This client comes from the disposable Kind node itself. Only replace the
 // runtime DaemonSet pod for this fixture, with a precondition on its exact UID.
-func verifyRuntimeLoss(ctx context.Context, k8s client.Client, sb *sandbox.ImpSandbox, opts sandboxclient.Options) {
+func verifyRuntimeLoss(ctx context.Context, k8s client.Client, sb *sandbox.ImpSandbox, path string, opts sandboxclient.Options) {
 	runtimePod := func(g Gomega) *corev1.Pod {
 		var pods corev1.PodList
 		g.Expect(k8s.List(ctx, &pods, client.InNamespace(namespace), client.MatchingLabels{"app.kubernetes.io/component": "runtime"})).To(Succeed())
@@ -546,14 +547,33 @@ func verifyRuntimeLoss(ctx context.Context, k8s client.Client, sb *sandbox.ImpSa
 	Eventually(func(g Gomega) { old = runtimePod(g) }, time.Minute, time.Second).Should(Succeed())
 	loss, cancel := context.WithTimeout(ctx, 40*time.Second)
 	defer cancel()
-	conn, vm, err := sandboxclient.New(loss, k8s, client.ObjectKeyFromObject(sb), opts)
+	key := client.ObjectKeyFromObject(sb)
+	var original imp.ImpVM
+	Expect(k8s.Get(loss, key, &original)).To(Succeed())
+	Expect(original.UID).NotTo(BeEmpty())
+	Expect(metav1.IsControlledBy(&original, sb)).To(BeTrue())
+	Expect(original.DeletionTimestamp).To(BeNil())
+	Expect(original.Spec.Lifecycle).To(Equal(imp.VMLifecyclePersistent))
+	Expect(original.Spec.RestartPolicy).To(BeNil())
+	Expect(original.Spec.NodeName).To(Equal(old.Spec.NodeName))
+	Expect(original.Status.Phase).To(Equal(imp.VMPhaseRunning))
+	conn, vm, err := sandboxclient.New(loss, k8s, key, opts)
 	Expect(err).NotTo(HaveOccurred())
 	defer func() { _ = conn.Close() }()
 	c := gwpb.NewSandboxGatewayClient(conn)
-	_, err = c.Stat(loss, &gwpb.StatRequest{Vm: vm, Path: "/tmp"})
+	marker, err := c.ReadFile(loss, &gwpb.ReadFileRequest{Vm: vm, Path: path})
 	Expect(err).NotTo(HaveOccurred())
+	Expect(marker.GetContent()).To(Equal([]byte(sb.UID)))
+
+	// Both calls have returned a guest frame and released their setup slots.
+	command := blockedGuestExec(loss, c, vm)
+	terminal := blockedTerminal(loss, c, vm)
 	pending := waitingTerminals(loss, c, vm)
 	Expect(k8s.Delete(loss, old, client.Preconditions{UID: &old.UID})).To(Succeed())
+	_, err = command.Recv()
+	Expect(status.Code(err)).To(Equal(codes.Unavailable))
+	_, err = terminal.Recv()
+	Expect(status.Code(err)).To(Equal(codes.Unavailable))
 	for range cap(pending) - 1 {
 		Expect(<-pending).To(Equal(codes.Unavailable))
 	}
@@ -576,7 +596,90 @@ func verifyRuntimeLoss(ctx context.Context, k8s client.Client, sb *sandbox.ImpSa
 	})
 	Expect(fresh.UID).NotTo(Equal(sb.UID))
 	waitForGuestEcho(ctx, k8s, fresh, opts)
+	probe, stop := context.WithTimeout(ctx, 10*time.Second)
+	defer stop()
+	after, target, err := sandboxclient.New(probe, k8s, client.ObjectKeyFromObject(fresh), opts)
+	Expect(err).NotTo(HaveOccurred())
+	defer func() { _ = after.Close() }()
+	Expect(target.GetNamespace()).To(Equal(fresh.Namespace))
+	Expect(target.GetVmName()).To(Equal(fresh.Name))
+	recovered := gwpb.NewSandboxGatewayClient(after)
+	_, err = recovered.ReadFile(probe, &gwpb.ReadFileRequest{Vm: target, Path: path})
+	Expect(status.Code(err)).To(Equal(codes.NotFound))
+	fmt.Println("Verified active command and terminal loss on runtime replacement and absent peer marker in the new guest")
 	fmt.Println("Verified runtime loss during 32 pending terminal setups and fresh guest access after restart")
+
+	// Discovery reads Kubernetes status. Check the actual guest separately
+	// before the test sends any event that could refresh that status.
+	previous, ref, err := sandboxclient.New(probe, k8s, key, opts)
+	discovered := err == nil
+	if discovered {
+		defer func() { _ = previous.Close() }()
+		Expect(ref.GetNamespace()).To(Equal(vm.GetNamespace()))
+		Expect(ref.GetVmName()).To(Equal(vm.GetVmName()))
+		_, err = gwpb.NewSandboxGatewayClient(previous).ReadFile(probe, &gwpb.ReadFileRequest{Vm: ref, Path: path})
+		Expect(status.Code(err)).To(Equal(codes.Unavailable))
+	} else {
+		// Independent reconciliation may already have withdrawn the target.
+		Expect(err.Error()).To(BeElementOf("sandbox has no ready VM and session", "backing VM ownership or placement is not current"))
+		var failed imp.ImpVM
+		Expect(k8s.Get(probe, key, &failed)).To(Succeed())
+		Expect(failed.UID).To(Equal(original.UID))
+		Expect(failed.Status.Phase).To(Equal(imp.VMPhaseFailed))
+	}
+	info, err := recovered.Stat(probe, &gwpb.StatRequest{Vm: target, Path: "/tmp"})
+	Expect(err).NotTo(HaveOccurred())
+	Expect(info.GetIsDir()).To(BeTrue())
+	Expect(probe.Err()).NotTo(HaveOccurred())
+	fmt.Printf("Verified original guest unavailable before watch probe and fresh guest directory, discovered=%t\n", discovered)
+
+	By("checking failure reporting for the same previously running peer")
+	var marked bool
+	Eventually(ctx, func(g Gomega) {
+		marked = checkLostPeer(g, ctx, k8s, sb, &original)
+	}, time.Minute, time.Second).Should(Succeed())
+	denied, _, err := sandboxclient.New(ctx, k8s, key, opts)
+	if denied != nil {
+		_ = denied.Close()
+	}
+	Expect(err).To(MatchError("sandbox has no ready VM and session"))
+	fmt.Printf("Verified original running peer Failed, sandbox VMFailed and discovery refusal, watch probe applied=%t\n", marked)
+}
+
+// Check the original VM only after the replacement runtime served a new guest.
+// A metadata event can trigger reconciliation. This does not time automatic detection.
+func checkLostPeer(g Gomega, ctx context.Context, k8s client.Client, sb *sandbox.ImpSandbox, original *imp.ImpVM) bool {
+	key := client.ObjectKeyFromObject(sb)
+	var vm imp.ImpVM
+	g.Expect(k8s.Get(ctx, key, &vm)).To(Succeed())
+	g.Expect(vm.UID).To(Equal(original.UID))
+	g.Expect(vm.Generation).To(Equal(original.Generation))
+	g.Expect(metav1.IsControlledBy(&vm, sb)).To(BeTrue())
+	g.Expect(vm.DeletionTimestamp).To(BeNil())
+	g.Expect(vm.Spec.NodeName).To(Equal(original.Spec.NodeName))
+	g.Expect(vm.Spec.Lifecycle).To(Equal(imp.VMLifecyclePersistent))
+	g.Expect(vm.Spec.RestartPolicy).To(BeNil())
+
+	const probe = "e2e.imp.dev/runtime-loss-probe"
+	g.Expect(original.Annotations).NotTo(HaveKey(probe))
+	marked := vm.Annotations[probe] == string(original.UID)
+	if vm.Status.Phase == imp.VMPhaseRunning && !marked {
+		g.Expect(vm.Annotations).NotTo(HaveKey(probe))
+		base := vm.DeepCopy()
+		metav1.SetMetaDataAnnotation(&vm.ObjectMeta, probe, string(original.UID))
+		g.Expect(k8s.Patch(ctx, &vm, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))).To(Succeed())
+	}
+	g.Expect(vm.Status.Phase).To(Equal(imp.VMPhaseFailed))
+	var current sandbox.ImpSandbox
+	g.Expect(k8s.Get(ctx, key, &current)).To(Succeed())
+	g.Expect(current.UID).To(Equal(sb.UID))
+	g.Expect(current.DeletionTimestamp).To(BeNil())
+	g.Expect(current.Status.VMName).To(Equal(vm.Name))
+	ready := apimeta.FindStatusCondition(current.Status.Conditions, "Ready")
+	g.Expect(ready).NotTo(BeNil())
+	g.Expect(ready.Status).To(Equal(metav1.ConditionFalse))
+	g.Expect(ready.Reason).To(Equal("VMFailed"))
+	return marked
 }
 
 // Check the admitted pod and its live filesystem after the guest echo succeeds.
