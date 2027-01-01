@@ -234,13 +234,17 @@ spec:
 // the process exit code plus the combined stdout+stderr NDJSON stream decoded to
 // plain text.
 func execInVM(vmName string, command ...string) (int32, string, error) {
+	return execInNamespace("default", vmName, command...)
+}
+
+func execInNamespace(ns, vmName string, command ...string) (int32, string, error) {
 	body, err := json.Marshal(map[string][]string{"command": command})
 	if err != nil {
 		return 0, "", err
 	}
 	client := &http.Client{Timeout: 20 * time.Second}
 	resp, err := client.Post( //nolint:noctx
-		fmt.Sprintf("http://localhost:19091/v1/exec/default/%s", vmName),
+		fmt.Sprintf("http://localhost:19091/v1/exec/%s/%s", ns, vmName),
 		"application/json", strings.NewReader(string(body)))
 	if err != nil {
 		return 0, "", err
@@ -279,7 +283,11 @@ func execInVM(vmName string, command ...string) (int32, string, error) {
 }
 
 func vmPhaseAndIP(g Gomega, name string) (string, string) {
-	out, err := utils.Run(exec.Command("kubectl", "get", "impvm", name, "-n", "default",
+	return vmPhaseAndIPInNamespace(g, "default", name)
+}
+
+func vmPhaseAndIPInNamespace(g Gomega, ns, name string) (string, string) {
+	out, err := utils.Run(exec.Command("kubectl", "get", "impvm", name, "-n", ns,
 		"-o", "jsonpath={.status.phase} {.status.ip}"))
 	g.Expect(err).NotTo(HaveOccurred())
 	parts := strings.Fields(strings.TrimSpace(out))

@@ -3,6 +3,7 @@
 package e2e
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/netip"
 	"os"
@@ -159,7 +160,11 @@ spec:
 					return 0, "", err
 				}
 			}
-			return execInVM(vm, "/bin/busybox", "wget", "-Y", "off", "-T", "3", "-q", "-O", "-", url)
+			ns, obj, qualified := strings.Cut(vm, "/")
+			if !qualified {
+				ns, obj = "default", vm
+			}
+			return execInNamespace(ns, obj, "/bin/busybox", "wget", "-Y", "off", "-T", "3", "-q", "-O", "-", url)
 		}
 		checkAllowed := func(g Gomega, vm, ip string) {
 			code, out, err := request(vm, ip)
@@ -216,7 +221,10 @@ spec:
 
 		subnet, err := netip.ParsePrefix(kubectl("get", "impnetwork", sandbox+"-net", "-n", "default", "-o", "jsonpath={.spec.subnet}"))
 		Expect(err).NotTo(HaveOccurred())
-		chain := "IMP_SB_" + strings.NewReplacer(".", "_", "/", "_").Replace(subnet.String())
+		chainFor := func(cidr string) string {
+			return "IMP_SB_" + strings.NewReplacer(".", "_", "/", "_").Replace(cidr)
+		}
+		chain := chainFor(subnet.String())
 		rules := kubectl("get", "impnetwork", sandbox+"-net", "-n", "default", "-o", "jsonpath={.spec.firewall.denyCidrs[*]}")
 		Expect(strings.Fields(rules)).To(ContainElement(egressServiceRange))
 		pods, err := netip.ParsePrefix(kubectl("get", "node", vmNodeName(name), "-o", "jsonpath={.spec.podCIDR}"))
@@ -258,11 +266,107 @@ spec:
 		checkAllowed(g, sandbox, controlIP)
 		GinkgoWriter.Printf("Sandbox local health control passed before and after denials on %s\n", firewall)
 
+		By("checking the peer destination rule on two dedicated networks in different namespaces")
+		// Exercise the packet path independently of Cilium admission. Mirror the
+		// generated baseline plus the reserved sandbox block on explicit networks.
+		const peers = "10.214.0.0/16"
+		Expect(strings.Fields(rules)).NotTo(ContainElement(peers))
+		deny, err := json.Marshal(append(strings.Fields(rules), peers))
+		Expect(err).NotTo(HaveOccurred())
+		startHTTP := func(ns, vm string) {
+			code, out, err := execInNamespace(ns, vm, "/bin/sh", "-ec", peerHTTP, "sh", ns)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(code).To(BeZero(), out)
+		}
+		startHTTP("default", name)
+		_, outside := vmPhaseAndIP(g, name)
+		Expect(outside).To(HavePrefix("10.45.0."))
+		type peer struct{ ns, cidr, ip string }
+		pair := []peer{{ns: "imp-peer-a", cidr: "10.214.1.0/30"}, {ns: "imp-peer-b", cidr: "10.214.1.4/30"}}
+		for i := range pair {
+			p := &pair[i]
+			kubectl("create", "namespace", p.ns)
+			DeferCleanup(func() { kubectl("delete", "namespace", p.ns, "--wait=false") })
+			create(fmt.Sprintf(`apiVersion: imp.dev/v1alpha1
+kind: ImpNetwork
+metadata:
+  namespace: %[1]s
+  name: peer
+spec:
+  subnet: %[2]s
+  nat:
+    enabled: true
+  firewall:
+    denyCidrs: %[3]s
+---
+apiVersion: sandbox.imp.dev/v1alpha1
+kind: ImpSandbox
+metadata:
+  namespace: %[1]s
+  name: peer
+spec:
+  classRef:
+    name: imp-e2e-egress
+  image: docker.io/library/nginx:alpine
+  networkRef:
+    name: peer
+`, p.ns, p.cidr, deny))
+			Eventually(func(g Gomega) {
+				phase, ip := vmPhaseAndIPInNamespace(g, p.ns, "peer")
+				g.Expect(phase).To(Equal("Running"))
+				addr, err := netip.ParseAddr(ip)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(netip.MustParsePrefix(p.cidr).Contains(addr)).To(BeTrue())
+				checkAllowed(g, p.ns+"/peer", controlIP)
+				p.ip = ip
+			}, "4m", "3s").Should(Succeed())
+			startHTTP(p.ns, "peer")
+		}
+		controls := func(g Gomega) {
+			checkMarker := func(vm, ip, marker string) {
+				code, body, err := request(vm, ip)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(code).To(BeZero())
+				g.Expect(strings.TrimSpace(body)).To(Equal(marker))
+			}
+			// Check both directions over routed guest links with the deny in
+			// place throughout. Each source /30 has just one guest.
+			for _, p := range pair {
+				checkMarker(name, p.ip, p.ns)
+				checkMarker(p.ns+"/peer", outside, "default")
+				checkAllowed(g, p.ns+"/peer", controlIP)
+			}
+		}
+		Eventually(controls, "45s", "1s").Should(Succeed())
+		for i, p := range pair {
+			checkDenied(p.ns+"/peer", pair[1-i].ip, "mangle", chainFor(p.cidr), peers)
+		}
+		controls(g)
+		GinkgoWriter.Printf("Verified both peer denials with live guest endpoints and off-block controls on %s\n", firewall)
+
 		By("rechecking both network commands in the original runtime after guest image builds")
 		Expect(checkRuntimeTools()).To(Equal(runtimeID), "a restarted runtime could hide a broken tool")
-		GinkgoWriter.Printf("Runtime ip and BusyBox ip passed before and after both guest builds in the same container\n")
+		GinkgoWriter.Printf("Runtime ip and BusyBox ip passed before and after all guest builds in the same container\n")
 	})
 })
+
+// Use a separate PID file and keep the marker out of the nginx configuration.
+const peerHTTP = `printf %s "$1" >/tmp/imp-peer-health
+cat >/tmp/imp-peer.conf <<'CONF'
+pid /tmp/imp-peer.pid;
+error_log /tmp/imp-peer-error.log;
+events {}
+http {
+  access_log off;
+  server {
+    listen 8080;
+    location = /health { alias /tmp/imp-peer-health; }
+    location / { return 404; }
+  }
+}
+CONF
+nginx -t -q -c /tmp/imp-peer.conf
+exec nginx -c /tmp/imp-peer.conf`
 
 // Match only drops for this destination. Either backend can omit /32 on a host.
 func destinationDrops(lines, target string) (uint64, error) {
