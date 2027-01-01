@@ -455,8 +455,8 @@ func verifyGuestSuspend(ctx context.Context, k8s client.Client, sb, peer *sandbo
 	Expect(active.Err()).NotTo(HaveOccurred())
 	cancel()
 
-	By("interrupting pending peer terminals and verifying a fresh guest on the replacement runtime")
-	verifyRuntimeLoss(ctx, k8s, peer, opts)
+	By("interrupting active and pending peer calls and checking a new guest on the replacement runtime")
+	verifyRuntimeLoss(ctx, k8s, peer, path, opts)
 
 	By("resuming the original suspended VM from the same snapshot")
 	request(ctx, imp.VMDesiredStateRunning, imp.VMPhaseRunning)
@@ -523,7 +523,7 @@ func waitingTerminals(ctx context.Context, c gwpb.SandboxGatewayClient, vm *gwpb
 
 // This client comes from the disposable Kind node itself. Only replace the
 // runtime DaemonSet pod for this fixture, with a precondition on its exact UID.
-func verifyRuntimeLoss(ctx context.Context, k8s client.Client, sb *sandbox.ImpSandbox, opts sandboxclient.Options) {
+func verifyRuntimeLoss(ctx context.Context, k8s client.Client, sb *sandbox.ImpSandbox, path string, opts sandboxclient.Options) {
 	runtimePod := func(g Gomega) *corev1.Pod {
 		var pods corev1.PodList
 		g.Expect(k8s.List(ctx, &pods, client.InNamespace(namespace), client.MatchingLabels{"app.kubernetes.io/component": "runtime"})).To(Succeed())
@@ -550,10 +550,19 @@ func verifyRuntimeLoss(ctx context.Context, k8s client.Client, sb *sandbox.ImpSa
 	Expect(err).NotTo(HaveOccurred())
 	defer func() { _ = conn.Close() }()
 	c := gwpb.NewSandboxGatewayClient(conn)
-	_, err = c.Stat(loss, &gwpb.StatRequest{Vm: vm, Path: "/tmp"})
+	marker, err := c.ReadFile(loss, &gwpb.ReadFileRequest{Vm: vm, Path: path})
 	Expect(err).NotTo(HaveOccurred())
+	Expect(marker.GetContent()).To(Equal([]byte(sb.UID)))
+
+	// Both calls have returned a guest frame and released their setup slots.
+	command := blockedGuestExec(loss, c, vm)
+	terminal := blockedTerminal(loss, c, vm)
 	pending := waitingTerminals(loss, c, vm)
 	Expect(k8s.Delete(loss, old, client.Preconditions{UID: &old.UID})).To(Succeed())
+	_, err = command.Recv()
+	Expect(status.Code(err)).To(Equal(codes.Unavailable))
+	_, err = terminal.Recv()
+	Expect(status.Code(err)).To(Equal(codes.Unavailable))
 	for range cap(pending) - 1 {
 		Expect(<-pending).To(Equal(codes.Unavailable))
 	}
@@ -576,6 +585,16 @@ func verifyRuntimeLoss(ctx context.Context, k8s client.Client, sb *sandbox.ImpSa
 	})
 	Expect(fresh.UID).NotTo(Equal(sb.UID))
 	waitForGuestEcho(ctx, k8s, fresh, opts)
+	probe, stop := context.WithTimeout(ctx, 10*time.Second)
+	defer stop()
+	after, target, err := sandboxclient.New(probe, k8s, client.ObjectKeyFromObject(fresh), opts)
+	Expect(err).NotTo(HaveOccurred())
+	defer func() { _ = after.Close() }()
+	Expect(target.GetNamespace()).To(Equal(fresh.Namespace))
+	Expect(target.GetVmName()).To(Equal(fresh.Name))
+	_, err = gwpb.NewSandboxGatewayClient(after).ReadFile(probe, &gwpb.ReadFileRequest{Vm: target, Path: path})
+	Expect(status.Code(err)).To(Equal(codes.NotFound))
+	fmt.Println("Verified active command and terminal loss on runtime replacement and absent peer marker in the new guest")
 	fmt.Println("Verified runtime loss during 32 pending terminal setups and fresh guest access after restart")
 }
 
