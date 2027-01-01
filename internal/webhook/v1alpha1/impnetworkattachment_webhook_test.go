@@ -282,3 +282,25 @@ func TestImpNetworkAttachmentWebhook_ValidateDelete_RunningVMDenied(t *testing.T
 		t.Errorf("expected force-delete override allowed, got: %v", err)
 	}
 }
+
+func TestImpNetworkAttachmentWebhook_SandboxControllerWithoutLabel(t *testing.T) {
+	vm := &impdevv1alpha1.ImpVM{
+		ObjectMeta: metav1.ObjectMeta{Name: "tiny-vm", Namespace: "default"},
+	}
+	att := newAttachment("lab-lan")
+	att.Spec.DHCP = &impdevv1alpha1.DHCPRequestSpec{Enabled: true}
+	for _, group := range []string{"other.example", "sandbox.imp.dev"} {
+		vm.OwnerReferences = []metav1.OwnerReference{{
+			APIVersion: group + "/v1alpha1", Kind: "ImpSandbox", Name: "demo", Controller: new(true),
+		}}
+		wh := attachmentWebhook(t, clusterConfigWithDefs(defUntagged()), vm)
+		_, err := wh.ValidateCreate(createRequest("bob"), att)
+		if group == "sandbox.imp.dev" {
+			if err == nil || !strings.Contains(err.Error(), "sandbox-owned") {
+				t.Fatalf("expected sandbox ownership denial, got %v", err)
+			}
+		} else if err != nil {
+			t.Fatalf("unexpected rejection for unrelated owner: %v", err)
+		}
+	}
+}

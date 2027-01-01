@@ -21,6 +21,7 @@ package e2e
 
 import (
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -143,7 +144,15 @@ spec:
 			Eventually(func(g Gomega) {
 				_, getErr := utils.Run(exec.Command("kubectl", "get", "impvm", sandboxName, "-n", namespace))
 				g.Expect(getErr).NotTo(HaveOccurred())
+				denied, err := utils.Run(exec.Command("kubectl", "get", "impnetwork", sandboxName+"-net",
+					"-n", namespace, "-o", "jsonpath={.spec.firewall.denyCidrs[*]}"))
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(strings.Fields(denied)).To(ContainElement(fixtureServiceCIDR))
 			}).Should(Succeed())
+
+			if os.Getenv("IMP_E2E_GATEWAY_TLS") == "true" {
+				checkInstalledGateway(sandboxName)
+			}
 
 			// Submit deletion without waiting for finalizers. The assertion below is
 			// responsible for verifying that finalization garbage-collects the VM.

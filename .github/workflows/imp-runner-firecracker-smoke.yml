@@ -1,0 +1,77 @@
+name: Imp Runner Firecracker Smoke
+
+on:
+  pull_request:
+    paths:
+      - 'hack/imp-runner-firecracker-smoke.sh'
+      - '.github/workflows/imp-runner-firecracker-smoke.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  firecracker-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Verify Docker, KVM and TAP support before building
+        run: |
+          set -euo pipefail
+          docker info >/dev/null || { echo "::error::Docker CLI or daemon unavailable"; exit 1; }
+          for tool in ip iptables sysctl mke2fs python3 realpath; do command -v "$tool"; done
+          sudo -n test -c /dev/kvm || { echo "::error::Missing KVM support (/dev/kvm)"; exit 1; }
+          sudo -n test -c /dev/net/tun || { echo "::error::Missing TAP support (/dev/net/tun)"; exit 1; }
+          sudo -n python3 - <<'PY'
+          import fcntl, os
+          with open("/dev/kvm", "rb+", buffering=0) as kvm:
+              if fcntl.ioctl(kvm, 0xAE00, 0) != 12:  # KVM_GET_API_VERSION
+                  raise SystemExit("Unsupported KVM API")
+              os.close(fcntl.ioctl(kvm, 0xAE01, 0))  # KVM_CREATE_VM
+          PY
+
+      - uses: actions/checkout@v4
+
+      - name: Checkout runner OCI layer sources
+        uses: actions/checkout@v4
+        with:
+          repository: syscode-labs/imp-runner-images
+          path: imp-runner-images
+          ref: 3754d326b94e1675ada6170f2280f1adfea6fcbc
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build the exact base and runner OCI inputs
+        env:
+          RUNNER_VERSION: 2.337.0
+          RUNNER_ARCH: x64
+          BASE_IMAGE: imp-runner-base:ci-${{ github.sha }}
+          RUNNER_IMAGE: imp-runner-layer:ci-${{ github.sha }}
+        run: |
+          ./imp-runner-images/build-runner-layer.sh
+          docker buildx build --platform linux/amd64 --load --tag "$BASE_IMAGE" imp-runner-images/base
+          docker buildx build --platform linux/amd64 --load --tag "$RUNNER_IMAGE" imp-runner-images/runner-layer
+          echo "BASE_IMAGE=$BASE_IMAGE" >> "$GITHUB_ENV"
+          echo "RUNNER_IMAGE=$RUNNER_IMAGE" >> "$GITHUB_ENV"
+
+      - name: Download the pinned Firecracker CI kernel and runtime
+        env:
+          FIRECRACKER_VERSION: v1.15.0
+        run: |
+          curl --fail --silent --show-error --location \
+            "https://github.com/firecracker-microvm/firecracker/releases/download/${FIRECRACKER_VERSION}/firecracker-${FIRECRACKER_VERSION}-x86_64.tgz" \
+            --output /tmp/firecracker.tgz
+          echo '00cadf7f21e709e939dc0c8d16e2d2ce7b975a62bec6c50f74b421cc8ab3cab4  /tmp/firecracker.tgz' | sha256sum -c -
+          tar -xzf /tmp/firecracker.tgz -C /tmp
+          echo "FIRECRACKER_BIN=/tmp/release-${FIRECRACKER_VERSION}-x86_64/firecracker-${FIRECRACKER_VERSION}-x86_64" >> "$GITHUB_ENV"
+          curl --fail --silent --show-error --location \
+            "https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/x86_64/vmlinux-6.1.155" \
+            --output /tmp/vmlinux.bin
+          echo 'e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2  /tmp/vmlinux.bin' | sha256sum -c -
+          echo "FIRECRACKER_KERNEL=/tmp/vmlinux.bin" >> "$GITHUB_ENV"
+
+      - name: Compose rootfs and boot guest smoke
+        run: |
+          sudo -n env BASE_IMAGE="$BASE_IMAGE" RUNNER_IMAGE="$RUNNER_IMAGE" \
+            FIRECRACKER_BIN="$FIRECRACKER_BIN" FIRECRACKER_KERNEL="$FIRECRACKER_KERNEL" \
+            hack/imp-runner-firecracker-smoke.sh

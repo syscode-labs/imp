@@ -852,6 +852,371 @@ func (*RemoveResponse) Descriptor() ([]byte, []int) {
 	return file_sandboxgateway_gateway_proto_rawDescGZIP(), []int{13}
 }
 
+// The first frame carries the target, path and total size without content.
+// Subsequent frames carry only content, in order. Half-close to commit.
+type UploadFileRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Vm            *VMRef                 `protobuf:"bytes,1,opt,name=vm,proto3" json:"vm,omitempty"`
+	Path          string                 `protobuf:"bytes,2,opt,name=path,proto3" json:"path,omitempty"`
+	Size          int64                  `protobuf:"varint,3,opt,name=size,proto3" json:"size,omitempty"`
+	Content       []byte                 `protobuf:"bytes,4,opt,name=content,proto3" json:"content,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *UploadFileRequest) Reset() {
+	*x = UploadFileRequest{}
+	mi := &file_sandboxgateway_gateway_proto_msgTypes[14]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *UploadFileRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*UploadFileRequest) ProtoMessage() {}
+
+func (x *UploadFileRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_sandboxgateway_gateway_proto_msgTypes[14]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use UploadFileRequest.ProtoReflect.Descriptor instead.
+func (*UploadFileRequest) Descriptor() ([]byte, []int) {
+	return file_sandboxgateway_gateway_proto_rawDescGZIP(), []int{14}
+}
+
+func (x *UploadFileRequest) GetVm() *VMRef {
+	if x != nil {
+		return x.Vm
+	}
+	return nil
+}
+
+func (x *UploadFileRequest) GetPath() string {
+	if x != nil {
+		return x.Path
+	}
+	return ""
+}
+
+func (x *UploadFileRequest) GetSize() int64 {
+	if x != nil {
+		return x.Size
+	}
+	return 0
+}
+
+func (x *UploadFileRequest) GetContent() []byte {
+	if x != nil {
+		return x.Content
+	}
+	return nil
+}
+
+// Start with a target, command and dimensions. Then send input or a resize.
+type TerminalRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Vm            *VMRef                 `protobuf:"bytes,1,opt,name=vm,proto3" json:"vm,omitempty"`
+	Command       []string               `protobuf:"bytes,2,rep,name=command,proto3" json:"command,omitempty"`
+	Rows          uint32                 `protobuf:"varint,3,opt,name=rows,proto3" json:"rows,omitempty"`
+	Cols          uint32                 `protobuf:"varint,4,opt,name=cols,proto3" json:"cols,omitempty"`
+	Input         []byte                 `protobuf:"bytes,5,opt,name=input,proto3" json:"input,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TerminalRequest) Reset() {
+	*x = TerminalRequest{}
+	mi := &file_sandboxgateway_gateway_proto_msgTypes[15]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TerminalRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TerminalRequest) ProtoMessage() {}
+
+func (x *TerminalRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_sandboxgateway_gateway_proto_msgTypes[15]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TerminalRequest.ProtoReflect.Descriptor instead.
+func (*TerminalRequest) Descriptor() ([]byte, []int) {
+	return file_sandboxgateway_gateway_proto_rawDescGZIP(), []int{15}
+}
+
+func (x *TerminalRequest) GetVm() *VMRef {
+	if x != nil {
+		return x.Vm
+	}
+	return nil
+}
+
+func (x *TerminalRequest) GetCommand() []string {
+	if x != nil {
+		return x.Command
+	}
+	return nil
+}
+
+func (x *TerminalRequest) GetRows() uint32 {
+	if x != nil {
+		return x.Rows
+	}
+	return 0
+}
+
+func (x *TerminalRequest) GetCols() uint32 {
+	if x != nil {
+		return x.Cols
+	}
+	return 0
+}
+
+func (x *TerminalRequest) GetInput() []byte {
+	if x != nil {
+		return x.Input
+	}
+	return nil
+}
+
+// A terminal combines stdout and stderr. Only the final frame has an exit code.
+type TerminalFrame struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Output        []byte                 `protobuf:"bytes,1,opt,name=output,proto3" json:"output,omitempty"`
+	ExitCode      int32                  `protobuf:"varint,2,opt,name=exit_code,json=exitCode,proto3" json:"exit_code,omitempty"`
+	Final         bool                   `protobuf:"varint,3,opt,name=final,proto3" json:"final,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TerminalFrame) Reset() {
+	*x = TerminalFrame{}
+	mi := &file_sandboxgateway_gateway_proto_msgTypes[16]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TerminalFrame) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TerminalFrame) ProtoMessage() {}
+
+func (x *TerminalFrame) ProtoReflect() protoreflect.Message {
+	mi := &file_sandboxgateway_gateway_proto_msgTypes[16]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TerminalFrame.ProtoReflect.Descriptor instead.
+func (*TerminalFrame) Descriptor() ([]byte, []int) {
+	return file_sandboxgateway_gateway_proto_rawDescGZIP(), []int{16}
+}
+
+func (x *TerminalFrame) GetOutput() []byte {
+	if x != nil {
+		return x.Output
+	}
+	return nil
+}
+
+func (x *TerminalFrame) GetExitCode() int32 {
+	if x != nil {
+		return x.ExitCode
+	}
+	return 0
+}
+
+func (x *TerminalFrame) GetFinal() bool {
+	if x != nil {
+		return x.Final
+	}
+	return false
+}
+
+// Keep the owning stream open. A final event also reports cancellation.
+type ProcessEvent struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Handle        string                 `protobuf:"bytes,1,opt,name=handle,proto3" json:"handle,omitempty"`
+	Final         bool                   `protobuf:"varint,2,opt,name=final,proto3" json:"final,omitempty"`
+	ExitCode      int32                  `protobuf:"varint,3,opt,name=exit_code,json=exitCode,proto3" json:"exit_code,omitempty"`
+	Canceled      bool                   `protobuf:"varint,4,opt,name=canceled,proto3" json:"canceled,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ProcessEvent) Reset() {
+	*x = ProcessEvent{}
+	mi := &file_sandboxgateway_gateway_proto_msgTypes[17]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ProcessEvent) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ProcessEvent) ProtoMessage() {}
+
+func (x *ProcessEvent) ProtoReflect() protoreflect.Message {
+	mi := &file_sandboxgateway_gateway_proto_msgTypes[17]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ProcessEvent.ProtoReflect.Descriptor instead.
+func (*ProcessEvent) Descriptor() ([]byte, []int) {
+	return file_sandboxgateway_gateway_proto_rawDescGZIP(), []int{17}
+}
+
+func (x *ProcessEvent) GetHandle() string {
+	if x != nil {
+		return x.Handle
+	}
+	return ""
+}
+
+func (x *ProcessEvent) GetFinal() bool {
+	if x != nil {
+		return x.Final
+	}
+	return false
+}
+
+func (x *ProcessEvent) GetExitCode() int32 {
+	if x != nil {
+		return x.ExitCode
+	}
+	return 0
+}
+
+func (x *ProcessEvent) GetCanceled() bool {
+	if x != nil {
+		return x.Canceled
+	}
+	return false
+}
+
+type CancelProcessRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Vm            *VMRef                 `protobuf:"bytes,1,opt,name=vm,proto3" json:"vm,omitempty"`
+	Handle        string                 `protobuf:"bytes,2,opt,name=handle,proto3" json:"handle,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CancelProcessRequest) Reset() {
+	*x = CancelProcessRequest{}
+	mi := &file_sandboxgateway_gateway_proto_msgTypes[18]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CancelProcessRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CancelProcessRequest) ProtoMessage() {}
+
+func (x *CancelProcessRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_sandboxgateway_gateway_proto_msgTypes[18]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CancelProcessRequest.ProtoReflect.Descriptor instead.
+func (*CancelProcessRequest) Descriptor() ([]byte, []int) {
+	return file_sandboxgateway_gateway_proto_rawDescGZIP(), []int{18}
+}
+
+func (x *CancelProcessRequest) GetVm() *VMRef {
+	if x != nil {
+		return x.Vm
+	}
+	return nil
+}
+
+func (x *CancelProcessRequest) GetHandle() string {
+	if x != nil {
+		return x.Handle
+	}
+	return ""
+}
+
+type CancelProcessResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CancelProcessResponse) Reset() {
+	*x = CancelProcessResponse{}
+	mi := &file_sandboxgateway_gateway_proto_msgTypes[19]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CancelProcessResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CancelProcessResponse) ProtoMessage() {}
+
+func (x *CancelProcessResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_sandboxgateway_gateway_proto_msgTypes[19]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CancelProcessResponse.ProtoReflect.Descriptor instead.
+func (*CancelProcessResponse) Descriptor() ([]byte, []int) {
+	return file_sandboxgateway_gateway_proto_rawDescGZIP(), []int{19}
+}
+
 var File_sandboxgateway_gateway_proto protoreflect.FileDescriptor
 
 const file_sandboxgateway_gateway_proto_rawDesc = "" +
@@ -907,14 +1272,45 @@ const file_sandboxgateway_gateway_proto_rawDesc = "" +
 	"\x02vm\x18\x01 \x01(\v2\x15.sandboxgateway.VMRefR\x02vm\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12\x1c\n" +
 	"\trecursive\x18\x03 \x01(\bR\trecursive\"\x10\n" +
-	"\x0eRemoveResponse2\xcb\x03\n" +
+	"\x0eRemoveResponse\"|\n" +
+	"\x11UploadFileRequest\x12%\n" +
+	"\x02vm\x18\x01 \x01(\v2\x15.sandboxgateway.VMRefR\x02vm\x12\x12\n" +
+	"\x04path\x18\x02 \x01(\tR\x04path\x12\x12\n" +
+	"\x04size\x18\x03 \x01(\x03R\x04size\x12\x18\n" +
+	"\acontent\x18\x04 \x01(\fR\acontent\"\x90\x01\n" +
+	"\x0fTerminalRequest\x12%\n" +
+	"\x02vm\x18\x01 \x01(\v2\x15.sandboxgateway.VMRefR\x02vm\x12\x18\n" +
+	"\acommand\x18\x02 \x03(\tR\acommand\x12\x12\n" +
+	"\x04rows\x18\x03 \x01(\rR\x04rows\x12\x12\n" +
+	"\x04cols\x18\x04 \x01(\rR\x04cols\x12\x14\n" +
+	"\x05input\x18\x05 \x01(\fR\x05input\"Z\n" +
+	"\rTerminalFrame\x12\x16\n" +
+	"\x06output\x18\x01 \x01(\fR\x06output\x12\x1b\n" +
+	"\texit_code\x18\x02 \x01(\x05R\bexitCode\x12\x14\n" +
+	"\x05final\x18\x03 \x01(\bR\x05final\"u\n" +
+	"\fProcessEvent\x12\x16\n" +
+	"\x06handle\x18\x01 \x01(\tR\x06handle\x12\x14\n" +
+	"\x05final\x18\x02 \x01(\bR\x05final\x12\x1b\n" +
+	"\texit_code\x18\x03 \x01(\x05R\bexitCode\x12\x1a\n" +
+	"\bcanceled\x18\x04 \x01(\bR\bcanceled\"U\n" +
+	"\x14CancelProcessRequest\x12%\n" +
+	"\x02vm\x18\x01 \x01(\v2\x15.sandboxgateway.VMRefR\x02vm\x12\x16\n" +
+	"\x06handle\x18\x02 \x01(\tR\x06handle\"\x17\n" +
+	"\x15CancelProcessResponse2\xef\x06\n" +
 	"\x0eSandboxGateway\x12@\n" +
 	"\x04Exec\x12\x1b.sandboxgateway.ExecRequest\x1a\x19.sandboxgateway.ExecFrame0\x01\x12M\n" +
 	"\bReadFile\x12\x1f.sandboxgateway.ReadFileRequest\x1a .sandboxgateway.ReadFileResponse\x12P\n" +
 	"\tWriteFile\x12 .sandboxgateway.WriteFileRequest\x1a!.sandboxgateway.WriteFileResponse\x12J\n" +
 	"\aListDir\x12\x1e.sandboxgateway.ListDirRequest\x1a\x1f.sandboxgateway.ListDirResponse\x12A\n" +
 	"\x04Stat\x12\x1b.sandboxgateway.StatRequest\x1a\x1c.sandboxgateway.StatResponse\x12G\n" +
-	"\x06Remove\x12\x1d.sandboxgateway.RemoveRequest\x1a\x1e.sandboxgateway.RemoveResponseB\xa6\x01\n" +
+	"\x06Remove\x12\x1d.sandboxgateway.RemoveRequest\x1a\x1e.sandboxgateway.RemoveResponse\x12T\n" +
+	"\n" +
+	"UploadFile\x12!.sandboxgateway.UploadFileRequest\x1a!.sandboxgateway.WriteFileResponse(\x01\x12S\n" +
+	"\fDownloadFile\x12\x1f.sandboxgateway.ReadFileRequest\x1a .sandboxgateway.ReadFileResponse0\x01\x12N\n" +
+	"\bTerminal\x12\x1f.sandboxgateway.TerminalRequest\x1a\x1d.sandboxgateway.TerminalFrame(\x010\x01\x12I\n" +
+	"\n" +
+	"RunProcess\x12\x1b.sandboxgateway.ExecRequest\x1a\x1c.sandboxgateway.ProcessEvent0\x01\x12\\\n" +
+	"\rCancelProcess\x12$.sandboxgateway.CancelProcessRequest\x1a%.sandboxgateway.CancelProcessResponseB\xa6\x01\n" +
 	"\x12com.sandboxgatewayB\fGatewayProtoP\x01Z*github.com/syscode-labs/imp/sandboxgateway\xa2\x02\x03SXX\xaa\x02\x0eSandboxgateway\xca\x02\x0eSandboxgateway\xe2\x02\x1aSandboxgateway\\GPBMetadata\xea\x02\x0eSandboxgatewayb\x06proto3"
 
 var (
@@ -929,22 +1325,28 @@ func file_sandboxgateway_gateway_proto_rawDescGZIP() []byte {
 	return file_sandboxgateway_gateway_proto_rawDescData
 }
 
-var file_sandboxgateway_gateway_proto_msgTypes = make([]protoimpl.MessageInfo, 14)
+var file_sandboxgateway_gateway_proto_msgTypes = make([]protoimpl.MessageInfo, 20)
 var file_sandboxgateway_gateway_proto_goTypes = []any{
-	(*VMRef)(nil),             // 0: sandboxgateway.VMRef
-	(*ExecRequest)(nil),       // 1: sandboxgateway.ExecRequest
-	(*ExecFrame)(nil),         // 2: sandboxgateway.ExecFrame
-	(*ReadFileRequest)(nil),   // 3: sandboxgateway.ReadFileRequest
-	(*ReadFileResponse)(nil),  // 4: sandboxgateway.ReadFileResponse
-	(*WriteFileRequest)(nil),  // 5: sandboxgateway.WriteFileRequest
-	(*WriteFileResponse)(nil), // 6: sandboxgateway.WriteFileResponse
-	(*ListDirRequest)(nil),    // 7: sandboxgateway.ListDirRequest
-	(*ListDirResponse)(nil),   // 8: sandboxgateway.ListDirResponse
-	(*GuestFileEntry)(nil),    // 9: sandboxgateway.GuestFileEntry
-	(*StatRequest)(nil),       // 10: sandboxgateway.StatRequest
-	(*StatResponse)(nil),      // 11: sandboxgateway.StatResponse
-	(*RemoveRequest)(nil),     // 12: sandboxgateway.RemoveRequest
-	(*RemoveResponse)(nil),    // 13: sandboxgateway.RemoveResponse
+	(*VMRef)(nil),                 // 0: sandboxgateway.VMRef
+	(*ExecRequest)(nil),           // 1: sandboxgateway.ExecRequest
+	(*ExecFrame)(nil),             // 2: sandboxgateway.ExecFrame
+	(*ReadFileRequest)(nil),       // 3: sandboxgateway.ReadFileRequest
+	(*ReadFileResponse)(nil),      // 4: sandboxgateway.ReadFileResponse
+	(*WriteFileRequest)(nil),      // 5: sandboxgateway.WriteFileRequest
+	(*WriteFileResponse)(nil),     // 6: sandboxgateway.WriteFileResponse
+	(*ListDirRequest)(nil),        // 7: sandboxgateway.ListDirRequest
+	(*ListDirResponse)(nil),       // 8: sandboxgateway.ListDirResponse
+	(*GuestFileEntry)(nil),        // 9: sandboxgateway.GuestFileEntry
+	(*StatRequest)(nil),           // 10: sandboxgateway.StatRequest
+	(*StatResponse)(nil),          // 11: sandboxgateway.StatResponse
+	(*RemoveRequest)(nil),         // 12: sandboxgateway.RemoveRequest
+	(*RemoveResponse)(nil),        // 13: sandboxgateway.RemoveResponse
+	(*UploadFileRequest)(nil),     // 14: sandboxgateway.UploadFileRequest
+	(*TerminalRequest)(nil),       // 15: sandboxgateway.TerminalRequest
+	(*TerminalFrame)(nil),         // 16: sandboxgateway.TerminalFrame
+	(*ProcessEvent)(nil),          // 17: sandboxgateway.ProcessEvent
+	(*CancelProcessRequest)(nil),  // 18: sandboxgateway.CancelProcessRequest
+	(*CancelProcessResponse)(nil), // 19: sandboxgateway.CancelProcessResponse
 }
 var file_sandboxgateway_gateway_proto_depIdxs = []int32{
 	0,  // 0: sandboxgateway.ExecRequest.vm:type_name -> sandboxgateway.VMRef
@@ -954,23 +1356,36 @@ var file_sandboxgateway_gateway_proto_depIdxs = []int32{
 	9,  // 4: sandboxgateway.ListDirResponse.entries:type_name -> sandboxgateway.GuestFileEntry
 	0,  // 5: sandboxgateway.StatRequest.vm:type_name -> sandboxgateway.VMRef
 	0,  // 6: sandboxgateway.RemoveRequest.vm:type_name -> sandboxgateway.VMRef
-	1,  // 7: sandboxgateway.SandboxGateway.Exec:input_type -> sandboxgateway.ExecRequest
-	3,  // 8: sandboxgateway.SandboxGateway.ReadFile:input_type -> sandboxgateway.ReadFileRequest
-	5,  // 9: sandboxgateway.SandboxGateway.WriteFile:input_type -> sandboxgateway.WriteFileRequest
-	7,  // 10: sandboxgateway.SandboxGateway.ListDir:input_type -> sandboxgateway.ListDirRequest
-	10, // 11: sandboxgateway.SandboxGateway.Stat:input_type -> sandboxgateway.StatRequest
-	12, // 12: sandboxgateway.SandboxGateway.Remove:input_type -> sandboxgateway.RemoveRequest
-	2,  // 13: sandboxgateway.SandboxGateway.Exec:output_type -> sandboxgateway.ExecFrame
-	4,  // 14: sandboxgateway.SandboxGateway.ReadFile:output_type -> sandboxgateway.ReadFileResponse
-	6,  // 15: sandboxgateway.SandboxGateway.WriteFile:output_type -> sandboxgateway.WriteFileResponse
-	8,  // 16: sandboxgateway.SandboxGateway.ListDir:output_type -> sandboxgateway.ListDirResponse
-	11, // 17: sandboxgateway.SandboxGateway.Stat:output_type -> sandboxgateway.StatResponse
-	13, // 18: sandboxgateway.SandboxGateway.Remove:output_type -> sandboxgateway.RemoveResponse
-	13, // [13:19] is the sub-list for method output_type
-	7,  // [7:13] is the sub-list for method input_type
-	7,  // [7:7] is the sub-list for extension type_name
-	7,  // [7:7] is the sub-list for extension extendee
-	0,  // [0:7] is the sub-list for field type_name
+	0,  // 7: sandboxgateway.UploadFileRequest.vm:type_name -> sandboxgateway.VMRef
+	0,  // 8: sandboxgateway.TerminalRequest.vm:type_name -> sandboxgateway.VMRef
+	0,  // 9: sandboxgateway.CancelProcessRequest.vm:type_name -> sandboxgateway.VMRef
+	1,  // 10: sandboxgateway.SandboxGateway.Exec:input_type -> sandboxgateway.ExecRequest
+	3,  // 11: sandboxgateway.SandboxGateway.ReadFile:input_type -> sandboxgateway.ReadFileRequest
+	5,  // 12: sandboxgateway.SandboxGateway.WriteFile:input_type -> sandboxgateway.WriteFileRequest
+	7,  // 13: sandboxgateway.SandboxGateway.ListDir:input_type -> sandboxgateway.ListDirRequest
+	10, // 14: sandboxgateway.SandboxGateway.Stat:input_type -> sandboxgateway.StatRequest
+	12, // 15: sandboxgateway.SandboxGateway.Remove:input_type -> sandboxgateway.RemoveRequest
+	14, // 16: sandboxgateway.SandboxGateway.UploadFile:input_type -> sandboxgateway.UploadFileRequest
+	3,  // 17: sandboxgateway.SandboxGateway.DownloadFile:input_type -> sandboxgateway.ReadFileRequest
+	15, // 18: sandboxgateway.SandboxGateway.Terminal:input_type -> sandboxgateway.TerminalRequest
+	1,  // 19: sandboxgateway.SandboxGateway.RunProcess:input_type -> sandboxgateway.ExecRequest
+	18, // 20: sandboxgateway.SandboxGateway.CancelProcess:input_type -> sandboxgateway.CancelProcessRequest
+	2,  // 21: sandboxgateway.SandboxGateway.Exec:output_type -> sandboxgateway.ExecFrame
+	4,  // 22: sandboxgateway.SandboxGateway.ReadFile:output_type -> sandboxgateway.ReadFileResponse
+	6,  // 23: sandboxgateway.SandboxGateway.WriteFile:output_type -> sandboxgateway.WriteFileResponse
+	8,  // 24: sandboxgateway.SandboxGateway.ListDir:output_type -> sandboxgateway.ListDirResponse
+	11, // 25: sandboxgateway.SandboxGateway.Stat:output_type -> sandboxgateway.StatResponse
+	13, // 26: sandboxgateway.SandboxGateway.Remove:output_type -> sandboxgateway.RemoveResponse
+	6,  // 27: sandboxgateway.SandboxGateway.UploadFile:output_type -> sandboxgateway.WriteFileResponse
+	4,  // 28: sandboxgateway.SandboxGateway.DownloadFile:output_type -> sandboxgateway.ReadFileResponse
+	16, // 29: sandboxgateway.SandboxGateway.Terminal:output_type -> sandboxgateway.TerminalFrame
+	17, // 30: sandboxgateway.SandboxGateway.RunProcess:output_type -> sandboxgateway.ProcessEvent
+	19, // 31: sandboxgateway.SandboxGateway.CancelProcess:output_type -> sandboxgateway.CancelProcessResponse
+	21, // [21:32] is the sub-list for method output_type
+	10, // [10:21] is the sub-list for method input_type
+	10, // [10:10] is the sub-list for extension type_name
+	10, // [10:10] is the sub-list for extension extendee
+	0,  // [0:10] is the sub-list for field type_name
 }
 
 func init() { file_sandboxgateway_gateway_proto_init() }
@@ -988,7 +1403,7 @@ func file_sandboxgateway_gateway_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_sandboxgateway_gateway_proto_rawDesc), len(file_sandboxgateway_gateway_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   14,
+			NumMessages:   20,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

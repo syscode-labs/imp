@@ -1,0 +1,344 @@
+//go:build e2e
+
+package e2e
+
+import (
+	"fmt"
+	"net/netip"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"testing"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+
+	"github.com/syscode-labs/imp/test/utils"
+)
+
+// A small part of Kind's static Service band leaves a dynamic Service as a control.
+const egressServiceRange = "10.96.0.40/29"
+
+var _ = Describe("Guest Service egress", Label("service-egress"), func() {
+	It("checks Service, translated Pod and local metadata destinations against guest policy", func() {
+		if os.Getenv("IMP_E2E_REAL_AGENT") != "true" || os.Getenv("IMP_E2E_SERVICE_EGRESS") != "true" {
+			Skip("requires the disposable service egress job")
+		}
+		kubectl := func(args ...string) string {
+			out, err := utils.Run(exec.Command("kubectl", args...))
+			Expect(err).NotTo(HaveOccurred())
+			return strings.TrimSpace(out)
+		}
+		Expect(kubectl("config", "current-context")).To(Equal("kind-imp-e2e"))
+		Expect(kubectl("get", "nodes", "-o", "jsonpath={.items[*].metadata.name}")).To(Equal("imp-e2e-control-plane"))
+		create := func(manifest string) {
+			cmd := exec.Command("kubectl", "create", "-f", "-")
+			cmd.Stdin = strings.NewReader(manifest)
+			_, err := utils.Run(cmd)
+			Expect(err).NotTo(HaveOccurred())
+		}
+		By("creating three disposable Service addresses for the same local CoreDNS health endpoint")
+		service := func(name, clusterIP string) string {
+			create(fmt.Sprintf(`apiVersion: v1
+kind: Service
+metadata:
+  name: %s
+  namespace: kube-system
+spec:
+  clusterIP: %q
+  selector:
+    k8s-app: kube-dns
+  ports:
+  - port: 8080
+    targetPort: 8080
+`, name, clusterIP))
+			DeferCleanup(func() { kubectl("delete", "svc", name, "-n", "kube-system", "--ignore-not-found") })
+			ip, err := netip.ParseAddr(kubectl("get", "svc", name, "-n", "kube-system", "-o", "jsonpath={.spec.clusterIP}"))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(ip.Is4()).To(BeTrue())
+			return ip.String()
+		}
+		prefix := netip.MustParsePrefix(egressServiceRange)
+		ranged := service("imp-e2e-range", prefix.Addr().Next().String())
+		allowed := service("imp-e2e-allow", "")
+		denied := service("imp-e2e-deny", "")
+		Expect(prefix.Contains(netip.MustParseAddr(ranged))).To(BeTrue())
+		Expect(prefix.Contains(netip.MustParseAddr(allowed))).To(BeFalse())
+		Expect(allowed).NotTo(Equal(denied))
+		const name = "imp-e2e-egress"
+		By("checking the runtime network tools before either guest image is built")
+		runtimePod := kubectl("get", "pods", "-n", namespace, "-l", "app.kubernetes.io/component=runtime", "-o", "jsonpath={.items[0].metadata.name}")
+		Expect(runtimePod).NotTo(BeEmpty())
+		runtimeExec := func(args ...string) string {
+			return kubectl(append([]string{"exec", "-n", namespace, runtimePod, "--"}, args...)...)
+		}
+		checkRuntimeTools := func() string {
+			for _, cmd := range [][]string{{"ip"}, {"/bin/busybox", "ip"}} {
+				out := runtimeExec(append(cmd, "-4", "addr", "show", "dev", "lo")...)
+				_, err := localHealthURL(out, metadataIP)
+				Expect(err).NotTo(HaveOccurred())
+			}
+			id := kubectl("get", "pod", runtimePod, "-n", namespace, "-o", "jsonpath={.status.containerStatuses[0].containerID}")
+			Expect(id).NotTo(BeEmpty())
+			return id
+		}
+		runtimeID := checkRuntimeTools()
+
+		By("starting one guest with a deny rule for only the second Service")
+		DeferCleanup(func() {
+			kubectl("delete", "impvm", name, "-n", "default", "--ignore-not-found")
+			kubectl("delete", "impnetwork", name, "-n", "default", "--ignore-not-found")
+			kubectl("delete", "impvmclass", name, "--ignore-not-found")
+		})
+		create(fmt.Sprintf(`apiVersion: imp.dev/v1alpha1
+kind: ImpVMClass
+metadata:
+  name: imp-e2e-egress
+spec:
+  vcpu: 1
+  memoryMiB: 256
+  diskGiB: 1
+---
+apiVersion: imp.dev/v1alpha1
+kind: ImpNetwork
+metadata:
+  name: imp-e2e-egress
+  namespace: default
+spec:
+  subnet: 10.45.0.0/24
+  firewall:
+    denyCidrs:
+    - %s/32
+---
+apiVersion: imp.dev/v1alpha1
+kind: ImpVM
+metadata:
+  name: imp-e2e-egress
+  namespace: default
+spec:
+  classRef:
+    name: imp-e2e-egress
+  networkRef:
+    name: imp-e2e-egress
+  image: docker.io/library/nginx:alpine
+`, denied))
+		Eventually(func(g Gomega) {
+			phase, ip := vmPhaseAndIP(g, name)
+			g.Expect(phase).To(Equal("Running"))
+			g.Expect(ip).To(HavePrefix("10.45.0."))
+		}, "4m", "3s").Should(Succeed())
+
+		pod := agentPodOnNode(vmNodeName(name))
+		Expect(pod).NotTo(BeEmpty())
+		pf := exec.Command("kubectl", "port-forward", "pod/"+pod, "19091:9091", "-n", namespace)
+		Expect(pf.Start()).To(Succeed())
+		DeferCleanup(func() { _ = pf.Process.Kill(); _ = pf.Wait() })
+		firewall := getenvOrDefault("IMP_E2E_EGRESS_BACKEND", "iptables")
+		Expect(firewall).To(BeElementOf("iptables", "nftables"))
+		drops := func(table, chain, target string) uint64 {
+			var lines string
+			if firewall == "nftables" {
+				lines = runtimeExec("nft", "-n", "list", "chain", "ip", table, chain)
+			} else {
+				lines = runtimeExec("iptables", "-t", table, "-n", "-v", "-x", "-L", chain)
+			}
+			count, err := destinationDrops(lines, target)
+			Expect(err).NotTo(HaveOccurred(), "%s/%s", table, chain)
+			return count
+		}
+		request := func(vm, ip string) (int32, string, error) {
+			url := "http://" + ip + ":8080/health"
+			if ip == metadataIP || ip == controlIP {
+				loopback, err := utils.Run(exec.Command("docker", "exec", "imp-e2e-control-plane", "ip", "-4", "addr", "show", "dev", "lo"))
+				if err != nil {
+					return 0, "", err
+				}
+				url, err = localHealthURL(loopback, ip)
+				if err != nil {
+					return 0, "", err
+				}
+			}
+			return execInVM(vm, "/bin/busybox", "wget", "-Y", "off", "-T", "3", "-q", "-O", "-", url)
+		}
+		checkAllowed := func(g Gomega, vm, ip string) {
+			code, out, err := request(vm, ip)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(code).To(BeZero(), out)
+			if ip == metadataIP || ip == controlIP {
+				g.Expect(strings.TrimSpace(out)).To(BeEmpty())
+			} else {
+				g.Expect(strings.TrimSpace(out)).To(Equal("OK"))
+			}
+		}
+		checkDenied := func(vm, ip, table, chain, target string) {
+			// A failed HTTP request alone does not establish enforcement.
+			if firewall == "nftables" {
+				// Both nft hooks share one chain. Count the exact destination.
+				table = "imp_sandbox_fw"
+				chain = "sb_" + strings.TrimPrefix(chain, "IMP_SB_")
+			}
+			before := drops(table, chain, target)
+			code, out, err := request(vm, ip)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(code).NotTo(BeZero(), out)
+			after := drops(table, chain, target)
+			Expect(after).To(BeNumerically(">", before))
+			GinkgoWriter.Printf("Guest %s HTTP denied, %s %s/%s destination %s drop count %d to %d\n", vm, firewall, table, chain, target, before, after)
+		}
+		By("verifying guest HTTP access around a pre-DNAT denial of the second ClusterIP")
+		Eventually(func(g Gomega) { checkAllowed(g, name, allowed) }, "90s", "2s").Should(Succeed())
+		checkDenied(name, denied, "mangle", "IMP_SB_10_45_0_0_24", denied+"/32")
+		checkAllowed(NewWithT(GinkgoT()), name, allowed)
+
+		By("starting a sandbox with a controller-generated network and Pod CIDR deny policy")
+		const sandbox = "imp-e2e-pod-deny"
+		create(`apiVersion: sandbox.imp.dev/v1alpha1
+kind: ImpSandbox
+metadata:
+  name: imp-e2e-pod-deny
+  namespace: default
+spec:
+  classRef:
+    name: imp-e2e-egress
+  image: docker.io/library/alpine:3.21
+  tenancy: standard
+`)
+		DeferCleanup(func() { kubectl("delete", "impsandbox", sandbox, "-n", "default", "--ignore-not-found") })
+		Eventually(func(g Gomega) {
+			phase, ip := vmPhaseAndIP(g, sandbox)
+			g.Expect(phase).To(Equal("Running"))
+			g.Expect(ip).NotTo(BeEmpty())
+			code, _, err := execInVM(sandbox, "/bin/busybox", "true")
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(code).To(BeZero())
+		}, "4m", "3s").Should(Succeed())
+
+		subnet, err := netip.ParsePrefix(kubectl("get", "impnetwork", sandbox+"-net", "-n", "default", "-o", "jsonpath={.spec.subnet}"))
+		Expect(err).NotTo(HaveOccurred())
+		chain := "IMP_SB_" + strings.NewReplacer(".", "_", "/", "_").Replace(subnet.String())
+		rules := kubectl("get", "impnetwork", sandbox+"-net", "-n", "default", "-o", "jsonpath={.spec.firewall.denyCidrs[*]}")
+		Expect(strings.Fields(rules)).To(ContainElement(egressServiceRange))
+		pods, err := netip.ParsePrefix(kubectl("get", "node", vmNodeName(name), "-o", "jsonpath={.spec.podCIDR}"))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(pods.Addr().Is4()).To(BeTrue())
+		Expect(pods.Contains(netip.MustParseAddr(allowed))).To(BeFalse())
+		endpoints := strings.Fields(kubectl("get", "endpointslices", "-n", "kube-system", "-l", "kubernetes.io/service-name=imp-e2e-allow",
+			"-o", "jsonpath={.items[*].endpoints[?(@.conditions.ready==true)].addresses[*]}"))
+		Expect(endpoints).NotTo(BeEmpty())
+		for _, ip := range endpoints {
+			Expect(pods.Contains(netip.MustParseAddr(ip))).To(BeTrue())
+		}
+		backend := endpoints[0]
+		g := NewWithT(GinkgoT())
+		By("confirming the sandbox itself can reach the local control address")
+		checkAllowed(g, sandbox, controlIP)
+		checkAllowed(g, name, allowed)
+		checkAllowed(g, name, backend)
+		By("requiring a pre-DNAT drop for a Service inside the configured range")
+		checkAllowed(g, name, ranged)
+		checkDenied(sandbox, ranged, "mangle", chain, egressServiceRange)
+		checkAllowed(g, name, ranged)
+		GinkgoWriter.Printf("Guest HTTP OK before and after configured Service range denial\n")
+		By("requiring a post-DNAT Pod drop when the sandbox requests the working Service")
+		checkDenied(sandbox, allowed, "filter", chain, pods.String())
+		By("requiring a pre-DNAT Pod drop when the sandbox requests a ready backend directly")
+		checkDenied(sandbox, backend, "mangle", chain, pods.String())
+		checkAllowed(g, name, backend)
+		checkAllowed(g, name, allowed)
+		GinkgoWriter.Printf("Guest HTTP OK via Service and direct Pod before and after sandbox denials\n")
+
+		By("requiring a pre-DNAT drop for the node-local metadata fixture")
+		Expect(strings.Fields(rules)).To(ContainElement(metadataIP + "/32"))
+		checkAllowed(g, name, metadataIP)
+		checkDenied(sandbox, metadataIP, "mangle", chain, metadataIP+"/32")
+		checkAllowed(g, name, metadataIP)
+		GinkgoWriter.Printf("Local metadata health control passed before and after sandbox denial\n")
+
+		checkAllowed(g, sandbox, controlIP)
+		GinkgoWriter.Printf("Sandbox local health control passed before and after denials on %s\n", firewall)
+
+		By("rechecking both network commands in the original runtime after guest image builds")
+		Expect(checkRuntimeTools()).To(Equal(runtimeID), "a restarted runtime could hide a broken tool")
+		GinkgoWriter.Printf("Runtime ip and BusyBox ip passed before and after both guest builds in the same container\n")
+	})
+})
+
+// Match only drops for this destination. Either backend can omit /32 on a host.
+func destinationDrops(lines, target string) (uint64, error) {
+	for _, line := range strings.Split(lines, "\n") {
+		f := strings.Fields(line)
+		if len(f) == 9 && f[0] == "ip" && f[1] == "daddr" && strings.TrimSuffix(f[2], "/32") == strings.TrimSuffix(target, "/32") &&
+			f[3] == "counter" && f[4] == "packets" && f[6] == "bytes" && f[8] == "drop" {
+			return strconv.ParseUint(f[5], 10, 64)
+		}
+		if len(f) >= 9 && f[2] == "DROP" && strings.TrimSuffix(f[8], "/32") == strings.TrimSuffix(target, "/32") {
+			return strconv.ParseUint(f[0], 10, 64)
+		}
+	}
+	return 0, fmt.Errorf("missing destination drop for %s", target)
+}
+
+func TestDestinationDrops(t *testing.T) {
+	const sample = ` pkts bytes target prot opt in out source destination
+   19  1120 ACCEPT all -- * * 0.0.0.0/0 192.0.2.0/24
+   13   800 DROP all -- * * 192.0.2.0/24 198.51.100.1
+    0     0 DROP all -- * * 0.0.0.0/0 192.0.2.0/24
+    7   400 DROP all -- * * 0.0.0.0/0 203.0.113.5/32`
+	for target, want := range map[string]uint64{"192.0.2.0/24": 0, "198.51.100.1/32": 13, "203.0.113.5/32": 7} {
+		if got, err := destinationDrops(sample, target); err != nil || got != want {
+			t.Errorf("%s got %d, %v, want %d", target, got, err, want)
+		}
+	}
+	for _, input := range []string{sample, "bad 0 DROP all -- * * 0.0.0.0/0 192.0.2.0/25"} {
+		if _, err := destinationDrops(input, "192.0.2.0/25"); err == nil {
+			t.Error("missing or invalid counter must fail")
+		}
+	}
+}
+
+const (
+	metadataIP = "169.254.169.254"
+	controlIP  = "192.0.2.42"
+)
+
+func localHealthURL(loopback, ip string) (string, error) {
+	// Only the disposable Kind node may answer. The runtime shares its network
+	// namespace and already serves an empty health response on port 8082.
+	if (ip != metadataIP && ip != controlIP) || !strings.Contains(loopback, "inet "+ip+"/32 ") {
+		return "", fmt.Errorf("missing Kind loopback health fixture")
+	}
+	return "http://" + ip + ":8082/healthz", nil
+}
+
+func TestLocalHealthFixture(t *testing.T) {
+	for _, ip := range []string{metadataIP, controlIP} {
+		for _, loopback := range []string{"", "inet 127.0.0.1/8 scope host lo", "inet " + ip + "/16 scope link lo", "inet 192.0.2.43/32 scope global lo"} {
+			if url, err := localHealthURL(loopback, ip); err == nil || url != "" {
+				t.Fatalf("accepted missing or wrong loopback alias %q", loopback)
+			}
+		}
+		url, err := localHealthURL("1: lo: <LOOPBACK,UP>\n    inet "+ip+"/32 scope global lo\n", ip)
+		if err != nil || url != "http://"+ip+":8082/healthz" {
+			t.Fatalf("local health fixture: %q, %v", url, err)
+		}
+	}
+}
+
+func TestNftDestinationDrops(t *testing.T) {
+	const sample = `ip daddr 192.0.2.1 counter packets 12 bytes 720 drop
+    ip daddr 192.0.2.0/24 counter packets 0 bytes 0 drop
+    ip daddr 192.0.2.10 counter packets 2 bytes 120 accept
+    ip saddr 192.0.2.10 counter packets 3 bytes 180 drop
+    ip daddr 192.0.2.10 drop`
+	for target, want := range map[string]uint64{"192.0.2.1/32": 12, "192.0.2.0/24": 0} {
+		if got, err := destinationDrops(sample, target); err != nil || got != want {
+			t.Errorf("%s got %d, %v, want %d", target, got, err, want)
+		}
+	}
+	for _, input := range []string{sample, "ip daddr 192.0.2.10 counter packets bad bytes 7 drop"} {
+		if _, err := destinationDrops(input, "192.0.2.10/32"); err == nil {
+			t.Error("accepted a missing or invalid nftables drop counter")
+		}
+	}
+}

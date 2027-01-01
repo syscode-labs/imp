@@ -248,7 +248,11 @@ func (s *Server) Close() error {
 	return err
 }
 
-type VMArgs struct{ VM *impdevv1alpha1.ImpVM }
+type VMArgs struct {
+	VM *impdevv1alpha1.ImpVM
+	// Opt in so older clients still get an RPC error rather than a zero PID.
+	AcceptStoppedError bool
+}
 type SnapshotArgs struct {
 	VM      *impdevv1alpha1.ImpVM
 	DestDir string
@@ -256,12 +260,35 @@ type SnapshotArgs struct {
 type PIDArgs struct{ PID int64 }
 type KeyArgs struct{ Key string }
 type Empty struct{}
-type StartReply struct{ PID int64 }
+type StartReply struct {
+	PID          int64
+	StoppedError string
+}
+
+// StoppedRestoreError is returned only after the runtime verified absence
+// of a running or recoverable process while holding the lifecycle claim.
+type StoppedRestoreError struct{ Cause error }
+
+func (e *StoppedRestoreError) Error() string      { return e.Cause.Error() }
+func (e *StoppedRestoreError) Unwrap() error      { return e.Cause }
+func (*StoppedRestoreError) RestoreStopped() bool { return true }
+
 type StateReply struct{ State VMState }
 type SnapshotReply struct{ Result SnapshotResult }
 type AliveReply struct{ Alive bool }
 type LinkStatsReply struct{ Bytes uint64 }
-type WakeHitsReply struct{ IPs []string }
+
+// Older peers use an empty request and only the IPs field in the reply.
+// Gob ignores extra fields, so only upgraded pairs opt into replay.
+type WakeHitsArgs struct {
+	Replay bool
+	Ack    uint64
+}
+type WakeHitsReply struct {
+	Neighbors []network.NeighborRequest
+	IPs       []string
+	Sequence  uint64
+}
 type VSockReply struct {
 	Path  string
 	Found bool
@@ -297,10 +324,23 @@ type FDBArgs struct {
 	Entries       []network.FDBEntry
 }
 
-type rpcService struct{ backend Backend }
+type rpcService struct {
+	backend Backend
+
+	// One node agent consumes the stream. Keep at most one batch until the
+	// agent confirms delivery. A socket can close while the backend waits.
+	wakeMu       sync.Mutex
+	wakeSequence uint64
+	unacked      WakeHitsReply
+}
 
 func (s *rpcService) Start(args VMArgs, reply *StartReply) error {
 	pid, err := s.backend.Start(context.Background(), args.VM)
+	var stopped *StoppedRestoreError
+	if args.AcceptStoppedError && errors.As(err, &stopped) {
+		reply.StoppedError = err.Error()
+		return nil
+	}
 	reply.PID = pid
 	return err
 }
@@ -368,10 +408,37 @@ func (s *rpcService) LinkStats(args TAPArgs, reply *LinkStatsReply) error {
 	return err
 }
 
-func (s *rpcService) WakeHits(_ Empty, reply *WakeHitsReply) error {
-	ips, err := s.backend.WakeHits(context.Background())
-	reply.IPs = ips
-	return err
+func (s *rpcService) WakeHits(args WakeHitsArgs, reply *WakeHitsReply) error {
+	// Serialize overlapping requests from a disconnect and a new reader.
+	// This lock is private to WakeHits, never shared with VM operations.
+	s.wakeMu.Lock()
+	defer s.wakeMu.Unlock()
+	if s.unacked.Sequence != 0 && args.Ack != s.unacked.Sequence {
+		*reply = s.unacked
+		if !args.Replay {
+			s.unacked = WakeHitsReply{} // Legacy agents drain on read.
+		}
+		return nil
+	}
+	s.unacked = WakeHitsReply{}
+	// Older peers see only IPs. Never flatten scoped lookups into that field.
+	var err error
+	if source, ok := s.backend.(interface {
+		WakeBatch(context.Context) (WakeHitsReply, error)
+	}); ok {
+		*reply, err = source.WakeBatch(context.Background())
+	} else {
+		reply.IPs, err = s.backend.WakeHits(context.Background())
+	}
+	if err != nil {
+		return err
+	}
+	if args.Replay && (len(reply.IPs) > 0 || len(reply.Neighbors) > 0) {
+		s.wakeSequence++
+		reply.Sequence = s.wakeSequence
+		s.unacked = *reply
+	}
+	return nil
 }
 
 // Client invokes a node runtime through its Unix socket.
@@ -389,14 +456,25 @@ func (c *Client) call(ctx context.Context, method string, args, reply any) error
 	defer conn.Close() //nolint:errcheck // connection is no longer useful after RPC call
 	rpcClient := rpc.NewClient(conn)
 	defer rpcClient.Close() //nolint:errcheck // connection close above owns cleanup
-	return rpcClient.Call("Runtime."+method, args, reply)
+	// DialContext only controls connection establishment. A canceled client
+	// can leave an in-flight operation without canceling the runtime's work.
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	err = rpcClient.Call("Runtime."+method, args, reply)
+	if err != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
 }
 
 // Start requests a VM be running and returns its runtime PID.
 func (c *Client) Start(ctx context.Context, vm *impdevv1alpha1.ImpVM) (int64, error) {
 	var reply StartReply
-	if err := c.call(ctx, "Start", VMArgs{VM: vm}, &reply); err != nil {
+	if err := c.call(ctx, "Start", VMArgs{VM: vm, AcceptStoppedError: true}, &reply); err != nil {
 		return 0, err
+	}
+	if reply.StoppedError != "" {
+		return 0, &StoppedRestoreError{Cause: errors.New(reply.StoppedError)}
 	}
 	return reply.PID, nil
 }
@@ -492,4 +570,12 @@ func (c *Client) WakeHits(ctx context.Context) ([]string, error) {
 		return nil, err
 	}
 	return reply.IPs, nil
+}
+
+// NextWakeHits acknowledges the last fully processed batch and waits for
+// traffic. Start with ack zero so a reconnect recovers an undelivered batch.
+func (c *Client) NextWakeHits(ctx context.Context, ack uint64) (WakeHitsReply, error) {
+	var reply WakeHitsReply
+	err := c.call(ctx, "WakeHits", WakeHitsArgs{Replay: true, Ack: ack}, &reply)
+	return reply, err
 }

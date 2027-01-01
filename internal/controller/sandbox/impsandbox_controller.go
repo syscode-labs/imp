@@ -21,10 +21,10 @@ package sandbox
 
 import (
 	"context"
-	"crypto/subtle"
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"strconv"
 	"time"
 
@@ -77,11 +77,17 @@ const generatedSubnetBase = "10.214"
 // If multi-VM sandboxes are ever introduced, this becomes configurable.
 const generatedSubnetPrefixLen = 30
 
+// DefaultSessionTTL bounds the lifetime of a gateway bearer.
+const DefaultSessionTTL = 15 * time.Minute
+
 // ImpSandboxReconciler reconciles ImpSandbox objects into owned base-group
 // ImpVM and ImpNetwork resources.
 type ImpSandboxReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
+
+	// ServiceCIDRs holds the cluster's configured IPv4 Service ranges.
+	ServiceCIDRs ServiceCIDRs
 
 	// Recorder emits Kubernetes events for sandbox lifecycle milestones.
 	Recorder record.EventRecorder //nolint:staticcheck
@@ -93,6 +99,8 @@ type ImpSandboxReconciler struct {
 	// controller mints per-sandbox session tokens with it. Empty disables
 	// session-secret minting (gateway-less installs).
 	SessionHMACKey []byte
+	// SessionTTL can shorten the default bearer lifetime.
+	SessionTTL time.Duration
 }
 
 // +kubebuilder:rbac:groups=sandbox.imp.dev,resources=impsandboxes,verbs=get;list;watch;create;update;patch;delete
@@ -173,6 +181,9 @@ func (r *ImpSandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	if err := r.Get(ctx, types.NamespacedName{Namespace: sb.Namespace, Name: vmName}, vm); err != nil {
 		return ctrl.Result{}, err
 	}
+	if err := r.checkVMOwner(ctx, sb, vm); err != nil {
+		return ctrl.Result{}, err
+	}
 	if vm.Status.Phase == "" && vm.Generation == 1 {
 		r.Recorder.Event(sb, corev1.EventTypeNormal, EventReasonVMCreated,
 			fmt.Sprintf("Created ImpVM %s/%s on network %s", sb.Namespace, vmName, networkName))
@@ -195,60 +206,66 @@ func (r *ImpSandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		setReadyFromPhase(s, vm.Status.Phase)
 	})
 
-	if len(r.SessionHMACKey) > 0 {
-		if err := r.ensureSessionSecret(ctx, sb); err != nil {
-			return ctrl.Result{}, err
-		}
-	}
-
 	log.Info("Reconciled sandbox", "vm", vmName, "network", networkName, "tenancy", effective)
-	return ctrl.Result{}, nil
+	if len(r.SessionHMACKey) == 0 {
+		return ctrl.Result{}, nil
+	}
+	return r.ensureSessionSecret(ctx, sb)
 }
 
-// sessionSecretName is the per-sandbox Secret carrying the data-plane token.
 func sessionSecretName(sandboxName string) string { return sandboxName + "-session" }
 
-// ensureSessionSecret creates or reconciles the per-sandbox session token
-// Secret. The token is deterministic HMAC(clusterKey, sandboxUID): the
-// Secret exists so SDKs with namespace read access can fetch it; the
-// gateway verifies by recomputation, so deleting the Secret revokes SDK
-// access without touching the gateway.
-func (r *ImpSandboxReconciler) ensureSessionSecret(ctx context.Context, sb *sandboxv1alpha1.ImpSandbox) error {
-	token := sandboxgateway.Token(r.SessionHMACKey, string(sb.UID), sb.Namespace, sb.Name)
-	desired := func(sec *corev1.Secret) {
-		sec.Type = corev1.SecretTypeOpaque
-		sec.Data = map[string][]byte{"token": []byte(token)}
+// Renew after two thirds of the lifetime. Reconciles between renewals keep
+// the same deadline so unrelated VM updates never postpone a refresh.
+func (r *ImpSandboxReconciler) ensureSessionSecret(ctx context.Context, sb *sandboxv1alpha1.ImpSandbox) (ctrl.Result, error) {
+	ttl := r.SessionTTL
+	if ttl == 0 {
+		ttl = DefaultSessionTTL
 	}
-
-	existing := &corev1.Secret{}
-	err := r.Get(ctx, client.ObjectKey{Namespace: sb.Namespace, Name: sessionSecretName(sb.Name)}, existing)
-	switch {
-	case apierrors.IsNotFound(err):
-		sec := &corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      sessionSecretName(sb.Name),
-				Namespace: sb.Namespace,
-				Labels:    sandboxLabels(sb),
-			},
-		}
-		desired(sec)
+	key := client.ObjectKey{Namespace: sb.Namespace, Name: sessionSecretName(sb.Name)}
+	sec := &corev1.Secret{}
+	err := r.Get(ctx, key, sec)
+	create := apierrors.IsNotFound(err)
+	if err != nil && !create {
+		return ctrl.Result{}, err
+	}
+	if create {
+		sec.ObjectMeta = metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace, Labels: sandboxLabels(sb)}
 		if err := controllerutil.SetControllerReference(sb, sec, r.Scheme); err != nil {
-			return err
+			return ctrl.Result{}, err
 		}
-		return r.Create(ctx, sec)
-	case err != nil:
-		return err
+	} else {
+		if !metav1.IsControlledBy(sec, sb) {
+			return ctrl.Result{}, fmt.Errorf("session Secret %s is not owned by this sandbox", key)
+		}
+		if expiry, valid := sandboxgateway.SessionExpiry(r.SessionHMACKey, string(sb.UID), sb.Namespace, sb.Name, string(sec.Data["token"])); valid {
+			remaining := time.Until(expiry)
+			if remaining > ttl/3 && remaining <= ttl {
+				return ctrl.Result{RequeueAfter: remaining - ttl/3}, nil
+			}
+		}
 	}
-
-	if subtle.ConstantTimeCompare(existing.Data["token"], []byte(token)) == 1 {
-		return nil
+	expiry := time.Now().Add(ttl).Truncate(time.Second)
+	token, err := sandboxgateway.IssueSession(r.SessionHMACKey, string(sb.UID), sb.Namespace, sb.Name, expiry)
+	if err != nil {
+		return ctrl.Result{}, err
 	}
-	before := existing.DeepCopy()
-	desired(existing)
-	if err := controllerutil.SetControllerReference(sb, existing, r.Scheme); err != nil {
-		return err
+	sec.Type = corev1.SecretTypeOpaque
+	if sec.Data == nil {
+		sec.Data = make(map[string][]byte)
 	}
-	return r.Patch(ctx, existing, client.MergeFrom(before))
+	sec.Data["token"] = []byte(token)
+	if create {
+		err = r.Create(ctx, sec)
+	} else {
+		// The chart grants update. Keep the resource version read above so
+		// the API rejects concurrent writes or a replacement Secret.
+		err = r.Update(ctx, sec)
+	}
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{RequeueAfter: max(time.Second, time.Until(expiry)-ttl/3)}, nil
 }
 
 func (r *ImpSandboxReconciler) reconcileDelete(ctx context.Context, sb *sandboxv1alpha1.ImpSandbox) (ctrl.Result, error) {
@@ -258,19 +275,18 @@ func (r *ImpSandboxReconciler) reconcileDelete(ctx context.Context, sb *sandboxv
 	// owner-reference GC is delayed.
 	vm := &impv1alpha1.ImpVM{}
 	err := r.Get(ctx, types.NamespacedName{Namespace: sb.Namespace, Name: sb.Name}, vm)
-	switch {
-	case err == nil:
+	if err != nil && !apierrors.IsNotFound(err) {
+		return ctrl.Result{}, err
+	}
+	if err == nil && metav1.IsControlledBy(vm, sb) {
 		if vm.DeletionTimestamp.IsZero() {
-			if delErr := r.Delete(ctx, vm); delErr != nil && !apierrors.IsNotFound(delErr) {
+			pre := client.Preconditions{UID: &vm.UID, ResourceVersion: &vm.ResourceVersion}
+			if delErr := r.Delete(ctx, vm, pre); delErr != nil && !apierrors.IsNotFound(delErr) {
 				return ctrl.Result{}, delErr
 			}
 		}
 		log.Info("Waiting for backing ImpVM to terminate before releasing sandbox")
 		return ctrl.Result{RequeueAfter: retryInterval}, nil
-	case apierrors.IsNotFound(err):
-		// proceed
-	default:
-		return ctrl.Result{}, err
 	}
 
 	if controllerutil.ContainsFinalizer(sb, sandboxFinalizer) {
@@ -337,18 +353,29 @@ func (r *ImpSandboxReconciler) ensureNetwork(ctx context.Context, sb *sandboxv1a
 
 	existing := &impv1alpha1.ImpNetwork{}
 	err := r.Get(ctx, client.ObjectKey{Namespace: sb.Namespace, Name: name}, existing)
-	if err == nil {
+	if err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
+	found := err == nil
+	if found && !metav1.IsControlledBy(existing, sb) {
+		return fmt.Errorf("generated network %s is not owned by this sandbox", name)
+	}
+	// Never create or replace a firewall from a partial view of the cluster.
+	desired, err := r.baselineDenyCIDRs(ctx)
+	if err != nil {
+		return err
+	}
+	if found {
 		before := existing.DeepCopy()
-		desired := r.baselineDenyCIDRs(ctx)
+		if existing.Spec.Firewall != nil && slices.Equal(existing.Spec.Firewall.DenyCIDRs, desired) {
+			return nil
+		}
 		if existing.Spec.Firewall == nil {
 			existing.Spec.Firewall = &impv1alpha1.FirewallSpec{DenyCIDRs: desired}
 		} else {
 			existing.Spec.Firewall.DenyCIDRs = desired
 		}
-		return r.Patch(ctx, existing, client.MergeFrom(before))
-	}
-	if !apierrors.IsNotFound(err) {
-		return err
+		return r.Patch(ctx, existing, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
 	}
 
 	subnet, err := r.allocateSubnet(ctx)
@@ -367,7 +394,7 @@ func (r *ImpSandboxReconciler) ensureNetwork(ctx context.Context, sb *sandboxv1a
 			Subnet: subnet.cidr,
 			NAT:    impv1alpha1.NATSpec{Enabled: true},
 			Firewall: &impv1alpha1.FirewallSpec{
-				DenyCIDRs: r.baselineDenyCIDRs(ctx),
+				DenyCIDRs: desired,
 			},
 		},
 	}
@@ -385,6 +412,8 @@ func (r *ImpSandboxReconciler) ensureVM(ctx context.Context, sb *sandboxv1alpha1
 	desired := func(vm *impv1alpha1.ImpVM) {
 		vm.Labels = mergeLabels(vm.Labels, sandboxLabels(sb))
 		vm.Spec = impv1alpha1.ImpVMSpec{
+			// The scheduler owns placement. Admission rejects clearing a bound node.
+			NodeName:     vm.Spec.NodeName,
 			TemplateRef:  sb.Spec.TemplateRef,
 			ClassRef:     sb.Spec.ClassRef,
 			Image:        sb.Spec.Image,
@@ -421,52 +450,83 @@ func (r *ImpSandboxReconciler) ensureVM(ctx context.Context, sb *sandboxv1alpha1
 		return err
 	}
 
-	before := existing.DeepCopy()
-	desired(existing)
-	if err := controllerutil.SetControllerReference(sb, existing, r.Scheme); err != nil {
+	if err := r.checkVMOwner(ctx, sb, existing); err != nil {
 		return err
 	}
-	return r.Patch(ctx, existing, client.MergeFrom(before))
+	before := existing.DeepCopy()
+	desired(existing)
+	return r.Patch(ctx, existing, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
+}
+
+// A sandbox can be recreated while its previous VM still occupies the name.
+func (r *ImpSandboxReconciler) checkVMOwner(ctx context.Context, sb *sandboxv1alpha1.ImpSandbox, vm *impv1alpha1.ImpVM) error {
+	if metav1.IsControlledBy(vm, sb) {
+		return nil
+	}
+	err := fmt.Errorf("ImpVM %s/%s is not owned by this sandbox", vm.Namespace, vm.Name)
+	r.updateStatus(ctx, sb, func(s *sandboxv1alpha1.ImpSandboxStatus) {
+		s.VMName = ""
+		setReadyCondition(s, metav1.ConditionFalse, "VMOwnershipConflict", err.Error())
+	})
+	return err
+}
+
+// ServiceCIDRs is the repeatable --service-cidr setting for generated networks.
+type ServiceCIDRs []netip.Prefix
+
+// Add rejects host bits instead of silently broadening the configured range.
+// The current host firewall only installs IPv4 destination rules.
+func (c *ServiceCIDRs) Add(value string) error {
+	prefix, err := netip.ParsePrefix(value)
+	if err != nil || !prefix.Addr().Is4() || prefix.Bits() == 0 || prefix != prefix.Masked() {
+		return fmt.Errorf("expected a canonical IPv4 Service CIDR with a nonzero prefix, got %q", value)
+	}
+	*c = append(*c, prefix)
+	return nil
 }
 
 // metadataCIDR is the cloud-metadata endpoint every sandbox must never reach,
 // regardless of tenancy tier.
 const metadataCIDR = "169.254.169.254/32"
 
-// baselineDenyCIDRs composes the unconditional deny list for generated
-// networks: the cloud-metadata endpoint, every node's pod CIDR (covers
-// sandbox-to-pod and cross-node VM-to-VM pivots), and the kube-apiserver
-// ClusterIP discovered from the default kubernetes Service.
-//
-// Known limitation: other ClusterIPs in the service range remain reachable
-// unless the cluster publishes a ServiceCIDR object; closing that gap is
-// tracked with Phase C egress work.
-func (r *ImpSandboxReconciler) baselineDenyCIDRs(ctx context.Context) []string {
+// baselineDenyCIDRs combines configured Service ranges with metadata, node
+// Pod CIDRs and the API Service IP. Never infer a range from a single IP.
+func (r *ImpSandboxReconciler) baselineDenyCIDRs(ctx context.Context) ([]string, error) {
 	deny := []string{metadataCIDR}
 	seen := map[string]bool{metadataCIDR: true}
+	for _, service := range r.ServiceCIDRs {
+		if cidr := service.String(); !seen[cidr] {
+			seen[cidr] = true
+			deny = append(deny, cidr)
+		}
+	}
 
 	nodes := &corev1.NodeList{}
-	if err := r.List(ctx, nodes); err == nil {
-		for i := range nodes.Items {
-			for _, cidr := range nodes.Items[i].Spec.PodCIDRs {
-				if !seen[cidr] {
-					seen[cidr] = true
-					deny = append(deny, cidr)
-				}
+	if err := r.List(ctx, nodes); err != nil {
+		return nil, fmt.Errorf("list nodes for sandbox deny policy: %w", err)
+	}
+	for i := range nodes.Items {
+		for _, cidr := range nodes.Items[i].Spec.PodCIDRs {
+			if !seen[cidr] {
+				seen[cidr] = true
+				deny = append(deny, cidr)
 			}
 		}
-	} else {
-		logf.FromContext(ctx).Error(err, "Could not list nodes for baseline deny discovery")
 	}
 
 	svc := &corev1.Service{}
-	if err := r.Get(ctx, types.NamespacedName{Namespace: "default", Name: "kubernetes"}, svc); err == nil && svc.Spec.ClusterIP != "" {
-		clusterIP := svc.Spec.ClusterIP + "/32"
-		if !seen[clusterIP] {
-			deny = append(deny, clusterIP)
-		}
+	if err := r.Get(ctx, types.NamespacedName{Namespace: "default", Name: "kubernetes"}, svc); err != nil {
+		return nil, fmt.Errorf("get API Service for sandbox deny policy: %w", err)
 	}
-	return deny
+	ip, err := netip.ParseAddr(svc.Spec.ClusterIP)
+	if err != nil || !ip.Is4() {
+		return nil, fmt.Errorf("API Service has no valid IPv4 ClusterIP for sandbox deny policy")
+	}
+	if clusterIP := ip.String() + "/32"; !seen[clusterIP] {
+		deny = append(deny, clusterIP)
+	}
+	slices.Sort(deny[1:])
+	return deny, nil
 }
 
 func (r *ImpSandboxReconciler) updateStatus(ctx context.Context, sb *sandboxv1alpha1.ImpSandbox, mutate func(*sandboxv1alpha1.ImpSandboxStatus)) {

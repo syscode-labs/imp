@@ -5,9 +5,9 @@ import (
 	"strings"
 )
 
-// SocketDirDefault mirrors agent.hostPaths.socketDir.path in the base chart.
+// SocketDirDefault mirrors the Firecracker driver default for FC_SOCK_DIR.
 // The gateway DaemonSet mounts the same hostPath read-only.
-const SocketDirDefault = "/run/imp"
+const SocketDirDefault = "/run/imp/sockets"
 
 // VSOCKPath returns the guest-agent VSOCK proxy unix socket for a sandbox's
 // backing VM, following the agent's convention

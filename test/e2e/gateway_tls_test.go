@@ -1,0 +1,236 @@
+//go:build e2e
+// +build e2e
+
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package e2e
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	_ "embed"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"strings"
+	"time"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/config"
+
+	sandbox "github.com/syscode-labs/imp/api/sandbox/v1alpha1"
+	imp "github.com/syscode-labs/imp/api/v1alpha1"
+	gwpb "github.com/syscode-labs/imp/internal/proto/sandboxgateway"
+	"github.com/syscode-labs/imp/internal/sandboxclient"
+)
+
+const gatewayAuthority = "imp-sandbox-gateway." + namespace + ".svc"
+
+//go:embed gateway_guest_inspect.sh
+var gatewayGuestInspect string
+
+// Collect only the fixture's VMM and socket metadata before deleting the VM.
+// A missing process must not obscure the original guest startup failure.
+func inspectGatewayGuest(ctx SpecContext) {
+	probe, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(probe, "docker", "exec", "-i", "imp-e2e-control-plane", "sh", "-s")
+	cmd.Stdin = strings.NewReader(gatewayGuestInspect)
+	out, err := cmd.Output()
+	fmt.Printf("Gateway guest runtime snapshot\n%s", out)
+	if err != nil {
+		fmt.Printf("Runtime snapshot unavailable (%v)\n", err)
+	}
+}
+
+func gatewayFixtureValue(resource, object, path string) string {
+	// Never send fixture credentials through the command logger.
+	args := []string{"get", resource, "-n", namespace, "-o", "jsonpath=" + path}
+	if object != "" {
+		args = append(args, object)
+	}
+	out, err := exec.Command("kubectl", args...).Output()
+	Expect(err).NotTo(HaveOccurred())
+	return strings.TrimSpace(string(out))
+}
+
+func gatewayFixtureCA() []byte {
+	ca, err := base64.StdEncoding.DecodeString(gatewayFixtureValue("certificaterequests.cert-manager.io", "", `{.items[?(@.metadata.ownerReferences[0].name=="imp-sandbox-gateway-ca")].status.certificate}`))
+	Expect(err).NotTo(HaveOccurred())
+	return ca
+}
+
+// checkInstalledGateway uses the one-node, guestless Kind fixture. Read the
+// public CA from its CertificateRequest, without fetching either TLS key.
+func checkInstalledGateway(name string) {
+	By("verifying the installed gateway certificate and sandbox identity")
+
+	var sb sandbox.ImpSandbox
+	Eventually(func(g Gomega) {
+		raw, err := exec.Command("kubectl", "get", "impsandbox", name, "-n", namespace, "-o", "json").Output()
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(json.Unmarshal(raw, &sb)).To(Succeed())
+		g.Expect(sb.Status.VMName).To(Equal(name))
+		g.Expect(sb.Status.SessionSecretRef).NotTo(BeNil())
+		g.Expect(sb.Status.SessionSecretRef.Name).To(Equal(name + "-session"))
+	}, time.Minute, time.Second).Should(Succeed())
+	ca := gatewayFixtureCA()
+	roots := x509.NewCertPool()
+	Expect(roots.AppendCertsFromPEM(ca)).To(BeTrue())
+	ip := gatewayFixtureValue("nodes", "", "{.items[0].status.addresses[?(@.type==\"InternalIP\")].address}")
+	Expect(net.ParseIP(ip)).NotTo(BeNil())
+	conn, err := grpc.NewClient("passthrough:///"+net.JoinHostPort(ip, "9443"),
+		grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{
+			RootCAs: roots, ServerName: gatewayAuthority, MinVersion: tls.VersionTLS13,
+		})), grpc.WithAuthority(gatewayAuthority))
+	Expect(err).NotTo(HaveOccurred())
+	defer func() { _ = conn.Close() }()
+	readBearer := func() string {
+		token, err := base64.StdEncoding.DecodeString(gatewayFixtureValue("secret", sb.Status.SessionSecretRef.Name, "{.data.token}"))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(len(token)).To(BeNumerically(">", 0))
+
+		return string(token)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	auth := func(uid, bearer string) context.Context {
+		return metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+bearer,
+			"imp-sandbox-uid", uid, "imp-sandbox-namespace", namespace, "imp-sandbox-vm-name", sb.Status.VMName)
+	}
+	health := healthpb.NewHealthClient(conn)
+	first := readBearer()
+	_, err = health.Check(auth("other", first), &healthpb.HealthCheckRequest{}, grpc.WaitForReady(true))
+	Expect(status.Code(err)).To(Equal(codes.Unauthenticated))
+	valid := auth(string(sb.UID), first)
+	resp, err := health.Check(valid, &healthpb.HealthCheckRequest{})
+	Expect(err).NotTo(HaveOccurred())
+	Expect(resp.Status).To(Equal(healthpb.HealthCheckResponse_SERVING))
+	gateway := gwpb.NewSandboxGatewayClient(conn)
+	stat := func(vm string) codes.Code {
+		_, err := gateway.Stat(valid, &gwpb.StatRequest{Vm: &gwpb.VMRef{Namespace: namespace, VmName: vm}, Path: "/"})
+		return status.Code(err)
+	}
+	Expect(stat("other")).To(Equal(codes.PermissionDenied))
+	Expect(stat(sb.Status.VMName)).To(Equal(codes.Unavailable))
+
+	By("rejecting the expired session and accepting its controller-issued replacement")
+	Eventually(func() codes.Code {
+		_, err := health.Check(valid, &healthpb.HealthCheckRequest{})
+		return status.Code(err)
+	}, 45*time.Second, time.Second).Should(Equal(codes.Unauthenticated))
+	renewed := readBearer()
+	Expect(renewed != first).To(BeTrue(), "expected the session Secret to have been renewed")
+	resp, err = health.Check(auth(string(sb.UID), renewed), &healthpb.HealthCheckRequest{})
+	Expect(err).NotTo(HaveOccurred())
+	Expect(resp.Status).To(Equal(healthpb.HealthCheckResponse_SERVING))
+}
+
+// This spec runs only in the dedicated one-node Kind datapath fixture. The
+// gateway gets the VM and session from the controller, with no test identity.
+var _ = Describe("Sandbox gateway on Firecracker", Label("gateway-guest"), func() {
+	It("resolves the backing VM and runs a command through TLS and VSOCK", func(ctx SpecContext) {
+		if os.Getenv("IMP_E2E_REAL_AGENT") != "true" {
+			Skip("requires the real KVM agent")
+		}
+		scheme := runtime.NewScheme()
+		Expect(corev1.AddToScheme(scheme)).To(Succeed())
+		Expect(imp.AddToScheme(scheme)).To(Succeed())
+		Expect(sandbox.AddToScheme(scheme)).To(Succeed())
+		cfg, err := config.GetConfig()
+		Expect(err).NotTo(HaveOccurred())
+		k8s, err := client.New(cfg, client.Options{Scheme: scheme})
+		Expect(err).NotTo(HaveOccurred())
+		const name = "gateway-guest"
+		class := &imp.ImpVMClass{ObjectMeta: metav1.ObjectMeta{Name: name}}
+		class.Spec.VCPU = 1
+		class.Spec.MemoryMiB = 256
+		class.Spec.DiskGiB = 1
+		Eventually(func() error { return k8s.Create(ctx, class) }, time.Minute, 2*time.Second).Should(Succeed())
+		DeferCleanup(func(ctx SpecContext) { Expect(client.IgnoreNotFound(k8s.Delete(ctx, class))).To(Succeed()) })
+		sb := &sandbox.ImpSandbox{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: name},
+			Spec: sandbox.ImpSandboxSpec{
+				ClassRef: &imp.ClusterObjectRef{Name: class.Name},
+				Image:    "docker.io/library/nginx:alpine",
+				Tenancy:  sandbox.TenancyStandard,
+			},
+		}
+		Eventually(func() error { return k8s.Create(ctx, sb) }, time.Minute, 2*time.Second).Should(Succeed())
+		DeferCleanup(func(ctx SpecContext) { Expect(client.IgnoreNotFound(k8s.Delete(ctx, sb))).To(Succeed()) })
+		if os.Getenv("IMP_E2E_INSPECT_KIND_GUEST") == "true" {
+			DeferCleanup(inspectGatewayGuest)
+		}
+		opts := sandboxclient.Options{Authority: gatewayAuthority, CA: gatewayFixtureCA()}
+		key := client.ObjectKeyFromObject(sb)
+		By("waiting for a ready VM and a guest-confirmed response")
+		// Only this idempotent echo probe is retried during guest-agent startup.
+		Eventually(func(g Gomega) {
+			attempt, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			conn, vm, err := sandboxclient.New(attempt, k8s, key, opts)
+			g.Expect(err).NotTo(HaveOccurred())
+			defer func() { _ = conn.Close() }()
+			g.Expect(vm.GetNamespace()).To(Equal(key.Namespace))
+			g.Expect(vm.GetVmName()).To(Equal(key.Name))
+			probe := "imp-gateway-" + string(sb.UID)
+			stream, err := gwpb.NewSandboxGatewayClient(conn).Exec(attempt, &gwpb.ExecRequest{
+				Vm: vm, Command: []string{"/bin/echo", probe}, TimeoutSeconds: 5,
+			})
+			g.Expect(err).NotTo(HaveOccurred())
+			var output strings.Builder
+			var terminal bool
+			for {
+				frame, err := stream.Recv()
+				if err == io.EOF {
+					break
+				}
+				if status.Code(err) == codes.FailedPrecondition {
+					StopTrying("gateway configuration prevents the guest command").Wrap(err).Now()
+				}
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(terminal).To(BeFalse())
+				output.WriteString(frame.GetStdout())
+				g.Expect(frame.GetStderr()).To(BeEmpty())
+				terminal = frame.GetFinal()
+				if terminal {
+					g.Expect(frame.GetExitCode()).To(BeZero())
+				}
+			}
+			g.Expect(terminal).To(BeTrue())
+			g.Expect(output.String()).To(Equal(probe + "\n"))
+		}, 4*time.Minute, 3*time.Second).Should(Succeed())
+		fmt.Println("Verified sandbox placement, TLS, guest echo and final exit status through Firecracker VSOCK")
+	}, SpecTimeout(7*time.Minute))
+})

@@ -35,7 +35,7 @@ It provides CRDs for VM lifecycle, VM networking, snapshots, migrations, warm po
 - `ImpNetwork`: VM network, NAT, DNS, and optional Cilium integration
 - `ImpNetworkAttachment`: RBAC-gated physical LAN/VLAN attachment
 - `ImpVMSnapshot`: VM state snapshot lifecycle
-- `ImpVMMigration`: migration orchestration
+- `ImpVMMigration`: migration requests and placement diagnostics
 - `ImpWarmPool`: prewarmed VMs from snapshots
 - `ImpVMRunnerPool`: VM pools for CI-style runner workloads
 - `ImpVMClass`, `ImpVMTemplate`, `ClusterImpConfig`, `ClusterImpNodeProfile`
@@ -48,6 +48,15 @@ Excalidraw source: `docs/diagrams/imp-architecture.excalidraw`
 
 ## Limitations
 
+- **Stateful migration is unavailable.** The current snapshot backend cannot transfer
+  the original disk and remap devices for a different VM. Migration requests,
+  including drain requests, report failure and leave the source VM in place.
+  For automatic placement, `status.selectedNode` reports only a candidate with
+  a matching, nonempty CPU model. An explicit target stays in `spec.targetNode`.
+  Neither field proves that the guest can resume there.
+  A drain can still disrupt the source node. Check source availability before
+  maintenance. Older in-flight restores may already have a target. Inspect both
+  guests before removing either one.
 - GPU passthrough is **not supported**.
   Firecracker in this project is used for CPU/memory/storage-isolated microVM workloads only.
 
@@ -227,6 +236,10 @@ Secret, the organization or repository scope, and the GitHub runner group. The
 operator mints a one-use registration configuration for each VM and hands it to
 the guest runner without putting it in the VM spec, root filesystem, or logs.
 
+The [GitHub runner example](examples/github-scaling-explicit/README.md) pairs a Debian base image with a runner layer. The template selects the base through `spec.image` and the runner binaries through `spec.runnerLayer`. A pool-level `runnerLayer` overrides the template. Keep the guest agent enabled so the node agent can launch the runner over VSOCK.
+
+The pool below uses polling. Set `templateName` to a template in the same namespace and choose a runner group that allows the intended repositories.
+
 ```yaml
 apiVersion: imp.dev/v1alpha1
 kind: ImpVMRunnerPool
@@ -274,7 +287,6 @@ This avoids hidden capacity assumptions and makes scaling intent explicit.
 
 Example:
 - [examples/github-scaling-explicit](examples/github-scaling-explicit/README.md)
-- [scaling.md](https://github.com/syscode-labs/syscode-ai-internal-plans/blob/main/projects/imp/docs/runner-pool/scaling.md)
 
 ## Development
 
@@ -384,11 +396,10 @@ guest DHCP — see `examples/lan-vlan-attachment/`.
 The optional `imp-sandbox` add-on has an internal-preview, node-local gRPC
 gateway for guest command and file operations. Its current support status,
 security model, wire contract, and release gates are documented in
-[`docs/sandbox/gateway-api.md`](docs/sandbox/gateway-api.md). An opt-in
-server-side TLS mode (TLS 1.3 minimum, `gateway.tls.*` in
-`charts/imp-sandbox`) now exists; SDK endpoint discovery (which node gateway to
-dial for a backing `ImpVM`) remains the open gap and is not claimed by this
-slice.
+[`docs/sandbox/gateway-api.md`](docs/sandbox/gateway-api.md). The chart requires
+TLS 1.3 on the gateway and defaults to port 9443. The internal Go client
+resolves sandbox placement and verifies the gateway DNS identity against an
+operator-supplied CA bundle. The external SDK remains under development.
 
 ## Metrics & Observability
 

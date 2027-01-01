@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"go.opentelemetry.io/otel"
@@ -56,7 +57,10 @@ func (r *ImpVMMigrationReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	case "Snapshotting":
 		return r.handleSnapshotting(ctx, mig)
 	case "Restoring":
-		return r.handleRestoring(ctx, mig)
+		// A previous controller may already have created a target. The
+		// status has no continuity proof or original source UID. Never
+		// delete either VM on the strength of a Running phase.
+		return r.failMigration(ctx, mig, "cannot verify target memory and disk continuity, leaving source and target untouched")
 	case "Succeeded", "Failed":
 		return ctrl.Result{}, nil
 	default:
@@ -67,19 +71,16 @@ func (r *ImpVMMigrationReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 
 // handleEmpty transitions Phase="" → "Pending" and requeues.
 func (r *ImpVMMigrationReconciler) handleEmpty(ctx context.Context, mig *impv1alpha1.ImpVMMigration) (ctrl.Result, error) {
-	base := mig.DeepCopy()
 	mig.Status.Phase = "Pending"
-	if err := r.Status().Patch(ctx, mig, client.MergeFrom(base)); err != nil {
+	if err := r.Status().Update(ctx, mig); err != nil {
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{Requeue: true}, nil
 }
 
-// handlePending validates the source VM, selects a target node, creates a child
-// ImpVMSnapshot, then advances to Phase="Snapshotting".
+// handlePending records placement diagnostics, then rejects a handoff that
+// the current node-local snapshot backend cannot perform safely.
 func (r *ImpVMMigrationReconciler) handlePending(ctx context.Context, mig *impv1alpha1.ImpVMMigration) (result ctrl.Result, err error) {
-	log := logf.FromContext(ctx)
-
 	ctx, span := otel.Tracer("imp.operator").Start(ctx, "operator.impvmmigration.pending",
 		trace.WithAttributes(
 			attribute.String("mig.name", mig.Name),
@@ -100,64 +101,33 @@ func (r *ImpVMMigrationReconciler) handlePending(ctx context.Context, mig *impv1
 		return ctrl.Result{}, err
 	}
 
-	// Select target node.
-	if mig.Status.SelectedNode == "" {
-		if mig.Spec.TargetNode != "" {
-			base := mig.DeepCopy()
-			mig.Status.SelectedNode = mig.Spec.TargetNode
-			if err := r.Status().Patch(ctx, mig, client.MergeFrom(base)); err != nil {
-				return ctrl.Result{}, err
-			}
-		} else {
-			selectedNode, selErr := r.selectMigrationTarget(ctx, vm)
-			if selErr != nil {
-				return ctrl.Result{}, selErr
-			}
-			if selectedNode == "" {
-				if vm.Spec.NodeName == "" {
-					// Source VM not yet scheduled; wait for placement.
-					return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
-				}
-				return r.failMigration(ctx, mig, "no CPU-compatible node available (NoCPUCompatibleNode)")
-			}
-			base := mig.DeepCopy()
-			mig.Status.SelectedNode = selectedNode
-			if err := r.Status().Patch(ctx, mig, client.MergeFrom(base)); err != nil {
-				return ctrl.Result{}, err
-			}
+	if vm.Spec.NodeName == "" {
+		return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
+	}
+
+	// Only automatic placement reports a candidate. Never carry a stale
+	// selection forward or present a requested node as a verified match.
+	mig.Status.SelectedNode = ""
+	if mig.Spec.TargetNode == "" {
+		selected, err := r.selectMigrationTarget(ctx, vm)
+		if err != nil {
+			return ctrl.Result{}, err
 		}
+		if selected == "" {
+			return r.failMigration(ctx, mig, "no matching CPU model confirmed (NoCPUCompatibleNode), source VM left untouched")
+		}
+		mig.Status.SelectedNode = selected
 	}
 
-	// Create child ImpVMSnapshot.
-	snap := &impv1alpha1.ImpVMSnapshot{}
-	snap.Namespace = mig.Namespace
-	snap.Name = "mig-" + mig.Name
-	snap.Spec = impv1alpha1.ImpVMSnapshotSpec{
-		SourceVMName:      mig.Spec.SourceVMName,
-		SourceVMNamespace: mig.Spec.SourceVMNamespace,
-		Storage:           impv1alpha1.SnapshotStorageSpec{Type: "node-local"},
-	}
-	if err := ctrl.SetControllerReference(mig, snap, r.Scheme); err != nil {
-		return ctrl.Result{}, err
-	}
-	if err := r.Create(ctx, snap); err != nil && !apierrors.IsAlreadyExists(err) {
-		return ctrl.Result{}, err
-	}
-
-	base := mig.DeepCopy()
-	mig.Status.Phase = "Snapshotting"
-	mig.Status.SnapshotRef = snap.Name
-	if err := r.Status().Patch(ctx, mig, client.MergeFrom(base)); err != nil {
-		return ctrl.Result{}, err
-	}
-
-	log.Info("ImpVMMigration snapshotting", "name", mig.Name, "snapshot", snap.Name, "targetNode", mig.Status.SelectedNode)
-	return ctrl.Result{}, nil
+	// A node-local execution names host paths. It neither transfers the
+	// backing disk nor remaps the original devices for a new VM.
+	return r.failMigration(ctx, mig, unsupportedHandoff)
 }
 
-// handleSnapshotting waits for the child snapshot to reach a terminal state.
-// On success it creates the target VM and advances to "Restoring".
-// On failure it sets Phase="Failed".
+const unsupportedHandoff = "stateful migration requires disk transfer and device remapping, source VM left untouched"
+
+// handleSnapshotting observes snapshots started by an older controller.
+// The parent records the execution reference. Its child owns terminal status.
 func (r *ImpVMMigrationReconciler) handleSnapshotting(ctx context.Context, mig *impv1alpha1.ImpVMMigration) (result ctrl.Result, err error) {
 	ctx, span := otel.Tracer("imp.operator").Start(ctx, "operator.impvmmigration.snapshotting",
 		trace.WithAttributes(
@@ -176,12 +146,24 @@ func (r *ImpVMMigrationReconciler) handleSnapshotting(ctx context.Context, mig *
 		Name:      mig.Status.SnapshotRef,
 	}, snap); err != nil {
 		if apierrors.IsNotFound(err) {
-			// Snapshot was deleted; requeue and wait.
-			return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
+			return r.failMigration(ctx, mig, "snapshot missing, source VM left untouched")
 		}
 		return ctrl.Result{}, err
 	}
 
+	if ref := snap.Status.LastExecutionRef; ref != nil {
+		child := &impv1alpha1.ImpVMSnapshot{}
+		if err := r.Get(ctx, client.ObjectKey{Namespace: mig.Namespace, Name: ref.Name}, child); err != nil {
+			if apierrors.IsNotFound(err) {
+				return r.failMigration(ctx, mig, "snapshot execution missing, source VM left untouched")
+			}
+			return ctrl.Result{}, err
+		}
+		if !metav1.IsControlledBy(child, snap) {
+			return r.failMigration(ctx, mig, "snapshot execution owner mismatch, source VM left untouched")
+		}
+		snap = child
+	}
 	if snap.Status.TerminatedAt == nil {
 		// Snapshot still in progress.
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
@@ -191,138 +173,37 @@ func (r *ImpVMMigrationReconciler) handleSnapshotting(ctx context.Context, mig *
 		return r.failMigration(ctx, mig, "snapshot failed: phase="+snap.Status.Phase)
 	}
 
-	// Determine the execution reference to pass to the target VM.
-	var executionRef string
-	if snap.Status.LastExecutionRef != nil {
-		executionRef = snap.Status.LastExecutionRef.Name
-	} else {
-		executionRef = snap.Name // fallback: use the snapshot itself
-	}
-
-	return r.createTargetVM(ctx, mig, executionRef)
+	return r.failMigration(ctx, mig, unsupportedHandoff)
 }
 
-// createTargetVM copies the source VM spec to a new ImpVM on the selected node,
-// wiring in the snapshot execution reference, then advances to "Restoring".
-func (r *ImpVMMigrationReconciler) createTargetVM(ctx context.Context, mig *impv1alpha1.ImpVMMigration, executionRef string) (ctrl.Result, error) {
-	log := logf.FromContext(ctx)
-
-	srcVM := &impv1alpha1.ImpVM{}
-	if err := r.Get(ctx, client.ObjectKey{
-		Namespace: mig.Spec.SourceVMNamespace,
-		Name:      mig.Spec.SourceVMName,
-	}, srcVM); err != nil {
-		if apierrors.IsNotFound(err) {
-			return r.failMigration(ctx, mig, "source VM disappeared before target could be created")
-		}
-		return ctrl.Result{}, err
-	}
-
-	targetVM := &impv1alpha1.ImpVM{}
-	targetVM.Namespace = srcVM.Namespace
-	targetVM.Name = "mig-" + mig.Name + "-target"
-	targetVM.Spec = *srcVM.Spec.DeepCopy()
-	targetVM.Spec.NodeName = mig.Status.SelectedNode
-	targetVM.Spec.SnapshotRef = executionRef
-
-	if err := ctrl.SetControllerReference(mig, targetVM, r.Scheme); err != nil {
-		return ctrl.Result{}, err
-	}
-	if err := r.Create(ctx, targetVM); err != nil && !apierrors.IsAlreadyExists(err) {
-		return ctrl.Result{}, err
-	}
-
-	base := mig.DeepCopy()
-	mig.Status.Phase = "Restoring"
-	mig.Status.TargetVMName = targetVM.Name
-	if err := r.Status().Patch(ctx, mig, client.MergeFrom(base)); err != nil {
-		return ctrl.Result{}, err
-	}
-
-	log.Info("ImpVMMigration restoring", "name", mig.Name, "targetVM", targetVM.Name)
-	return ctrl.Result{}, nil
-}
-
-// handleRestoring waits for the target VM to reach Running, then deletes the source
-// VM and marks the migration Succeeded.
-func (r *ImpVMMigrationReconciler) handleRestoring(ctx context.Context, mig *impv1alpha1.ImpVMMigration) (result ctrl.Result, err error) {
-	ctx, span := otel.Tracer("imp.operator").Start(ctx, "operator.impvmmigration.restoring",
-		trace.WithAttributes(
-			attribute.String("mig.name", mig.Name),
-			attribute.String("mig.namespace", mig.Namespace),
-		))
-	defer func() { tracing.RecordError(span, err); span.End() }()
-
-	log := logf.FromContext(ctx)
-
-	targetVM := &impv1alpha1.ImpVM{}
-	if err := r.Get(ctx, client.ObjectKey{
-		Namespace: mig.Spec.SourceVMNamespace,
-		Name:      mig.Status.TargetVMName,
-	}, targetVM); err != nil {
-		if apierrors.IsNotFound(err) {
-			return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
-		}
-		return ctrl.Result{}, err
-	}
-
-	if targetVM.Status.Phase != impv1alpha1.VMPhaseRunning {
-		return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
-	}
-
-	// Delete source VM.
-	srcVM := &impv1alpha1.ImpVM{}
-	if err := r.Get(ctx, client.ObjectKey{
-		Namespace: mig.Spec.SourceVMNamespace,
-		Name:      mig.Spec.SourceVMName,
-	}, srcVM); err == nil {
-		if delErr := r.Delete(ctx, srcVM); delErr != nil && !apierrors.IsNotFound(delErr) {
-			return ctrl.Result{}, delErr
-		}
-	} else if !apierrors.IsNotFound(err) {
-		return ctrl.Result{}, err
-	}
-
-	now := metav1.Now()
-	base := mig.DeepCopy()
-	mig.Status.Phase = "Succeeded"
-	mig.Status.CompletedAt = &now
-	if err := r.Status().Patch(ctx, mig, client.MergeFrom(base)); err != nil {
-		return ctrl.Result{}, err
-	}
-
-	log.Info("ImpVMMigration succeeded", "name", mig.Name)
-	return ctrl.Result{}, nil
-}
-
-// failMigration patches the migration to Phase="Failed" with the given message.
+// failMigration records the failure against the revision we read.
 func (r *ImpVMMigrationReconciler) failMigration(ctx context.Context, mig *impv1alpha1.ImpVMMigration, msg string) (ctrl.Result, error) {
 	now := metav1.Now()
-	base := mig.DeepCopy()
 	mig.Status.Phase = "Failed"
 	mig.Status.Message = msg
 	mig.Status.CompletedAt = &now
-	if err := r.Status().Patch(ctx, mig, client.MergeFrom(base)); err != nil {
+	if err := r.Status().Update(ctx, mig); err != nil {
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{}, nil
 }
 
-// selectMigrationTarget finds a node with a CPU model compatible with the source VM's node.
-// Returns "" when no compatible node is found.
+// selectMigrationTarget reports a matching CPU model for diagnostics only.
+// A model string alone cannot establish restore compatibility.
 func (r *ImpVMMigrationReconciler) selectMigrationTarget(ctx context.Context, vm *impv1alpha1.ImpVM) (string, error) {
 	log := logf.FromContext(ctx)
 	if vm.Spec.NodeName == "" {
 		return "", nil
 	}
 
-	// Get source node CPU model
 	sourceProfile := &impv1alpha1.ClusterImpNodeProfile{}
 	if err := r.Get(ctx, client.ObjectKey{Name: vm.Spec.NodeName}, sourceProfile); err != nil {
-		log.V(1).Info("no ClusterImpNodeProfile for source node", "node", vm.Spec.NodeName)
-		return "", nil
+		return "", client.IgnoreNotFound(err)
 	}
 	sourceCPU := sourceProfile.Spec.CPUModel
+	if strings.TrimSpace(sourceCPU) == "" {
+		return "", nil
+	}
 
 	// Find all profiles, pick first with matching CPU model on a different node
 	profiles := &impv1alpha1.ClusterImpNodeProfileList{}
@@ -334,8 +215,8 @@ func (r *ImpVMMigrationReconciler) selectMigrationTarget(ctx context.Context, vm
 		if p.Name == vm.Spec.NodeName {
 			continue // skip source
 		}
-		if sourceCPU == "" || p.Spec.CPUModel == sourceCPU {
-			log.V(1).Info("selected migration target", "node", p.Name, "cpuModel", p.Spec.CPUModel)
+		if p.Spec.CPUModel == sourceCPU {
+			log.V(1).Info("matching CPU model for migration diagnostics", "node", p.Name, "cpuModel", p.Spec.CPUModel)
 			return p.Name, nil
 		}
 	}

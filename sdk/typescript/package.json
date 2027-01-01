@@ -1,0 +1,22 @@
+{
+  "name": "@syscode-labs/imp-sandbox",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "types": "proto-loader-gen-types --longs=String --defaults --oneofs --grpcLib=@grpc/grpc-js --outDir=.generated ../../internal/proto/sandboxgateway/gateway.proto",
+    "check": "npm run types && tsc --noEmit --strict --allowImportingTsExtensions --module preserve --target es2024 --moduleResolution bundler *.ts",
+    "test": "npm run check && node --test *.test.ts"
+  },
+  "dependencies": {
+    "@grpc/grpc-js": "1.14.7",
+    "@grpc/proto-loader": "0.8.1"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.5",
+    "typescript": "5.9.3"
+  }
+}

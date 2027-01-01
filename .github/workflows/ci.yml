@@ -162,6 +162,9 @@ jobs:
 
       - name: Run smoke E2E suite
         run: |
+          # Exercise the chart-installed gateway without a KVM guest.
+          docker exec imp-e2e-control-plane mkdir -p /run/imp
+          IMP_E2E_GATEWAY_TLS=true \
           IMP_E2E_EVENTUALLY_TIMEOUT=5m \
           go test -tags e2e ./test/e2e/... -v -timeout 25m -ginkgo.label-filter="smoke"
 

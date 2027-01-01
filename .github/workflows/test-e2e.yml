@@ -2,9 +2,169 @@ name: E2E Tests
 
 on:
   workflow_dispatch:
+    inputs:
+      gateway_guest:
+        description: Verify the sandbox gateway with a Firecracker guest on the hosted Kind node
+        type: boolean
+        default: false
+      restore_only:
+        description: Check same-node snapshot continuity on a disposable KVM node
+        type: boolean
+        default: false
+      egress_only:
+        description: Check Service, Pod and simulated metadata denies on a disposable KVM node
+        type: boolean
+        default: false
+      wake_review:
+        description: Test restore, guest wake, agent recovery and capacity admission on a disposable node
+        type: boolean
+        default: false
 
 jobs:
+  service-egress:
+    if: inputs.egress_only
+    name: Guest Service egress (${{ matrix.backend }}, Kind, real agent)
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [iptables, nftables]
+    env:
+      IMP_E2E_EGRESS_BACKEND: ${{ matrix.backend }}
+    timeout-minutes: 35
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Install the latest version of kind
+        run: |
+          curl -Lo ./kind "https://kind.sigs.k8s.io/dl/latest/kind-linux-$(go env GOARCH)"
+          chmod +x ./kind
+          sudo mv ./kind /usr/local/bin/kind
+
+      - name: Verify kind installation
+        run: kind version
+
+      - name: Install Helm for the egress test
+        uses: azure/setup-helm@v5
+
+      - name: Prepare the isolated egress node
+        env:
+          FIRECRACKER_VERSION: v1.15.0
+        run: |
+          set -euo pipefail
+          docker info >/dev/null
+          test -c /dev/kvm
+          kind create cluster --name imp-e2e --config test/e2e/kind-datapath.yaml
+          node=imp-e2e-control-plane
+          docker exec "$node" test -c /dev/kvm
+          # Keep the metadata fixture inside the disposable node, even for the control VM.
+          test "$(docker inspect -f '{{.HostConfig.NetworkMode}}' "$node")" = kind
+          for ip in 169.254.169.254 192.0.2.42; do
+            docker exec "$node" ip -4 addr add "$ip/32" dev lo
+            docker exec "$node" ip -4 route get "$ip" | grep -F "local $ip dev lo "
+          done
+          curl -fsSL --retry 3 "https://github.com/firecracker-microvm/firecracker/releases/download/${FIRECRACKER_VERSION}/firecracker-${FIRECRACKER_VERSION}-x86_64.tgz" -o /tmp/firecracker.tgz
+          echo '00cadf7f21e709e939dc0c8d16e2d2ce7b975a62bec6c50f74b421cc8ab3cab4  /tmp/firecracker.tgz' | sha256sum -c -
+          tar -xzf /tmp/firecracker.tgz -C /tmp
+          docker cp "/tmp/release-${FIRECRACKER_VERSION}-x86_64/firecracker-${FIRECRACKER_VERSION}-x86_64" "$node:/usr/local/bin/firecracker"
+          docker exec "$node" /usr/local/bin/firecracker --version
+          curl -fsSL --retry 3 https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/x86_64/vmlinux-6.1.155 -o /tmp/vmlinux
+          echo 'e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2  /tmp/vmlinux' | sha256sum -c -
+          docker exec "$node" mkdir -p /var/lib/imp /run/imp
+          docker cp /tmp/vmlinux "$node:/var/lib/imp/vmlinux"
+
+      - name: Verify allowed and denied guest Service requests
+        timeout-minutes: 35
+        run: |
+          set -euo pipefail
+          make load-test-images KIND_CLUSTER=imp-e2e
+          if [[ "$IMP_E2E_EGRESS_BACKEND" == nftables ]]; then
+            # Add nft only to the disposable runtime. Leave the shipped image and agent unchanged.
+            sed 's/^RUN apk add --no-cache e2fsprogs iptables$/& nftables/' Dockerfile.agent |
+              docker build -f - -t local/imp-agent:e2e-nft .
+            kind load docker-image local/imp-agent:e2e-nft --name imp-e2e
+            export IMP_E2E_RUNTIME_IMAGE_TAG=e2e-nft
+          fi
+          IMP_E2E_REAL_AGENT=true IMP_E2E_SERVICE_EGRESS=true go test -count=1 -tags e2e ./test/e2e/... -v -timeout 25m -ginkgo.v -ginkgo.label-filter="service-egress" -ginkgo.fail-on-empty
+
+      - name: Remove the egress cluster
+        if: always()
+        run: kind delete cluster --name imp-e2e
+
+  same-node-restore:
+    if: inputs.restore_only || inputs.wake_review
+    name: Same-node restore (Kind, real agent)
+    timeout-minutes: 35
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Install the latest version of kind
+        run: |
+          curl -Lo ./kind https://kind.sigs.k8s.io/dl/latest/kind-linux-$(go env GOARCH)
+          chmod +x ./kind
+          sudo mv ./kind /usr/local/bin/kind
+
+      - name: Verify kind installation
+        run: kind version
+
+      - name: Install Helm for the restore test
+        uses: azure/setup-helm@v5
+
+      - name: Prepare the isolated restore node
+        env:
+          FIRECRACKER_VERSION: v1.15.0
+        run: |
+          set -euo pipefail
+          docker info >/dev/null
+          test -c /dev/kvm
+          kind create cluster --name imp-e2e --config test/e2e/kind-datapath.yaml
+          node=imp-e2e-control-plane
+          docker exec "$node" test -c /dev/kvm
+          curl -fsSL --retry 3 "https://github.com/firecracker-microvm/firecracker/releases/download/${FIRECRACKER_VERSION}/firecracker-${FIRECRACKER_VERSION}-x86_64.tgz" -o /tmp/firecracker.tgz
+          echo '00cadf7f21e709e939dc0c8d16e2d2ce7b975a62bec6c50f74b421cc8ab3cab4  /tmp/firecracker.tgz' | sha256sum -c -
+          tar -xzf /tmp/firecracker.tgz -C /tmp
+          docker cp "/tmp/release-${FIRECRACKER_VERSION}-x86_64/firecracker-${FIRECRACKER_VERSION}-x86_64" "$node:/usr/local/bin/firecracker"
+          docker exec "$node" /usr/local/bin/firecracker --version
+          curl -fsSL --retry 3 https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/x86_64/vmlinux-6.1.155 -o /tmp/vmlinux
+          echo 'e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2  /tmp/vmlinux' | sha256sum -c -
+          docker exec "$node" mkdir -p /var/lib/imp /run/imp
+          docker cp /tmp/vmlinux "$node:/var/lib/imp/vmlinux"
+
+      - name: Load guest test images
+        run: make load-test-images KIND_CLUSTER=imp-e2e
+
+      - name: Verify guest memory and disk continuity
+        if: inputs.restore_only && !inputs.wake_review
+        timeout-minutes: 35
+        run: |
+          set -euo pipefail
+          IMP_E2E_REAL_AGENT=true IMP_E2E_RESTORE_RECOVERY=true go test -count=1 -tags e2e ./test/e2e/... -v -timeout 25m -ginkgo.v -ginkgo.label-filter="same-node-restore" -ginkgo.fail-on-empty
+
+      - name: Verify restore failure recovery and application wake under load
+        if: inputs.wake_review
+        run: |
+          set -euo pipefail
+          IMP_E2E_REAL_AGENT=true IMP_E2E_RESTORE_RECOVERY=true IMP_E2E_WAKE_REVIEW=true go test -count=1 -tags e2e ./test/e2e/... -v -timeout 25m -ginkgo.v -ginkgo.label-filter="same-node-restore || datapath" -ginkgo.fail-on-empty
+
+      - name: Remove the restore cluster
+        if: always()
+        run: kind delete cluster --name imp-e2e
+
   test-e2e:
+    if: ${{ inputs.gateway_guest || !inputs.restore_only && !inputs.egress_only && !inputs.wake_review }}
     name: Run on Ubuntu
     runs-on: ubuntu-latest
     steps:
@@ -26,6 +186,46 @@ jobs:
         run: kind version
 
       - name: Running Test e2e
+        if: ${{ !inputs.gateway_guest }}
         run: |
           go mod tidy
           make test-e2e
+
+      - name: Install Helm for the gateway guest test
+        if: inputs.gateway_guest
+        uses: azure/setup-helm@v5
+
+      - name: Prepare the isolated gateway guest node
+        if: inputs.gateway_guest
+        env:
+          FIRECRACKER_VERSION: v1.15.0
+        run: |
+          set -euo pipefail
+          docker info >/dev/null
+          test -c /dev/kvm
+          kind create cluster --name imp-e2e --config test/e2e/kind-datapath.yaml
+          node=imp-e2e-control-plane
+          docker exec "$node" test -c /dev/kvm
+          curl -fsSL --retry 3 "https://github.com/firecracker-microvm/firecracker/releases/download/${FIRECRACKER_VERSION}/firecracker-${FIRECRACKER_VERSION}-x86_64.tgz" -o /tmp/firecracker.tgz
+          echo '00cadf7f21e709e939dc0c8d16e2d2ce7b975a62bec6c50f74b421cc8ab3cab4  /tmp/firecracker.tgz' | sha256sum -c -
+          tar -xzf /tmp/firecracker.tgz -C /tmp
+          docker cp "/tmp/release-${FIRECRACKER_VERSION}-x86_64/firecracker-${FIRECRACKER_VERSION}-x86_64" "$node:/usr/local/bin/firecracker"
+          docker exec "$node" /usr/local/bin/firecracker --version
+          curl -fsSL --retry 3 https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/x86_64/vmlinux-6.1.155 -o /tmp/vmlinux
+          echo 'e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2  /tmp/vmlinux' | sha256sum -c -
+          docker exec "$node" mkdir -p /var/lib/imp /run/imp
+          docker cp /tmp/vmlinux "$node:/var/lib/imp/vmlinux"
+
+      - name: Verify gateway placement and Firecracker guest execution
+        if: inputs.gateway_guest
+        timeout-minutes: 35
+        env:
+          IMP_E2E_INSPECT_KIND_GUEST: "true"
+        run: |
+          set -euo pipefail
+          make load-test-images KIND_CLUSTER=imp-e2e
+          IMP_E2E_REAL_AGENT=true go test -count=1 -tags e2e ./test/e2e/... -v -timeout 25m -ginkgo.label-filter="gateway-guest" -ginkgo.fail-on-empty
+
+      - name: Remove the gateway guest cluster
+        if: always() && inputs.gateway_guest
+        run: kind delete cluster --name imp-e2e

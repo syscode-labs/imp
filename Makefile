@@ -120,9 +120,11 @@ load-test-images: ## Build and load local e2e images into the Kind cluster (mirr
 	docker build -f Dockerfile.operator -t local/imp-operator:e2e .
 	$(MAKE) verify-agent-image
 	docker build -f Dockerfile.sandbox -t local/imp-sandbox:e2e .
+	docker build -f Dockerfile.gateway -t local/imp-sandbox-gateway:e2e .
 	$(KIND) load docker-image local/imp-operator:e2e --name $(KIND_CLUSTER)
 	$(KIND) load docker-image local/imp-agent:e2e --name $(KIND_CLUSTER)
 	$(KIND) load docker-image local/imp-sandbox:e2e --name $(KIND_CLUSTER)
+	$(KIND) load docker-image local/imp-sandbox-gateway:e2e --name $(KIND_CLUSTER)
 
 .PHONY: verify-agent-image
 verify-agent-image: ## Build the agent image and verify its runtime iptables dependency.

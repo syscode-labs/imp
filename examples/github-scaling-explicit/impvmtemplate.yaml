@@ -6,6 +6,10 @@ metadata:
 spec:
   classRef:
     name: ci-explicit-small
-  image: ghcr.io/syscode-labs/test:latest
+  # Matching linux/amd64 images from imp-runner-images revision 3754d326.
+  image: ghcr.io/syscode-labs/imp-runner-base@sha256:c6c524d73d31734f8942e4ed2ef1ebc5bccc3078662c9b03202c0c8b80632a78
+  runnerLayer: ghcr.io/syscode-labs/imp-runner-layer@sha256:c8e0ffd4e719d0eb2c09d585801a46e300d773bc204deea0cdc2d568761b6e0a
+  guestAgent:
+    enabled: true
   networkRef:
     name: ci-explicit-net

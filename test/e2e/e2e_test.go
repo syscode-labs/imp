@@ -389,6 +389,24 @@ spec:
 		var nodeName string
 
 		BeforeAll(func() {
+			By("creating the class used by the scheduling fixtures")
+			class := exec.Command("kubectl", "create", "-f", "-")
+			class.Stdin = strings.NewReader(`apiVersion: imp.dev/v1alpha1
+kind: ImpVMClass
+metadata:
+  name: e2e-scheduling-class
+spec:
+  vcpu: 1
+  memoryMiB: 256
+  diskGiB: 1
+`)
+			_, createErr := utils.Run(class)
+			Expect(createErr).NotTo(HaveOccurred())
+			DeferCleanup(func() {
+				_, deleteErr := utils.Run(exec.Command("kubectl", "delete", "impvmclass", "e2e-scheduling-class", "--timeout=60s"))
+				Expect(deleteErr).NotTo(HaveOccurred())
+			})
+
 			By("getting Kind node name")
 			out, err := utils.Run(exec.Command("kubectl", "get", "nodes",
 				"-o", "jsonpath={.items[0].metadata.name}"))
@@ -436,7 +454,7 @@ metadata:
   namespace: default
 spec:
   classRef:
-    name: small
+    name: e2e-scheduling-class
   image: ghcr.io/syscode-labs/test:latest
   lifecycle: ephemeral
 `
@@ -483,7 +501,7 @@ metadata:
   namespace: default
 spec:
   classRef:
-    name: small
+    name: e2e-scheduling-class
   image: ghcr.io/syscode-labs/test:latest
   lifecycle: ephemeral
 `
@@ -514,7 +532,7 @@ metadata:
   namespace: default
 spec:
   classRef:
-    name: small
+    name: e2e-scheduling-class
   image: ghcr.io/syscode-labs/test:latest
   lifecycle: ephemeral
   tolerations:

@@ -14,10 +14,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"strings"
 	"sync"
-	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -42,9 +40,10 @@ var ErrUnknownSession = errors.New("unknown sandbox session")
 type SandboxServer struct {
 	pb.UnimplementedSandboxControlServer
 
-	mu       sync.Mutex
-	token    string
-	sessions map[string]time.Time
+	mu        sync.Mutex
+	token     string
+	sessions  map[string]*guestSession
+	processes map[string]context.CancelCauseFunc
 }
 
 // maxFilePayload caps ReadFile/WriteFile payloads (1 MiB). Oversize reads
@@ -55,8 +54,9 @@ const maxFilePayload = 1 << 20
 // environment at construction time.
 func NewSandboxServer() *SandboxServer {
 	return &SandboxServer{
-		token:    os.Getenv(envSandboxControlToken),
-		sessions: map[string]time.Time{},
+		token:     os.Getenv(envSandboxControlToken),
+		sessions:  map[string]*guestSession{},
+		processes: map[string]context.CancelCauseFunc{},
 	}
 }
 
@@ -64,7 +64,7 @@ func NewSandboxServer() *SandboxServer {
 func (s *SandboxServer) Enabled() bool { return s.token != "" }
 
 // OpenSession validates the presented token and mints a session handle.
-func (s *SandboxServer) OpenSession(_ context.Context, req *pb.OpenSessionRequest) (*pb.OpenSessionResponse, error) {
+func (s *SandboxServer) OpenSession(ctx context.Context, req *pb.OpenSessionRequest) (*pb.OpenSessionResponse, error) {
 	if !s.Enabled() {
 		return nil, ErrSandboxDisabled
 	}
@@ -77,67 +77,53 @@ func (s *SandboxServer) OpenSession(_ context.Context, req *pb.OpenSessionReques
 		return nil, err
 	}
 
+	owner, _ := ctx.Value(sessionConnectionKey{}).(*sessionConnection)
 	s.mu.Lock()
-	s.sessions[id] = time.Now()
-	s.mu.Unlock()
-	return &pb.OpenSessionResponse{SessionId: id}, nil
+	defer s.mu.Unlock()
+	if owner != nil {
+		if owner.ids == nil {
+			return nil, context.Canceled
+		}
+		owner.ids[id] = struct{}{}
+	}
+	s.sessions[id] = &guestSession{done: make(chan struct{}), owner: owner}
+	return &pb.OpenSessionResponse{SessionId: id, ExecStream: true}, nil
 }
 
 // CloseSession invalidates a session handle.
 func (s *SandboxServer) CloseSession(_ context.Context, req *pb.CloseSessionRequest) (*pb.CloseSessionResponse, error) {
 	s.mu.Lock()
-	delete(s.sessions, req.SessionId)
+	s.closeSessionLocked(req.SessionId)
 	s.mu.Unlock()
 	return &pb.CloseSessionResponse{}, nil
 }
 
-// Exec runs a command inside the VM within an open session.
-func (s *SandboxServer) Exec(ctx context.Context, req *pb.ExecRequest) (*pb.ExecResponse, error) {
-	if err := s.verifySession(req.SessionId); err != nil {
-		return nil, err
-	}
-	if len(req.Command) == 0 {
-		return nil, fmt.Errorf("command is required")
-	}
-
-	timeout := time.Duration(req.TimeoutSeconds) * time.Second
-	if timeout <= 0 {
-		timeout = 30 * time.Second
-	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	var stdout, stderr strings.Builder
-	cmd := exec.CommandContext(ctx, req.Command[0], req.Command[1:]...) //nolint:gosec
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	exitCode := int32(0)
-	if err := cmd.Run(); err != nil {
-		if exitErr, ok := err.(*exec.ExitError); ok {
-			exitCode = intToInt32Safe(exitErr.ExitCode())
-		} else {
-			exitCode = 1
+func (s *SandboxServer) closeSessionLocked(id string) {
+	if session, ok := s.sessions[id]; ok {
+		delete(s.sessions, id)
+		if session.owner != nil {
+			delete(session.owner.ids, id)
 		}
+		close(session.done)
 	}
-	return &pb.ExecResponse{
-		ExitCode: exitCode,
-		Stdout:   stdout.String(),
-		Stderr:   stderr.String(),
-	}, nil
 }
 
 func (s *SandboxServer) verifySession(id string) error {
+	_, err := s.sessionDone(id)
+	return err
+}
+
+func (s *SandboxServer) sessionDone(id string) (<-chan struct{}, error) {
 	if !s.Enabled() {
-		return ErrSandboxDisabled
+		return nil, ErrSandboxDisabled
 	}
 	s.mu.Lock()
-	_, ok := s.sessions[id]
+	session, ok := s.sessions[id]
 	s.mu.Unlock()
 	if !ok {
-		return ErrUnknownSession
+		return nil, ErrUnknownSession
 	}
-	return nil
+	return session.done, nil
 }
 
 // safePath rejects absolute traversals outside a rooted working tree
@@ -146,15 +132,15 @@ func (s *SandboxServer) verifySession(id string) error {
 // obviously malformed paths, not containment.
 func safePath(p string) (string, error) {
 	if p == "" {
-		return "", fmt.Errorf("path is required")
+		return "", status.Error(codes.InvalidArgument, "path is required")
 	}
 	if strings.Contains(p, "\x00") {
-		return "", fmt.Errorf("path contains NUL")
+		return "", status.Error(codes.InvalidArgument, "path contains NUL")
 	}
 	clean := filepath.Clean("/" + p)
 	if strings.HasPrefix(clean, "/proc/") || strings.HasPrefix(clean, "/sys/") ||
 		clean == "/proc" || clean == "/sys" {
-		return "", fmt.Errorf("path %q is not accessible", p)
+		return "", status.Error(codes.PermissionDenied, "file path is not accessible")
 	}
 	return clean, nil
 }
@@ -171,22 +157,22 @@ func (s *SandboxServer) ReadFile(ctx context.Context, req *pb.ReadFileRequest) (
 
 	f, err := os.OpenFile(path, os.O_RDONLY, 0) //nolint:gosec // path cleaned above
 	if err != nil {
-		return nil, err
+		return nil, fileError(err)
 	}
 	defer f.Close() //nolint:errcheck
 
 	info, err := f.Stat()
 	if err != nil {
-		return nil, err
+		return nil, fileError(err)
 	}
 	if info.IsDir() {
-		return nil, fmt.Errorf("%s is a directory", path)
+		return nil, status.Error(codes.FailedPrecondition, "cannot read a directory as a file")
 	}
 
 	content := make([]byte, min64(info.Size(), maxFilePayload))
 	n, err := io.ReadFull(f, content)
 	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
-		return nil, err
+		return nil, fileError(err)
 	}
 	return &pb.ReadFileResponse{
 		Content:   content[:n],
@@ -219,13 +205,13 @@ func (s *SandboxServer) WriteFile(ctx context.Context, req *pb.WriteFileRequest)
 	}
 	f, err := os.OpenFile(path, flags, mode) //nolint:gosec // path cleaned; mode caller-chosen
 	if err != nil {
-		return nil, err
+		return nil, fileError(err)
 	}
 	defer f.Close() //nolint:errcheck
 
 	n, err := f.Write(req.Content)
 	if err != nil {
-		return nil, err
+		return nil, fileError(err)
 	}
 	return &pb.WriteFileResponse{BytesWritten: int64(n)}, nil
 }
@@ -242,7 +228,7 @@ func (s *SandboxServer) ListDir(ctx context.Context, req *pb.ListDirRequest) (*p
 
 	entries, err := os.ReadDir(path)
 	if err != nil {
-		return nil, err
+		return nil, fileError(err)
 	}
 	out := make([]*pb.FileEntry, 0, len(entries))
 	for _, e := range entries {
@@ -268,7 +254,7 @@ func (s *SandboxServer) Stat(ctx context.Context, req *pb.StatRequest) (*pb.Stat
 
 	info, err := os.Stat(path)
 	if err != nil {
-		return nil, err
+		return nil, fileError(err)
 	}
 	return &pb.StatResponse{
 		Size:         info.Size(),
@@ -283,19 +269,24 @@ func (s *SandboxServer) Remove(ctx context.Context, req *pb.RemoveRequest) (*pb.
 	if err := s.verifySession(req.SessionId); err != nil {
 		return nil, err
 	}
-	switch req.Path {
-	case "", "/", "/proc", "/sys", "/usr", "/bin", "/sbin", "/etc", "/var", "/home":
-		return nil, fmt.Errorf("refusing to remove %q", req.Path)
-	}
 	path, err := safePath(req.Path)
 	if err != nil {
 		return nil, err
 	}
-
-	if req.Recursive {
-		return &pb.RemoveResponse{}, os.RemoveAll(path)
+	// Check the same normalized path that the filesystem will receive.
+	switch path {
+	case "/", "/usr", "/bin", "/sbin", "/etc", "/var", "/home":
+		return nil, status.Error(codes.PermissionDenied, "refusing to remove a protected directory")
 	}
-	return &pb.RemoveResponse{}, os.Remove(path)
+	if req.Recursive {
+		err = os.RemoveAll(path)
+	} else {
+		err = os.Remove(path)
+	}
+	if err != nil {
+		return nil, fileError(err)
+	}
+	return &pb.RemoveResponse{}, nil
 }
 
 func min64(a, b int64) int64 {

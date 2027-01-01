@@ -16,7 +16,7 @@ type VMState struct {
 	PID int64
 }
 
-// SnapshotResult holds the paths of the two files produced by a Firecracker snapshot.
+// SnapshotResult identifies the state and memory files of a capture.
 type SnapshotResult struct {
 	// StatePath is the path to the VM state file (CPU registers, device state).
 	StatePath string
@@ -37,7 +37,8 @@ type VMDriver interface {
 	// Called every reconcile to detect unexpected exits.
 	Inspect(ctx context.Context, vm *impdevv1alpha1.ImpVM) (VMState, error)
 
-	// Snapshot pauses the VM, writes state+memory files to destDir, then resumes it.
+	// Snapshot pauses the VM, writes vm.state, vm.mem and the vm.state.rootfs
+	// disk binding to destDir, then resumes the VM.
 	// The VM is always resumed before Snapshot returns, even on error.
 	// destDir must exist and be writable.
 	Snapshot(ctx context.Context, vm *impdevv1alpha1.ImpVM, destDir string) (SnapshotResult, error)
