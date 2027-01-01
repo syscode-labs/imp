@@ -3,6 +3,7 @@
 package e2e
 
 import (
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"net/netip"
@@ -352,8 +353,18 @@ spec:
 
 		// A client outside the block may still have a translated source.
 		// Account for these requests separately, after the egress checks.
-		// Require the correct marker or new drops on the responding subnet.
+		// Query only the fixture listener in this guest. A prior half-open
+		// connection would make a later observation ambiguous.
+		pending := func(p peer) string {
+			endpoint := procHTTP(netip.MustParseAddr(p.ip))
+			code, out, err := execInNamespace(p.ns, "peer", "/bin/busybox", "awk", "-v", "endpoint="+endpoint,
+				`$2 == endpoint && $4 == "03" { print $3 }`, "/proc/net/tcp")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(code).To(BeZero(), out)
+			return strings.TrimSpace(out)
+		}
 		for _, p := range pair {
+			Expect(pending(p)).To(BeEmpty(), "stale SYN_RECV on %s", p.ns)
 			table, chain := denyChain("mangle", chainFor(p.cidr))
 			before := drops(table, chain, peers)
 			code, body, err := request(name, p.ip)
@@ -364,6 +375,11 @@ spec:
 				Expect(strings.TrimSpace(body)).To(Equal(p.ns))
 			} else {
 				Expect(after).To(BeNumerically(">", before), "outside guest to %s failed without a peer drop", p.ns)
+				seen, err := pendingSource(pending(p))
+				Expect(err).NotTo(HaveOccurred(), "missing or ambiguous SYN_RECV on %s", p.ns)
+				gateway := netip.MustParsePrefix(p.cidr).Addr().Next()
+				GinkgoWriter.Printf("Reverse request to %s, client %s, SYN_RECV source %s, subnet gateway %s\n", p.ns, outside, seen, gateway)
+				Expect(seen).To(Equal(gateway), "unexplained return path on %s", p.ns)
 			}
 		}
 		GinkgoWriter.Printf("Verified both peer denials with live guest endpoints and off-block controls on %s\n", firewall)
@@ -373,6 +389,40 @@ spec:
 		GinkgoWriter.Printf("Runtime ip and BusyBox ip passed before and after all guest builds in the same container\n")
 	})
 })
+
+// The disposable x86 guest prints IPv4 in host order and the port as hex.
+func procHTTP(ip netip.Addr) string {
+	return fmt.Sprintf("%08X:1F90", binary.LittleEndian.Uint32(ip.AsSlice()))
+}
+
+func pendingSource(raw string) (netip.Addr, error) {
+	host, port, _ := strings.Cut(raw, ":")
+	ip, err := strconv.ParseUint(host, 16, 32)
+	p, portErr := strconv.ParseUint(port, 16, 16)
+	if len(host) != 8 || err != nil || len(port) != 4 || portErr != nil || p == 0 {
+		return netip.Addr{}, fmt.Errorf("expected one IPv4 source for pending HTTP connection, got %q", raw)
+	}
+	var b [4]byte
+	binary.LittleEndian.PutUint32(b[:], uint32(ip))
+	return netip.AddrFrom4(b), nil
+}
+
+func TestPendingSource(t *testing.T) {
+	if got := procHTTP(netip.MustParseAddr("10.214.1.2")); got != "0201D60A:1F90" {
+		t.Fatal(got)
+	}
+	for row, want := range map[string]string{"0101D60A:C001": "10.214.1.1", "0501D60A:9C40": "10.214.1.5", "02002D0A:C002": "10.45.0.2"} {
+		got, err := pendingSource(row)
+		if err != nil || got.String() != want {
+			t.Fatalf("%s: got %v, %v", row, got, err)
+		}
+	}
+	for _, bad := range []string{"", "0101D60A", "0101D60A:", "0101D60A:FFFF\n0501D60A:C002", "0101D60A:ZZZZ", "0101D60A:0000", "0101D60G:C001", "101D60A:C001"} {
+		if _, err := pendingSource(bad); err == nil {
+			t.Fatalf("accepted %q", bad)
+		}
+	}
+}
 
 // Use a separate PID file and keep the marker out of the nginx configuration.
 const peerHTTP = `printf %s "$1" >/tmp/imp-peer-health
