@@ -1,0 +1,93 @@
+name: Actor lifecycle probe
+on:
+  push:
+    branches: [spike/ate-ci-validation]
+    paths:
+      - .github/workflows/ate-probe.yml
+      - hack/ate-probe/**
+permissions:
+  contents: read
+concurrency:
+  group: sandbox-ate-validation
+  cancel-in-progress: false
+jobs:
+  actor:
+    if: github.repository == 'syscode-labs/imp'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 80
+    env:
+      SUBSTRATE: 16a64bfcacc70d0c151d3a4be810fe87632f34a5
+      ATE_INSTALL_E2E_TUNING: "true"
+      ATE_CREDENTIAL_PROVIDER: '{"name":"k8s.io"}'
+      ATE_INGRESS_ALLOWED_SPIFFE_IDS: spiffe://cluster.local/ns/ate-demo-counter-microvm/sa/caller
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            hack/ate-probe
+            .github/workflows
+      - name: Hosted runner and device preflight
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          echo "KUBECONFIG=$RUNNER_TEMP/ate-kind" >> "$GITHUB_ENV"
+          uname -srmo
+          df -h .
+          free -h
+          nproc
+          docker version --format '{{.Server.Version}}'
+          test -c /dev/kvm
+          sudo python3 - <<'PY'
+          import fcntl, os
+          fd = os.open("/dev/kvm", os.O_RDWR)
+          assert fcntl.ioctl(fd, 0xAE00, 0) == 12
+          os.close(fcntl.ioctl(fd, 0xAE01, 0))
+          print("KVM API 12, CREATE_VM OK")
+          PY
+          docker run --rm --device /dev/kvm busybox:1.37 test -c /dev/kvm
+      - name: Repository hooks and probe syntax
+        run: |
+          python3 -m venv "$RUNNER_TEMP/hooks"
+          source "$RUNNER_TEMP/hooks/bin/activate"
+          pip -q install pre-commit
+          pre-commit run --files .github/workflows/ate-probe.yml hack/ate-probe/*
+          git log -1 --format=%B >"$RUNNER_TEMP/message"
+          pre-commit run --hook-stage commit-msg --commit-msg-filename "$RUNNER_TEMP/message"
+          bash -n hack/ate-probe/setup.sh
+          python3 -m py_compile hack/ate-probe/probe.py
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          repository: agent-substrate/substrate
+          ref: ${{ env.SUBSTRATE }}
+          path: substrate
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version-file: substrate/go.mod
+          cache: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+        with:
+          driver-opts: network=host
+          buildkitd-config-inline: |
+            [registry."localhost:5001"]
+              http = true
+      - name: Run on two disposable Kubernetes workers
+        timeout-minutes: 65
+        run: bash hack/ate-probe/setup.sh
+      - name: Inspect placement and remove disposable resources
+        if: always()
+        timeout-minutes: 5
+        run: |
+          df -h .
+          if test -f "$KUBECONFIG"; then
+            kubectl --context kind-kind --request-timeout=10s get nodes || true
+            kubectl --context kind-kind --request-timeout=10s get pods -A -o wide || true
+            kubectl --context kind-kind --request-timeout=10s get events -A --field-selector type=Warning -o custom-columns=TYPE:.reason,OBJECT:.involvedObject.name | tail -18 || true
+          fi
+          if test -e substrate/bin/kind-config.yaml; then
+            (cd substrate && timeout 120 hack/kind.sh delete cluster --name kind) || echo "Check for remaining nodes"
+          fi
+          if docker inspect kind-registry >/dev/null 2>&1; then docker rm -f kind-registry; fi
+          test -z "$(docker ps -aq --filter label=io.x-k8s.kind.cluster=kind)"
+          test -z "$(docker ps -aq --filter name=^/kind-registry$)"
+          echo 'No Kind nodes or local registry remain'

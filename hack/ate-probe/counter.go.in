@@ -1,0 +1,68 @@
+// Disposable actor for the upstream counter-microvm template.
+package main
+
+import (
+    "crypto/rand"
+    "crypto/sha256"
+    "encoding/hex"
+    "encoding/json"
+    "io"
+    "log"
+    "net/http"
+    "os"
+    "strings"
+    "sync"
+)
+
+func read(path string) string {
+    b, err := os.ReadFile(path)
+    if err != nil { panic(err) }
+    return string(b)
+}
+
+func main() {
+    var mu sync.Mutex
+    var heap []byte
+    var count int
+    const file = "/home/counter/ledger"
+    http.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
+        w.WriteHeader(200)
+    })
+    http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+        mu.Lock()
+        defer mu.Unlock()
+        if r.Method == "POST" {
+            b, err := io.ReadAll(io.LimitReader(r.Body, 17))
+            if err != nil || len(b) != 16 { http.Error(w, "invalid op", 400); return }
+            if heap == nil {
+                heap = make([]byte, 32)
+                if _, err := rand.Read(heap); err != nil { panic(err) }
+            }
+            count++
+            f, err := os.OpenFile(file, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+            if err != nil { panic(err) }
+            if _, err := f.Write(append(b, '\n')); err != nil { panic(err) }
+            if err := f.Sync(); err != nil { panic(err) }
+            if err := f.Close(); err != nil { panic(err) }
+            dir, err := os.Open("/home/counter")
+            if err != nil { panic(err) }
+            if err := dir.Sync(); err != nil { panic(err) }
+            if err := dir.Close(); err != nil { panic(err) }
+        }
+        disk, err := os.ReadFile(file)
+        if err != nil && !os.IsNotExist(err) { panic(err) }
+        proof := ""
+        if heap != nil {
+            h := sha256.Sum256(heap)
+            proof = hex.EncodeToString(h[:])
+        }
+        w.Header().Set("Content-Type", "application/json")
+        json.NewEncoder(w).Encode(map[string]any{
+            "uid": read("/run/ate/uid"), "space": read("/run/ate/space"),
+            "name": read("/run/ate/name"), "counter": count, "disk": string(disk),
+            "heap": proof, "pid": os.Getpid(), "process": strings.Fields(read("/proc/self/stat"))[21],
+            "boot": strings.TrimSpace(read("/proc/sys/kernel/random/boot_id")),
+        })
+    })
+    log.Fatal(http.ListenAndServe(":80", nil))
+}
