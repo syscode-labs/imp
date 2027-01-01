@@ -215,10 +215,12 @@ spec:
 `)
 		removeBaseline := func() { kubectl("delete", "impsandbox", sandbox, "-n", "default", "--ignore-not-found") }
 		DeferCleanup(removeBaseline)
+		var baselineIP string
 		Eventually(func(g Gomega) {
 			phase, ip := vmPhaseAndIP(g, sandbox)
 			g.Expect(phase).To(Equal("Running"))
 			g.Expect(ip).NotTo(BeEmpty())
+			baselineIP = ip
 			code, _, err := execInVM(sandbox, "/bin/busybox", "true")
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(code).To(BeZero())
@@ -244,6 +246,17 @@ spec:
 		}
 		backend := endpoints[0]
 		g := NewWithT(GinkgoT())
+		checkNIC := func(ns, vm, ip string, network netip.Prefix) {
+			addr, err := netip.ParseAddr(ip)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(network.Contains(addr)).To(BeTrue())
+			code, raw, err := execInNamespace(ns, vm, "/bin/busybox", "ip", "addr", "show")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(code).To(BeZero(), "ip addr show failed in %s/%s", ns, vm)
+			Expect(singleGuestNIC(raw, netip.PrefixFrom(addr, network.Bits()).String())).To(Succeed(), "%s/%s", ns, vm)
+			GinkgoWriter.Printf("Verified single guest interface and assigned IPv4 prefix for %s/%s\n", ns, vm)
+		}
+		checkNIC("default", sandbox, baselineIP, subnet)
 		By("confirming the sandbox itself can reach the local control address")
 		checkAllowed(g, sandbox, controlIP)
 		checkAllowed(g, name, allowed)
@@ -270,6 +283,8 @@ spec:
 
 		checkAllowed(g, sandbox, controlIP)
 		GinkgoWriter.Printf("Sandbox local health control passed before and after denials on %s\n", firewall)
+
+		checkNIC("default", sandbox, baselineIP, subnet)
 
 		// Its rules are captured. Free its VM slot before adding the two
 		// peers so the fixture never needs four concurrent guests.
@@ -329,6 +344,7 @@ spec:
 				checkAllowed(g, p.ns+"/peer", controlIP)
 				p.ip = ip
 			}, "4m", "3s").Should(Succeed())
+			checkNIC(p.ns, "peer", p.ip, netip.MustParsePrefix(p.cidr))
 			startHTTP(p.ns, "peer")
 		}
 		controls := func(g Gomega) {
@@ -382,6 +398,9 @@ spec:
 				Expect(seen).To(Equal(gateway), "unexplained return path on %s", p.ns)
 			}
 		}
+		for _, p := range pair {
+			checkNIC(p.ns, "peer", p.ip, netip.MustParsePrefix(p.cidr))
+		}
 		GinkgoWriter.Printf("Verified both peer denials with live guest endpoints and off-block controls on %s\n", firewall)
 
 		By("rechecking both network commands in the original runtime after guest image builds")
@@ -389,6 +408,57 @@ spec:
 		GinkgoWriter.Printf("Runtime ip and BusyBox ip passed before and after all guest builds in the same container\n")
 	})
 })
+
+// Read all links, including down interfaces with no addresses. A filtered
+// address query could hide a second path out of the guest.
+func singleGuestNIC(raw, expected string) error {
+	links, addresses := 0, 0
+	guest := false
+	for line := range strings.SplitSeq(raw, "\n") {
+		f := strings.Fields(line)
+		if len(f) == 0 {
+			continue
+		}
+		if strings.HasSuffix(f[0], ":") {
+			if len(f) < 2 || !strings.HasSuffix(f[1], ":") {
+				return fmt.Errorf("malformed guest link header")
+			}
+			guest = f[1] != "lo:"
+			if guest {
+				links++
+			}
+		} else if guest && f[0] == "inet" {
+			if len(f) < 2 || f[1] != expected {
+				return fmt.Errorf("expected guest IPv4 prefix %s", expected)
+			}
+			addresses++
+		}
+	}
+	if links != 1 || addresses != 1 {
+		return fmt.Errorf("expected one non-loopback link with one IPv4 address, got %d links and %d addresses", links, addresses)
+	}
+	return nil
+}
+
+func TestSingleGuestNIC(t *testing.T) {
+	const want = "192.0.2.2/30"
+	const lo = "1: lo: <LOOPBACK,UP> mtu 65536\n    inet 127.0.0.1/8 scope host lo\n"
+	const link = "2: ens3: <UP> mtu 1500\n"
+	const addr = "    inet " + want + " brd 192.0.2.3 scope global ens3\n"
+	good := lo + link + addr
+	if err := singleGuestNIC(good+"    inet6 fe80::1/64 scope link\n", want); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{
+		lo, lo + link, lo + addr + link, lo + "2:\n" + addr,
+		good + "3: eth1: <DOWN> mtu 1500\n", good + addr, good + "    inet\n",
+		strings.Replace(good, "/30", "/24", 1), strings.Replace(good, ".2/30", ".3/30", 1),
+	} {
+		if singleGuestNIC(bad, want) == nil {
+			t.Errorf("unexpectedly accepted %q", bad)
+		}
+	}
+}
 
 // The disposable x86 guest prints IPv4 in host order and the port as hex.
 func procHTTP(ip netip.Addr) string {
