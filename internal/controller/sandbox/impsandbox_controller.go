@@ -210,14 +210,14 @@ func (r *ImpSandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	if len(r.SessionHMACKey) == 0 {
 		return ctrl.Result{}, nil
 	}
-	return r.ensureSessionSecret(ctx, sb)
+	return r.ensureSessionSecret(ctx, sb, string(vm.UID))
 }
 
 func sessionSecretName(sandboxName string) string { return sandboxName + "-session" }
 
 // Renew after two thirds of the lifetime. Reconciles between renewals keep
 // the same deadline so unrelated VM updates never postpone a refresh.
-func (r *ImpSandboxReconciler) ensureSessionSecret(ctx context.Context, sb *sandboxv1alpha1.ImpSandbox) (ctrl.Result, error) {
+func (r *ImpSandboxReconciler) ensureSessionSecret(ctx context.Context, sb *sandboxv1alpha1.ImpSandbox, vmUID string) (ctrl.Result, error) {
 	ttl := r.SessionTTL
 	if ttl == 0 {
 		ttl = DefaultSessionTTL
@@ -238,7 +238,7 @@ func (r *ImpSandboxReconciler) ensureSessionSecret(ctx context.Context, sb *sand
 		if !metav1.IsControlledBy(sec, sb) {
 			return ctrl.Result{}, fmt.Errorf("session Secret %s is not owned by this sandbox", key)
 		}
-		if expiry, valid := sandboxgateway.SessionExpiry(r.SessionHMACKey, string(sb.UID), sb.Namespace, sb.Name, string(sec.Data["token"])); valid {
+		if bound, expiry, valid := sandboxgateway.SessionBinding(r.SessionHMACKey, string(sb.UID), sb.Namespace, sb.Name, string(sec.Data["token"])); valid && bound == vmUID {
 			remaining := time.Until(expiry)
 			if remaining > ttl/3 && remaining <= ttl {
 				return ctrl.Result{RequeueAfter: remaining - ttl/3}, nil
@@ -246,7 +246,7 @@ func (r *ImpSandboxReconciler) ensureSessionSecret(ctx context.Context, sb *sand
 		}
 	}
 	expiry := time.Now().Add(ttl).Truncate(time.Second)
-	token, err := sandboxgateway.IssueSession(r.SessionHMACKey, string(sb.UID), sb.Namespace, sb.Name, expiry)
+	token, err := sandboxgateway.IssueSession(r.SessionHMACKey, string(sb.UID), sb.Namespace, sb.Name, vmUID, expiry)
 	if err != nil {
 		return ctrl.Result{}, err
 	}

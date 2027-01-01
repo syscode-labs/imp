@@ -112,6 +112,9 @@ runtime:
   tolerations: []
   updateStrategy:
     type: OnDelete
+  # Opt in with the sandbox add-on's gateway HMAC Secret in this namespace.
+  # The runtime denies guest operations until the key has been projected.
+  sandboxBrokerSecret: ""
   socketPath: /run/imp/runtime.sock
   statePath: /var/lib/imp/runtime
   securityContext:

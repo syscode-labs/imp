@@ -27,7 +27,7 @@ func waitFixture(t *testing.T) (*Server, context.Context, net.Listener, *gwpb.VM
 	dir, err := os.MkdirTemp("/tmp", "imp-wait")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	server, err := NewServer(Options{SocketDir: dir, HMACKey: []byte(testKey)})
+	server, err := newTestGuestServer(dir)
 	require.NoError(t, err)
 	vm := &gwpb.VMRef{Namespace: "ns1", VmName: "vm1"}
 	md, ok := metadata.FromOutgoingContext(authed(t.Context(), "uid1", vm.Namespace, vm.VmName))
@@ -128,7 +128,7 @@ func TestGatewayCanceledConnectionWait(t *testing.T) {
 
 func expiringCaller(t *testing.T, s *Server, vm *gwpb.VMRef, expiry time.Time) context.Context {
 	t.Helper()
-	bearer, err := IssueSession([]byte(testKey), "uid1", vm.Namespace, vm.VmName, expiry)
+	bearer, err := IssueSession([]byte(testKey), "uid1", vm.Namespace, vm.VmName, "test-vm", expiry)
 	require.NoError(t, err)
 	md, ok := metadata.FromOutgoingContext(authed(t.Context(), "uid1", vm.Namespace, vm.VmName))
 	require.True(t, ok)

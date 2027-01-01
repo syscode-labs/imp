@@ -115,7 +115,7 @@ func TestGatewayTransport(t *testing.T) {
 	ts := httptest.NewTLSServer(nil)
 	ts.Close()
 	key := []byte("fixture")
-	gw, err := sandboxgateway.NewServer(sandboxgateway.Options{SocketDir: t.TempDir(), HMACKey: key})
+	gw, err := sandboxgateway.NewServer(sandboxgateway.Options{HMACKey: key})
 	require.NoError(t, err)
 	server := grpc.NewServer(grpc.Creds(credentials.NewTLS(&tls.Config{
 		Certificates: ts.TLS.Certificates, MinVersion: tls.VersionTLS13,
@@ -126,7 +126,7 @@ func TestGatewayTransport(t *testing.T) {
 	go func() { _ = server.Serve(lis) }()
 	t.Cleanup(server.Stop)
 	port := lis.Addr().(*net.TCPAddr).Port
-	bearer, err := sandboxgateway.IssueSession(key, "current", "tenant", "backing", time.Now().Add(time.Minute))
+	bearer, err := sandboxgateway.IssueSession(key, "current", "tenant", "backing", "test-vm", time.Now().Add(time.Minute))
 	require.NoError(t, err)
 	identity := session{uid: "current", namespace: "tenant", vm: "backing", token: bearer}
 	opts := Options{Authority: ts.Certificate().DNSNames[0], Port: port, CA: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ts.Certificate().Raw})}

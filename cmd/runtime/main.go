@@ -23,6 +23,7 @@ import (
 	"github.com/syscode-labs/imp/internal/capability"
 	"github.com/syscode-labs/imp/internal/noderuntime"
 	"github.com/syscode-labs/imp/internal/runtimeapi"
+	"github.com/syscode-labs/imp/internal/sandboxgateway"
 )
 
 func main() {
@@ -62,6 +63,14 @@ func main() {
 		os.Exit(1)
 	}
 	defer server.Close() //nolint:errcheck
+	if keyFile := os.Getenv("IMP_GUEST_BROKER_KEY_FILE"); keyFile != "" {
+		stop, err := sandboxgateway.StartGuestBroker(keyFile, driver.SandboxGuest)
+		if err != nil {
+			log.Error(err, "Unable to start guest broker")
+			os.Exit(1)
+		}
+		defer stop()
+	}
 	mux := http.NewServeMux()
 	registry := prometheus.NewRegistry()
 	ready := prometheus.NewGauge(prometheus.GaugeOpts{Name: "imp_runtime_ready", Help: "Whether the Imp node runtime is ready to serve VM operations."})

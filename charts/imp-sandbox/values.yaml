@@ -41,7 +41,6 @@ gateway:
     repository: ghcr.io/syscode-labs/imp-sandbox-gateway
     tag: ""
     pullPolicy: IfNotPresent
-  socketDir: /run/imp/sockets # Must match the runtime FC_SOCK_DIR.
   hostPort: 9443
   sessionTTL: 15m # 30s to 15m, renewed after two thirds of the lifetime
   resources:

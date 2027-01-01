@@ -1,0 +1,21 @@
+suite: sandbox gateway host access
+templates:
+  - templates/gateway-daemonset.yaml
+tests:
+  - it: gives the non-root gateway only a read-only broker mount from the node
+    asserts:
+      - equal:
+          path: spec.template.spec.securityContext.runAsNonRoot
+          value: true
+      - equal:
+          path: spec.template.spec.securityContext.fsGroup
+          value: 65532
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: false
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: guest-broker, mountPath: /run/imp/sandbox-broker, readOnly: true}
+      - equal:
+          path: spec.template.spec.volumes[*].hostPath.path
+          value: /run/imp/sandbox-broker

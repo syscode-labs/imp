@@ -11,7 +11,7 @@ completely unaffected when it is absent.
   scoped RBAC) — reconciles sandboxes into base `ImpVM`/`ImpNetwork` resources
 - A validating webhook enforcing tenancy rules (cluster floor, fail-closed
   `hard` tenancy without Cilium)
-- Nothing else: no privileged pods, no host mounts, no changes to the base chart
+- A non-root TLS gateway with a read-only mount of the dedicated runtime broker directory when enabled
 
 ## Requirements
 
@@ -22,15 +22,26 @@ completely unaffected when it is absent.
 
 ## Install
 
+For guest operations use the same namespace as the base release (here
+`imp-system`). Include `--set runtime.sandboxBrokerSecret=imp-sandbox-gateway-hmac`
+when installing or upgrading the base chart with your existing settings.
+This grants each enabled node runtime access to the shared signing key.
+The runtime defaults to `OnDelete`. Replace runtime pods through the usual
+node maintenance procedure when enabling or disabling the broker.
+Adjust the Secret name for a different add-on release name. The broker
+defaults to off and rejects requests until the key is projected.
+See [data path and upgrade requirements](../../docs/sandbox/gateway-api.md#data-path).
+Remove any previous `gateway.socketDir` setting. For a controller-only
+installation set `gateway.enabled=false` and leave the broker disabled.
+
 ```sh
-kubectl create namespace imp-sandbox-system --dry-run=client -o yaml | kubectl apply -f -
-helm upgrade --install imp-sandbox ./charts/imp-sandbox -n imp-sandbox-system
+helm upgrade --install imp-sandbox ./charts/imp-sandbox -n imp-system
 ```
 
 ## Uninstall
 
 ```sh
-helm uninstall imp-sandbox -n imp-sandbox-system
+helm uninstall imp-sandbox -n imp-system
 kubectl delete crd impsandboxes.sandbox.imp.dev   # optional; GC removes owned VMs first
 ```
 

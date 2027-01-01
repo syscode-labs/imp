@@ -29,6 +29,33 @@ tests:
             name: IMP_RUNTIME_SOCKET
             value: /run/imp/runtime.sock
 
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IMP_GUEST_BROKER_KEY_FILE}
+          any: true
+
+  - it: projects only the signing key when guest operations are enabled
+    set:
+      agent.env.kernelPath: /usr/local/share/imp/vmlinux
+      runtime.sandboxBrokerSecret: addon-gateway-hmac
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IMP_GUEST_BROKER_KEY_FILE, value: /etc/imp-guest-broker/hmac-key}
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: sandbox-broker-key, mountPath: /etc/imp-guest-broker, readOnly: true}
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: sandbox-broker-key
+            secret:
+              secretName: addon-gateway-hmac
+              optional: true
+              defaultMode: 256
+              items:
+                - {key: hmac-key, path: hmac-key}
+
   - it: applies configured runner-node tolerations
     set:
       agent.env.kernelPath: /usr/local/share/imp/vmlinux

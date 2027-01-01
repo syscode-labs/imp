@@ -41,6 +41,10 @@ spec:
           valueFrom:
             fieldRef:
               fieldPath: spec.nodeName
+        {{- if .Values.runtime.sandboxBrokerSecret }}
+        - name: IMP_GUEST_BROKER_KEY_FILE
+          value: /etc/imp-guest-broker/hmac-key
+        {{- end }}
         - name: IMP_RUNTIME_SOCKET
           value: {{ .Values.runtime.socketPath | quote }}
         - name: IMP_RUNTIME_STATE_PATH
@@ -56,6 +60,9 @@ spec:
         readinessProbe:
           httpGet: {path: /readyz, port: 8082}
         volumeMounts:
+        {{- if .Values.runtime.sandboxBrokerSecret }}
+        - {name: sandbox-broker-key, mountPath: /etc/imp-guest-broker, readOnly: true}
+        {{- end }}
         - {name: dev-kvm, mountPath: /dev/kvm}
         - {name: firecracker-bin, mountPath: {{ .Values.agent.env.fcBinPath | quote }}, readOnly: true}
         - {name: guest-kernel, mountPath: {{ .Values.agent.env.kernelPath | quote }}, readOnly: true}
@@ -64,6 +71,15 @@ spec:
         - {name: suspend-dir, mountPath: /var/lib/imp/suspend}
         - {name: runtime-state, mountPath: {{ .Values.runtime.statePath | quote }}}
       volumes:
+      {{- if .Values.runtime.sandboxBrokerSecret }}
+      - name: sandbox-broker-key
+        secret:
+          secretName: {{ .Values.runtime.sandboxBrokerSecret | quote }}
+          optional: true
+          defaultMode: 0400
+          items:
+            - {key: hmac-key, path: hmac-key}
+      {{- end }}
       - name: dev-kvm
         hostPath: {path: /dev/kvm, type: CharDevice}
       - name: firecracker-bin

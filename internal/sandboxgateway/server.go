@@ -7,6 +7,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health"
 	"google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/reflection"
@@ -16,8 +17,7 @@ import (
 
 // Options configures the gateway server.
 type Options struct {
-	SocketDir string
-	HMACKey   []byte
+	HMACKey []byte
 	// TLSCertFile and TLSKeyFile enable TLS when both are set. When empty the
 	// server serves plaintext for compatibility/internal preview.
 	TLSCertFile string
@@ -30,13 +30,12 @@ type Server struct {
 	opts    Options
 	waiting guestWaits
 	hmacKey []byte
+	keyFile string
+	resolve func(sandboxUID, namespace, name, vmUID string) (string, bool)
 }
 
 // NewServer validates options and constructs the gateway.
 func NewServer(opts Options) (*Server, error) {
-	if opts.SocketDir == "" {
-		return nil, fmt.Errorf("socket dir is required")
-	}
 	if len(opts.HMACKey) == 0 {
 		return nil, fmt.Errorf("hmac key is required")
 	}
@@ -65,8 +64,13 @@ func (s *Server) ListenAndServe(addr string) error {
 		opts = append(opts, grpc.Creds(credentials.NewTLS(tlsCfg)))
 	}
 
+	conn, err := grpc.NewClient("unix://"+BrokerSocket, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
+	if err != nil {
+		return err
+	}
+	defer conn.Close() //nolint:errcheck
 	gs := grpc.NewServer(opts...)
-	gwpb.RegisterSandboxGatewayServer(gs, s)
+	gwpb.RegisterSandboxGatewayServer(gs, &brokerRelay{client: gwpb.NewSandboxGatewayClient(conn)})
 	grpc_health_v1.RegisterHealthServer(gs, health.NewServer())
 	reflection.Register(gs)
 

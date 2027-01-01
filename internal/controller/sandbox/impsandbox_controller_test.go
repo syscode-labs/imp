@@ -36,6 +36,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	sandboxv1alpha1 "github.com/syscode-labs/imp/api/sandbox/v1alpha1"
 	impv1alpha1 "github.com/syscode-labs/imp/api/v1alpha1"
@@ -74,6 +75,13 @@ func newFixture(t *testing.T, objs ...client.Object) *reconcilerFixture {
 	scheme := newReconcilerScheme(t)
 	cniStore := &cnidetect.Store{}
 	builder := fake.NewClientBuilder().
+		WithInterceptorFuncs(interceptor.Funcs{Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			// The fake client does not assign the backing VM UID like the API server does.
+			if vm, ok := obj.(*impv1alpha1.ImpVM); ok && vm.UID == "" {
+				vm.UID = "test-vm"
+			}
+			return c.Create(ctx, obj, opts...)
+		}}).
 		WithScheme(scheme).
 		WithStatusSubresource(&sandboxv1alpha1.ImpSandbox{}).
 		WithObjects(&corev1.Service{
@@ -563,6 +571,22 @@ func TestSessionSecret_mintedAndDelivered(t *testing.T) {
 	assert.Equal(t, "sb-session", got.Status.SessionSecretRef.Name)
 }
 
+func TestSessionSecret_rebindsWhenVMIsReplaced(t *testing.T) {
+	sb := newTestSandbox()
+	sb.UID = "sandbox-uid"
+	f := newFixture(t, sb)
+	f.r.SessionHMACKey = make([]byte, 32)
+	for _, id := range []string{"first-vm", "replacement-vm"} {
+		_, err := f.r.ensureSessionSecret(t.Context(), sb, id)
+		require.NoError(t, err)
+		var sec corev1.Secret
+		require.NoError(t, f.r.Get(t.Context(), types.NamespacedName{Namespace: sb.Namespace, Name: sessionSecretName(sb.Name)}, &sec))
+		bound, _, valid := sandboxgateway.SessionBinding(f.r.SessionHMACKey, string(sb.UID), sb.Namespace, sb.Name, string(sec.Data["token"]))
+		require.True(t, valid)
+		require.Equal(t, id, bound)
+	}
+}
+
 func TestSessionSecret_skippedWithoutKey(t *testing.T) {
 	f := newFixture(t, newTestSandbox())
 
@@ -659,7 +683,7 @@ func TestSessionSecret_doesNotAdoptForeignSecret(t *testing.T) {
 	foreign := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: sb.Namespace, Name: sessionSecretName(sb.Name)}}
 	f := newFixture(t, sb, foreign)
 	f.r.SessionHMACKey = []byte("controller-fixture")
-	_, err := f.r.ensureSessionSecret(t.Context(), sb)
+	_, err := f.r.ensureSessionSecret(t.Context(), sb, "test-vm")
 	require.ErrorContains(t, err, "not owned")
 	require.NoError(t, f.r.Get(t.Context(), client.ObjectKeyFromObject(foreign), foreign))
 	require.Empty(t, foreign.OwnerReferences)

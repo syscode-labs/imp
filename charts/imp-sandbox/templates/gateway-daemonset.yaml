@@ -38,7 +38,6 @@ spec:
         image: {{ include "impsandbox.gateway.image" . }}
         imagePullPolicy: {{ .Values.gateway.image.pullPolicy }}
         args:
-          - --socket-dir={{ .Values.gateway.socketDir }}
           - --addr=:{{ .Values.gateway.hostPort }}
           - --tls-cert-file=/etc/imp-sandbox-gateway/tls/tls.crt
           - --tls-key-file=/etc/imp-sandbox-gateway/tls/tls.key
@@ -53,8 +52,8 @@ spec:
           capabilities:
             drop: [ALL]
         volumeMounts:
-        - name: sockets
-          mountPath: {{ .Values.gateway.socketDir }}
+        - name: guest-broker
+          mountPath: /run/imp/sandbox-broker
           readOnly: true
         - name: hmac
           mountPath: /etc/imp-sandbox-gateway
@@ -67,9 +66,9 @@ spec:
         resources:
           {{- toYaml .Values.gateway.resources | nindent 10 }}
       volumes:
-      - name: sockets
+      - name: guest-broker
         hostPath:
-          path: {{ .Values.gateway.socketDir }}
+          path: /run/imp/sandbox-broker
           type: DirectoryOrCreate
       - name: hmac
         secret:

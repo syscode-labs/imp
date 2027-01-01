@@ -4,7 +4,7 @@
 set -eu
 cd "${1:-/}"
 base=/run/imp/sockets/default-gateway-guest
-for path in run/imp/sockets ".$base.vsock"; do
+for path in run/imp/sandbox-broker/guest.sock run/imp/sockets ".$base.vsock"; do
     if [ -e "$path" ]; then
         stat -c '%n uid=%u gid=%g mode=%a' "$path"
     fi

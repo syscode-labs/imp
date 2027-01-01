@@ -55,11 +55,11 @@ func generateSelfSignedCert(t *testing.T) (certFile, keyFile string, certPEM []b
 }
 
 func TestNewServer_tlsRequiresBothFiles(t *testing.T) {
-	_, err := NewServer(Options{SocketDir: t.TempDir(), HMACKey: []byte("01234567890123456789012345678901"), TLSCertFile: "/tmp/x.crt"})
+	_, err := NewServer(Options{HMACKey: []byte("01234567890123456789012345678901"), TLSCertFile: "/tmp/x.crt"})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "both tls cert and key")
 
-	_, err = NewServer(Options{SocketDir: t.TempDir(), HMACKey: []byte("01234567890123456789012345678901"), TLSKeyFile: "/tmp/x.key"})
+	_, err = NewServer(Options{HMACKey: []byte("01234567890123456789012345678901"), TLSKeyFile: "/tmp/x.key"})
 	require.Error(t, err)
 }
 
@@ -67,7 +67,6 @@ func TestGateway_TLSOptIn(t *testing.T) {
 	certFile, keyFile, certPEM := generateSelfSignedCert(t)
 
 	srv, err := NewServer(Options{
-		SocketDir:   t.TempDir(),
 		HMACKey:     []byte(testKey),
 		TLSCertFile: certFile,
 		TLSKeyFile:  keyFile,
@@ -132,7 +131,7 @@ func TestGateway_TLSOptIn(t *testing.T) {
 	assert.Equal(t, codes.Unauthenticated, status.Code(err), "TLS1.3 handshake should succeed and hit auth gate")
 
 	// Plaintext server still works when TLS not configured (compatibility).
-	plainSrv, err := NewServer(Options{SocketDir: t.TempDir(), HMACKey: []byte(testKey)})
+	plainSrv, err := NewServer(Options{HMACKey: []byte(testKey)})
 	require.NoError(t, err)
 	plainLis, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
