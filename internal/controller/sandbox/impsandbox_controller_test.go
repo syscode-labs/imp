@@ -156,19 +156,43 @@ func TestReconcile_hardWithoutCiliumIsDenied(t *testing.T) {
 func TestReconcile_hardWithCiliumProceeds(t *testing.T) {
 	sb := newTestSandbox()
 	sb.Spec.Tenancy = sandboxv1alpha1.TenancyHard
-	f := newFixture(t, sb)
+	sb.UID = "hard-owner"
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "node-1"},
+		Spec:       corev1.NodeSpec{PodCIDR: "10.244.0.0/24", PodCIDRs: []string{"10.244.0.0/24"}},
+	}
+	f := newFixture(t, sb, node)
 	f.cniStore.Set(cnidetect.Result{Provider: cnidetect.ProviderCilium})
 
-	_, err := f.r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "team-a", Name: "sb"}})
-	require.NoError(t, err)
+	ctx := t.Context()
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sb)}
+	reconcile := func() *impv1alpha1.ImpNetwork {
+		t.Helper()
+		_, err := f.r.Reconcile(ctx, req)
+		require.NoError(t, err)
+		net := &impv1alpha1.ImpNetwork{}
+		key := client.ObjectKey{Namespace: sb.Namespace, Name: sb.Name + "-net"}
+		require.NoError(t, f.r.Get(ctx, key, net))
+		require.NotNil(t, net.Spec.Firewall)
+		assert.ElementsMatch(t, []string{metadataCIDR, "10.244.0.0/24", "192.0.2.1/32", "10.214.0.0/16"}, net.Spec.Firewall.DenyCIDRs)
+		return net
+	}
+	net := reconcile()
 
 	vmList := &impv1alpha1.ImpVMList{}
-	require.NoError(t, f.r.List(context.Background(), vmList))
+	require.NoError(t, f.r.List(ctx, vmList))
 	require.Len(t, vmList.Items, 1)
 
 	got := &sandboxv1alpha1.ImpSandbox{}
-	require.NoError(t, f.r.Get(context.Background(), types.NamespacedName{Namespace: "team-a", Name: "sb"}, got))
+	require.NoError(t, f.r.Get(ctx, req.NamespacedName, got))
 	assert.Equal(t, sandboxv1alpha1.TenancyHard, got.Status.EffectiveTenancy)
+
+	// Repair an older network before any overlapping Service range is set.
+	net.Spec.Firewall.DenyCIDRs = []string{metadataCIDR, "10.244.0.0/24", "192.0.2.1/32"}
+	require.NoError(t, f.r.Update(ctx, net))
+	reconcile()
+	require.NoError(t, f.r.ServiceCIDRs.Add("10.214.0.0/16"))
+	reconcile()
 }
 
 func TestReconcile_floorBelowHardDeniedAtReconcilerToo(t *testing.T) {
@@ -345,6 +369,7 @@ func TestServiceRangesRejectInvalidInput(t *testing.T) {
 func TestGeneratedPolicyDoesNotModifyForeignNetwork(t *testing.T) {
 	sb := newTestSandbox()
 	sb.UID = "current"
+	sb.Spec.Tenancy = sandboxv1alpha1.TenancyHard
 	net := &impv1alpha1.ImpNetwork{ObjectMeta: metav1.ObjectMeta{Namespace: sb.Namespace, Name: sb.Name + "-net"}}
 	f := newFixture(t, sb, net)
 	ctx := t.Context()
@@ -363,7 +388,7 @@ func TestBaselineDenyCIDRs_discoversTopology(t *testing.T) {
 	node2 := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n2"}, Spec: corev1.NodeSpec{PodCIDRs: []string{"10.244.1.0/24"}}}
 	f := newFixture(t, node1, node2)
 
-	deny, err := f.r.baselineDenyCIDRs(context.Background())
+	deny, err := f.r.baselineDenyCIDRs(context.Background(), sandboxv1alpha1.TenancyStandard)
 	require.NoError(t, err)
 	assert.Contains(t, deny, "169.254.169.254/32")
 	assert.Contains(t, deny, "10.244.0.0/24")
@@ -385,6 +410,7 @@ func TestEnsureNetwork_setsFirewallDenyList(t *testing.T) {
 	require.NotNil(t, net.Spec.Firewall)
 	assert.Contains(t, net.Spec.Firewall.DenyCIDRs, "169.254.169.254/32")
 	assert.Contains(t, net.Spec.Firewall.DenyCIDRs, "10.244.0.0/24")
+	assert.NotContains(t, net.Spec.Firewall.DenyCIDRs, "10.214.0.0/16")
 }
 
 func TestDelete_removesBackingVMBeforeFinalizerRelease(t *testing.T) {
