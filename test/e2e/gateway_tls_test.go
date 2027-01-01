@@ -50,8 +50,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/tools/clientcmd"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/client/config"
 
 	sandbox "github.com/syscode-labs/imp/api/sandbox/v1alpha1"
 	imp "github.com/syscode-labs/imp/api/v1alpha1"
@@ -195,7 +195,10 @@ var _ = Describe("Sandbox gateway on Firecracker", Label("gateway-guest"), func(
 		Expect(corev1.AddToScheme(scheme)).To(Succeed())
 		Expect(imp.AddToScheme(scheme)).To(Succeed())
 		Expect(sandbox.AddToScheme(scheme)).To(Succeed())
-		cfg, err := config.GetConfig()
+		// Never select a runtime pod through the ambient Kubernetes context.
+		kindConfig, err := exec.CommandContext(ctx, "kind", "get", "kubeconfig", "--name", "imp-e2e").Output()
+		Expect(err).NotTo(HaveOccurred())
+		cfg, err := clientcmd.RESTConfigFromKubeConfig(kindConfig)
 		Expect(err).NotTo(HaveOccurred())
 		k8s, err := client.New(cfg, client.Options{Scheme: scheme})
 		Expect(err).NotTo(HaveOccurred())
@@ -285,7 +288,12 @@ var _ = Describe("Sandbox gateway on Firecracker", Label("gateway-guest"), func(
 		// leaves about 80s to distinguish a stale VM binding from token expiry.
 		replaceCtx, stop := context.WithTimeout(ctx, time.Minute)
 		defer stop()
+		inflight := blockedGuestExec(replaceCtx, beforeReplacement, vm)
 		Expect(k8s.Delete(replaceCtx, &original, client.Preconditions{UID: &original.UID})).To(Succeed())
+		_, err = inflight.Recv()
+		Expect(status.Code(err)).To(Equal(codes.Unavailable))
+		Expect(replaceCtx.Err()).NotTo(HaveOccurred())
+		fmt.Println("Verified an active guest command lost its stream on VM deletion")
 		Eventually(func(g Gomega) {
 			attempt, cancel := context.WithTimeout(replaceCtx, 8*time.Second)
 			defer cancel()
@@ -336,8 +344,106 @@ var _ = Describe("Sandbox gateway on Firecracker", Label("gateway-guest"), func(
 		By("checking every operation between same-name guests in different namespaces")
 		verifyGuestIsolation(ctx, k8s, sb, opts)
 		fmt.Println("Verified both live guests, 22 cross-namespace denials and unchanged files")
-	}, SpecTimeout(20*time.Minute))
+
+		By("replacing the isolated runtime while terminal setup is pending")
+		verifyRuntimeLoss(ctx, k8s, sb, opts)
+	}, SpecTimeout(23*time.Minute))
 })
+
+// The one-byte marker confirms dispatch. No writer ever releases the FIFO.
+func blockedGuestExec(ctx context.Context, c gwpb.SandboxGatewayClient, vm *gwpb.VMRef) gwpb.SandboxGateway_ExecClient {
+	stream, err := c.Exec(ctx, &gwpb.ExecRequest{
+		Vm: vm, TimeoutSeconds: 60,
+		Command: []string{"/bin/sh", "-ec", `mkfifo -m 600 "$1"
+printf M
+exec cat "$1"`, "sh", "/tmp/imp-block-" + rand.Text()},
+	})
+	Expect(err).NotTo(HaveOccurred())
+	frame, err := stream.Recv()
+	Expect(err).NotTo(HaveOccurred())
+	Expect(frame.GetFinal()).To(BeFalse())
+	Expect(frame.GetStdout()).To(Equal("M"))
+	Expect(frame.GetStderr()).To(BeEmpty())
+	return stream
+}
+
+// Only the broker reserves a setup slot before the first Terminal frame.
+// One overflow response proves all slots are held, without racing a Stat
+// against the last Terminal for the final slot.
+func waitingTerminals(ctx context.Context, c gwpb.SandboxGatewayClient, vm *gwpb.VMRef) <-chan codes.Code {
+	const slots = 32
+	responses := make(chan codes.Code, slots+1)
+	for range slots + 1 {
+		stream, err := c.Terminal(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		go func() {
+			_, err := stream.Recv()
+			responses <- status.Code(err)
+		}()
+	}
+	Expect(<-responses).To(Equal(codes.ResourceExhausted))
+	_, err := c.Stat(ctx, &gwpb.StatRequest{Vm: vm, Path: "/tmp"})
+	Expect(status.Code(err)).To(Equal(codes.ResourceExhausted))
+	return responses
+}
+
+// This client comes from the disposable Kind node itself. Only replace the
+// runtime DaemonSet pod for this fixture, with a precondition on its exact UID.
+func verifyRuntimeLoss(ctx context.Context, k8s client.Client, sb *sandbox.ImpSandbox, opts sandboxclient.Options) {
+	runtimePod := func(g Gomega) *corev1.Pod {
+		var pods corev1.PodList
+		g.Expect(k8s.List(ctx, &pods, client.InNamespace(namespace), client.MatchingLabels{"app.kubernetes.io/component": "runtime"})).To(Succeed())
+		g.Expect(len(pods.Items)).To(Equal(1))
+		pod := &pods.Items[0]
+		owner := metav1.GetControllerOf(pod)
+		g.Expect(owner).NotTo(BeNil())
+		g.Expect(owner.Kind).To(Equal("DaemonSet"))
+		g.Expect(owner.Name).To(Equal("imp-runtime"))
+		g.Expect(pod.Spec.NodeName).To(Equal("imp-e2e-control-plane"))
+		g.Expect(pod.DeletionTimestamp).To(BeNil())
+		g.Expect(len(pod.Spec.Containers)).To(Equal(1))
+		g.Expect(pod.Spec.Containers[0].Name).To(Equal("runtime"))
+		g.Expect(pod.Spec.Containers[0].Image).To(Equal("local/imp-agent:e2e"))
+		g.Expect(len(pod.Status.ContainerStatuses)).To(Equal(1))
+		g.Expect(pod.Status.ContainerStatuses[0].Ready).To(BeTrue())
+		return pod
+	}
+	var old *corev1.Pod
+	Eventually(func(g Gomega) { old = runtimePod(g) }, time.Minute, time.Second).Should(Succeed())
+	loss, cancel := context.WithTimeout(ctx, 40*time.Second)
+	defer cancel()
+	conn, vm, err := sandboxclient.New(loss, k8s, client.ObjectKeyFromObject(sb), opts)
+	Expect(err).NotTo(HaveOccurred())
+	defer func() { _ = conn.Close() }()
+	c := gwpb.NewSandboxGatewayClient(conn)
+	_, err = c.Stat(loss, &gwpb.StatRequest{Vm: vm, Path: "/tmp"})
+	Expect(err).NotTo(HaveOccurred())
+	pending := waitingTerminals(loss, c, vm)
+	Expect(k8s.Delete(loss, old, client.Preconditions{UID: &old.UID})).To(Succeed())
+	for range cap(pending) - 1 {
+		Expect(<-pending).To(Equal(codes.Unavailable))
+	}
+	Expect(loss.Err()).NotTo(HaveOccurred())
+	Eventually(func(g Gomega) {
+		next := runtimePod(g)
+		g.Expect(next.UID).NotTo(Equal(old.UID))
+		g.Expect(metav1.GetControllerOf(next).UID).To(Equal(metav1.GetControllerOf(old).UID))
+	}, 2*time.Minute, 2*time.Second).Should(Succeed())
+
+	// A new sandbox guarantees a newly issued identity, even if a previous
+	// session has not yet expired. This does not assume old VM state survives.
+	fresh := &sandbox.ImpSandbox{
+		ObjectMeta: metav1.ObjectMeta{Namespace: sb.Namespace, GenerateName: "guest-recovery-"},
+		Spec:       sb.Spec,
+	}
+	Expect(k8s.Create(ctx, fresh)).To(Succeed())
+	DeferCleanup(func(ctx SpecContext) {
+		Expect(client.IgnoreNotFound(k8s.Delete(ctx, fresh, client.Preconditions{UID: &fresh.UID}))).To(Succeed())
+	})
+	Expect(fresh.UID).NotTo(Equal(sb.UID))
+	waitForGuestEcho(ctx, k8s, fresh, opts)
+	fmt.Println("Verified runtime loss during 32 pending terminal setups and fresh guest access after restart")
+}
 
 // Check the admitted pod and its live filesystem after the guest echo succeeds.
 // Never dial the management endpoints. Their presence on the same node is the control.
