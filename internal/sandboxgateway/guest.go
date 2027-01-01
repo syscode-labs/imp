@@ -80,6 +80,9 @@ func (s *Server) connectGuest(ctx context.Context, socket string, req proto.Mess
 	if !ok {
 		return nil, nil, status.Error(codes.Unauthenticated, "missing authenticated sandbox identity")
 	}
+	if socket == "" {
+		return nil, nil, status.Error(codes.Unavailable, "sandbox guest unavailable")
+	}
 	size := proto.Size(req)
 	if !s.waiting.reserve(size) {
 		return nil, nil, status.Error(codes.ResourceExhausted, "gateway guest wait limit reached")
@@ -101,8 +104,7 @@ func (s *Server) connectGuest(ctx context.Context, socket string, req proto.Mess
 		return nil, nil, err
 	}
 	guest := sandboxpb.NewSandboxControlClient(conn)
-	credential := GuestToken(s.hmacKey, p.uid, p.namespace, p.vmName)
-	session, err := openGuestSession(setup, guest, credential)
+	session, err := openGuestSession(setup, guest, p.control)
 	if err != nil {
 		_ = conn.Close()
 		return nil, nil, err

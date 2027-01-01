@@ -30,7 +30,7 @@ import (
 const testKey = "unit-test-key"
 
 func TestAuthorize_missingAndBadMetadata(t *testing.T) {
-	s, err := NewServer(Options{SocketDir: t.TempDir(), HMACKey: []byte(testKey)})
+	s, err := NewServer(Options{HMACKey: []byte(testKey)})
 	require.NoError(t, err)
 
 	_, err = s.authorize(context.Background())
@@ -117,7 +117,7 @@ func startStack(t *testing.T, guest *fakeGuest) gwpb.SandboxGatewayClient {
 	sandboxpb.RegisterSandboxControlServer(gs, guest)
 	go func() { _ = gs.Serve(guestListener{guestLis, &guest.connections}) }()
 
-	srv, err := NewServer(Options{SocketDir: socketDir, HMACKey: []byte(testKey)})
+	srv, err := newTestGuestServer(socketDir)
 	require.NoError(t, err)
 
 	return gatewayClient(t, srv)
@@ -264,7 +264,7 @@ func TestVSOCKPath_matchesAgentConvention(t *testing.T) {
 }
 
 func TestGateway_healthAndReflectionAuthGated(t *testing.T) {
-	srv, err := NewServer(Options{SocketDir: t.TempDir(), HMACKey: []byte(testKey)})
+	srv, err := NewServer(Options{HMACKey: []byte(testKey)})
 	require.NoError(t, err)
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)

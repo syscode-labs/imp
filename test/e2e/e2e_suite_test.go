@@ -141,6 +141,9 @@ var _ = BeforeSuite(func() {
 	} else {
 		impArgs = append(impArgs, "--set-string", "agent.nodeSelector.imp\\.dev/no-agent=true")
 	}
+	if os.Getenv("IMP_E2E_INSPECT_KIND_GUEST") == "true" {
+		impArgs = append(impArgs, "--set", "runtime.sandboxBrokerSecret=imp-sandbox-gateway-hmac")
+	}
 	impArgs = append(impArgs, "--wait", "--timeout", "10m")
 
 	impCmd := exec.Command("helm", impArgs...)

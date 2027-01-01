@@ -50,6 +50,7 @@ var metricsInterval = 30 * time.Second
 
 // fcProc holds the runtime state of a running Firecracker microVM process.
 type fcProc struct {
+	sandboxUID  types.UID
 	uid         types.UID
 	machine     *firecracker.Machine
 	rootfsPath  string
@@ -292,7 +293,7 @@ func (d *FirecrackerDriver) Start(ctx context.Context, vm *impdevv1alpha1.ImpVM)
 		return 0, fmt.Errorf("get pid: %w", err)
 	}
 
-	proc := &fcProc{uid: vm.UID, machine: m, rootfsPath: rootfsPath, pid: int64(pid), socket: sockPath, netInfo: netInfo}
+	proc := &fcProc{uid: vm.UID, sandboxUID: d.sandboxOwner(vm), machine: m, rootfsPath: rootfsPath, pid: int64(pid), socket: sockPath, netInfo: netInfo}
 
 	// Capture goroutine args before launch to avoid data race on vm.
 	var probeCtx context.Context
@@ -1091,12 +1092,38 @@ func (d *FirecrackerDriver) Reattach(_ context.Context, vm *impdevv1alpha1.ImpVM
 	// reserved until the agent restarts again and the VM is definitively
 	// dead (PID gone and socket absent).
 	d.procs[vmKey(vm)] = &fcProc{
-		uid:    vm.UID,
-		pid:    vm.Status.RuntimePID,
-		socket: sock,
+		sandboxUID: d.sandboxOwner(vm),
+		uid:        vm.UID,
+		pid:        vm.Status.RuntimePID,
+		socket:     sock,
 	}
 	d.mu.Unlock()
 	return nil
+}
+
+// A label alone cannot authorize access to a guest.
+func (d *FirecrackerDriver) sandboxOwner(vm *impdevv1alpha1.ImpVM) types.UID {
+	owner := metav1.GetControllerOf(vm)
+	if d.NodeName == "" || vm.Spec.NodeName != d.NodeName || owner == nil ||
+		owner.APIVersion != sandboxv1alpha1.GroupVersion.String() || owner.Kind != "ImpSandbox" || owner.Name != vm.Name {
+		return ""
+	}
+	return owner.UID
+}
+
+// SandboxGuest resolves only the live instance bound to the signed session.
+func (d *FirecrackerDriver) SandboxGuest(sandboxUID, namespace, name, vmUID string) (string, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	p := d.procs[namespace+"/"+name]
+	if p == nil || sandboxUID == "" || vmUID == "" || string(p.uid) != vmUID || string(p.sandboxUID) != sandboxUID || p.pid <= 0 || !d.IsAlive(p.pid) {
+		return "", false
+	}
+	if p.vsockPath == "" && p.machine == nil && p.socket != "" {
+		// Reattached VMMs retain the management path but no SDK machine.
+		return vsockPathFromSocket(p.socket), true
+	}
+	return p.vsockPath, p.vsockPath != ""
 }
 
 // GetVSockPath returns the VSOCK Unix socket proxy path for the given VM key

@@ -4,8 +4,8 @@ Status: internal preview. Not a supported external API yet.
 
 The Sandbox Gateway is the data-plane boundary for executing commands and
 managing files in an `ImpSandbox` guest. It is implemented as a node-local
-gRPC service that proxies requests to the guest agent over the host's VSOCK
-socket.
+gRPC service that relays authenticated requests to Imp’s node runtime.
+Only the runtime connects to the guest agent over VSOCK.
 
 This page records the current wire contract and its safety requirements.
 The [TypeScript preview](../../sdk/typescript/README.md) is a private,
@@ -41,19 +41,29 @@ surface today. Those are design proposals, not current behavior.
 ## Data Path
 
 ```
-client -> node-local gRPC gateway -> /run/imp/sockets/<namespace>-<vm>.vsock -> guest agent
+client -> TLS gateway -> local runtime broker -> VM-specific VSOCK -> guest agent
 ```
 
-The gateway and runtime must agree on the socket directory. The chart
-mounts `gateway.socketDir` read-only. Match it to the runtime setting
-`FC_SOCK_DIR` if you override the default. The gateway negotiates a
-Firecracker connection to guest port 10000 before starting gRPC.
+The gateway mounts only `/run/imp/sandbox-broker` from the host, read-only.
+Its non-root group (65532) can connect to `guest.sock` (root:65532, 0660).
+The broker exposes the eleven sandbox RPCs. The gateway has no mount for
+the general runtime API, Firecracker management sockets or raw VSOCK.
+Remove obsolete `gateway.socketDir` overrides. Never broaden access to the
+[original sockets](https://github.com/syscode-labs/imp/actions/runs/53068399543/job/164329909402).
 
-The gateway must also be able to connect as its non-root user. In the
-[hosted KVM check](https://github.com/syscode-labs/imp/actions/runs/52823146222/job/163513727910)
-the VM booted but Linux denied access to the root-owned VSOCK socket.
-Waiting longer for guest startup cannot resolve a socket access denial.
-Do not grant access to the entire directory. It includes management sockets.
+Guest operations require the runtime and sandbox releases in the same
+namespace. Set `runtime.sandboxBrokerSecret` on the base chart to the
+add-on's signing Secret name (normally `imp-sandbox-gateway-hmac`).
+The default is empty and leaves the broker off. Enabling it trusts the
+runtime on each selected node with the shared signing key. The runtime
+can start before the add-on creates the Secret. It reads the projected
+key on each authorization check and rejects missing or invalid keys.
+A healthy TLS listener alone does not establish guest readiness.
+
+The runtime looks up a live local VM by namespace and name, checks its
+sandbox owner UID and VM UID against the signed session and uses the
+driver's recorded transport to connect to guest port 10000. The caller
+cannot choose a socket or port.
 
 The chart targets nodes labeled `imp/enabled=true` by default. The
 [internal client](../../internal/sandboxclient/client.go) reads a Ready
@@ -99,9 +109,10 @@ also requires a rolling restart. Monitor both expiry dates.
 Each sandbox controller mints a session token into the Secret named by
 `ImpSandbox.status.sessionSecretRef`, in the sandbox's namespace. Kubernetes
 RBAC controls who may read that Secret. Treat the bearer as opaque.
-The controller signs sandbox UID, namespace, VM name, audience and expiry.
-The gateway checks the signature, scope and deadline at the start of every
-RPC. It verifies the bearer again before and after opening a guest session.
+The controller signs sandbox UID, namespace, VM name, VM UID, audience and
+expiry. Replacing a VM under the same name requires a new session. Both
+gateway and broker verify the original bearer. The broker rechecks identity
+and placement before and after opening the guest session.
 Expiration blocks a pending request. An operation already sent to the
 guest can finish.
 
@@ -117,10 +128,14 @@ Do not automatically replay a command or a write. Deleting the Secret or
 sandbox does not immediately revoke a copied credential. Rotating the
 shared signing key affects all sandboxes and their guest credentials.
 
-For upgrades, roll the controller and gateway together. Earlier releases
-use a non-expiring token format that the updated gateway rejects. Clients
-must reload the renewed Secret. Sessions may be unavailable while the
-components use different formats.
+Upgrade the runtime, controller and gateway together. The runtime uses
+`OnDelete` by default. Plan a controlled replacement of its pods after a
+chart change, including when disabling the broker. Older credentials
+lack the VM UID and are rejected. During signing key rotation wait for
+the projected Secret to update on each node, restart the controller and
+gateway to reload their keys and refresh guest credentials. Clients must
+reload the renewed Secret. Expect interruptions while keys or token formats
+differ. Changing a key cannot cancel an operation already dispatched.
 
 Every gateway request requires exactly one value for each gRPC metadata key:
 
@@ -307,21 +322,21 @@ The guest holds the file open but does not snapshot concurrent changes.
 | Concern | Current behavior |
 | --- | --- |
 | Unary file payload | Reads return up to 1 MiB and set `truncated` for larger files. Larger writes return `ResourceExhausted`. |
-| Guest setup | After checking identity and VM, each gateway waits up to 5 seconds for transport readiness and a guest session. An earlier caller deadline takes precedence. The connection wait also ends at bearer expiry. |
-| Waiting requests | Up to 32 concurrent requests and 8 MiB total encoded protobuf size per gateway during setup. An upload or terminal waiting for its first frame occupies one slot. Guest setup charges the encoded size of the first request. These limits exclude active operations and gRPC transport buffers. |
+| Guest setup | After checking identity and VM, each broker waits up to 5 seconds for transport readiness and a guest session. An earlier caller deadline takes precedence. The connection wait also ends at bearer expiry. |
+| Waiting requests | Up to 32 concurrent requests and 8 MiB total encoded protobuf size per broker during setup. An upload or terminal waiting for its first frame occupies one slot. Guest setup charges the encoded size of the first request. These limits exclude active operations and gRPC transport buffers. |
 | Exec timeout | `timeout_seconds` includes guest setup. The default and maximum are 60 seconds. Zero or out-of-range values use the maximum. An earlier caller deadline wins. |
 | Exec output | 1 MiB of UTF-8 text across stdout and stderr combined. The updated guest enforces the limit while running. The gateway can check an older guest's output only after execution. |
 | Background processes | Up to 32 active handles per guest. A command can run for up to 60 seconds including setup. Keep its owner stream open. |
 | Terminal | One stream per command. A deadline of at most 60 seconds is required. See [foreground terminal](#foreground-terminal) for input, resize and output limits. |
 | File transfer | 64 MiB per stream, 64 KiB per chunk. A caller deadline of at most 60 seconds is required. |
-| Paths | The guest agent enforces file-operation behavior. The gateway mounts the host socket directory read-only. |
+| Paths | The guest agent enforces file-operation behavior. The gateway can reach only the dedicated broker socket on the host. |
 
 ## Errors And Retries
 
-The gateway retries a VSOCK handshake while a guest boots. If the bearer
-expires before HTTP/2 is ready, the gateway frees the waiting capacity
+The broker retries a VSOCK handshake while a guest boots. If the bearer
+expires before HTTP/2 is ready, the broker frees the waiting capacity
 and returns `Unauthenticated`. If the guest returns a session ID after
-expiry, the gateway attempts to close it and skips the operation.
+expiry, the broker attempts to close it and skips the operation.
 An updated guest agent also retires sessions when it detects that their
 gateway connection closed, even if the gateway never received the session
 ID. Reconnecting requires a fresh session. A stalled connection can remain
@@ -336,7 +351,7 @@ Check whether a write or command ran before deciding to retry.
 | `PermissionDenied` | The VM is outside the authenticated sandbox or the guest denied the path. | Check the target and path before retrying. |
 | `InvalidArgument` | Missing VM identity, command, or other malformed request data. | Correct the request. |
 | `Unavailable` | The socket is missing or guest transport is unavailable. | Re-resolve placement. Retry only safe operations with bounded backoff. |
-| `FailedPrecondition` | The gateway lacks socket access, the guest rejected setup or a file operation is incompatible with the target. | Check access, setup and the target file type. |
+| `FailedPrecondition` | The broker lacks guest socket access, the guest rejected setup or a file operation is incompatible with the target. | Check access, setup and the target file type. |
 | `ResourceExhausted` | The guest filesystem, gateway queue or guest process limit is full, a unary write exceeds 1 MiB, a stream exceeds 64 MiB or command output exceeds 1 MiB. | Back off on overload. Reduce file size or command output. Check command effects before retrying. |
 | `NotFound` | No active process matches the handle or a file path is missing. | Check the original stream or verify the path. |
 | `AlreadyExists` | The upload destination exists. | Check its contents before choosing another path. |

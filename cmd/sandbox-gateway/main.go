@@ -14,11 +14,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Command sandbox-gateway is the node-local data-plane gateway for Imp
-// sandboxes. It terminates per-sandbox-token gRPC from SDKs and proxies to
-// the guest SandboxControl service over the VM's VSOCK unix socket. It
-// needs no Kubernetes API access: HMAC key comes from a file (chart-managed
-// Secret) and guest sockets from a read-only hostPath.
+// Command sandbox-gateway terminates TLS and relays authenticated sandbox
+// operations to the node runtime over a dedicated local socket.
 package main
 
 import (
@@ -32,13 +29,11 @@ import (
 
 func main() {
 	var (
-		socketDir   string
 		addr        string
 		hmacKeyFile string
 		tlsCertFile string
 		tlsKeyFile  string
 	)
-	flag.StringVar(&socketDir, "socket-dir", sandboxgateway.SocketDirDefault, "Directory containing per-VM .vsock unix sockets.")
 	flag.StringVar(&addr, "addr", ":9600", "gRPC listen address.")
 	flag.StringVar(&hmacKeyFile, "hmac-key-file", "/etc/imp-sandbox-gateway/hmac-key", "File containing the cluster HMAC key for sandbox session tokens.")
 	flag.StringVar(&tlsCertFile, "tls-cert-file", "", "TLS certificate file for gRPC. When set, --tls-key-file must also be set; otherwise the gateway serves plaintext.")
@@ -54,7 +49,6 @@ func main() {
 	}
 
 	srv, err := sandboxgateway.NewServer(sandboxgateway.Options{
-		SocketDir:   socketDir,
 		HMACKey:     key,
 		TLSCertFile: tlsCertFile,
 		TLSKeyFile:  tlsKeyFile,

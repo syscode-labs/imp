@@ -12,7 +12,7 @@ import (
 
 // Token supplies a fresh test bearer for the gateway RPC fixtures.
 func Token(key []byte, uid, namespace, vm string) string {
-	token, err := IssueSession(key, uid, namespace, vm, time.Now().Add(15*time.Minute))
+	token, err := IssueSession(key, uid, namespace, vm, "test-vm", time.Now().Add(15*time.Minute))
 	if err != nil {
 		panic(err)
 	}
@@ -34,6 +34,8 @@ func TestVerifyRequiresScopedExpiringHS256(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, valid, Verify(key, "uid", "ns", "vm", signed))
 	}
+	check(claims, jwt.SigningMethodHS256, false) // old session without VM UID
+	claims.VMUID = "test-vm"
 	check(claims, jwt.SigningMethodHS256, true)
 	check(claims, jwt.SigningMethodHS512, false)
 	other := claims

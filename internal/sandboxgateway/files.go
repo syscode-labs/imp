@@ -24,7 +24,7 @@ func (s *Server) requireVM(ctx context.Context, vm *gwpb.VMRef) (string, error) 
 	if vm.GetNamespace() != p.namespace || vm.GetVmName() != p.vmName {
 		return "", status.Error(codes.PermissionDenied, "VMRef is not owned by authenticated sandbox")
 	}
-	return VSOCKPath(s.opts.SocketDir, vm.GetNamespace(), vm.GetVmName()), nil
+	return p.socket, nil
 }
 
 // withSession runs fn with a freshly opened guest session for socket.
