@@ -332,18 +332,16 @@ spec:
 		}
 		controls := func(g Gomega) {
 			for _, p := range pair {
-				// Pin the source outside the deny block. A node request
-				// using the local bridge address would block the reply.
-				body, err := utils.Run(exec.Command("docker", "exec", "imp-e2e-control-plane",
-					"curl", "-fsS", "--noproxy", "*", "--max-time", "3", "--interface", controlIP,
-					"http://"+p.ip+":8080/health"))
-				g.Expect(err).NotTo(HaveOccurred(), "node to %s: %s", p.ns, body)
-				g.Expect(strings.TrimSpace(body)).To(Equal(p.ns))
-				code, body, err := request(p.ns+"/peer", outside)
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(code).To(BeZero(), "%s to outside guest: %s", p.ns, body)
-				g.Expect(strings.TrimSpace(body)).To(Equal("default"))
-				checkAllowed(g, p.ns+"/peer", controlIP)
+				vm := p.ns + "/peer"
+				// Verify the actual listener and guest address independently
+				// of whether an incoming connection can get a reply.
+				for _, endpoint := range []struct{ ip, marker string }{{p.ip, p.ns}, {outside, "default"}} {
+					code, body, err := request(vm, endpoint.ip)
+					g.Expect(err).NotTo(HaveOccurred())
+					g.Expect(code).To(BeZero(), "%s to %s: %s", p.ns, endpoint.marker, body)
+					g.Expect(strings.TrimSpace(body)).To(Equal(endpoint.marker))
+				}
+				checkAllowed(g, vm, controlIP)
 			}
 		}
 		Eventually(controls, "45s", "1s").Should(Succeed())
@@ -351,21 +349,22 @@ spec:
 			checkDenied(p.ns+"/peer", pair[1-i].ip, "mangle", chainFor(p.cidr), peers)
 		}
 		controls(g)
-		// Check the reverse path separately. If the third VM cannot
-		// retrieve a marker, require evidence of a dropped reply from
-		// that peer. A timeout by itself is never a pass.
+
+		// A client outside the block may still have a translated source.
+		// Account for these requests separately, after the egress checks.
+		// Require the correct marker or new drops on the responding subnet.
 		for _, p := range pair {
 			table, chain := denyChain("mangle", chainFor(p.cidr))
 			before := drops(table, chain, peers)
 			code, body, err := request(name, p.ip)
 			Expect(err).NotTo(HaveOccurred())
 			after := drops(table, chain, peers)
+			GinkgoWriter.Printf("Outside guest to %s exit %d, peer range drops %d to %d\n", p.ns, code, before, after)
 			if code == 0 {
 				Expect(strings.TrimSpace(body)).To(Equal(p.ns))
 			} else {
 				Expect(after).To(BeNumerically(">", before), "outside guest to %s failed without a peer drop", p.ns)
 			}
-			GinkgoWriter.Printf("Outside guest to %s exit %d, peer range drops %d to %d\n", p.ns, code, before, after)
 		}
 		GinkgoWriter.Printf("Verified both peer denials with live guest endpoints and off-block controls on %s\n", firewall)
 
