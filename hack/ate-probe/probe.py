@@ -129,6 +129,56 @@ def workers():
         log("worker", w["workerPod"], s["state"], s.get("allocated", {}))
 
 
+def mixed_release():
+    # Each operation is new. Never resend a POST, even on a 503. Read API state
+    # before any audit GET so an audit cannot wake the just-rejected actor.
+    blocker = "shed"
+    results = []
+    for n in range(4):
+        wanted, excess = "waiting-"+str(n), "excess-"+str(n)
+        create(wanted, "a")
+        create(excess, "a")
+        placed(blocker, A)
+        op = secrets.token_hex(8)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            pending = held(pool, wanted, op)
+            msg, latency = request(excess, secrets.token_hex(8), 503)
+            assert "router at capacity" in msg and not pending.done()
+            deadline = time.monotonic()+5.4
+            log("mixed release start", n, blocker)
+            ate("suspend", "actor", blocker)
+            log("mixed release returned", n, parking())
+            actor(blocker, "SUSPENDED")
+            first, wait = pending.result()
+        time.sleep(max(0, deadline-time.monotonic()))
+        workers()
+        live = []
+        for who in (wanted, excess):
+            obj = json.loads(ate("get", "actor", who, "-o", "json"))
+            assert obj["metadata"]["uid"] == ids[who]
+            state = obj["status"]["state"].split("_")[-1]
+            log("before audit", who, state)
+            if state == "RUNNING":
+                live.append(who)
+            else:
+                assert state == "SUSPENDED"
+        assert len(live) == 1
+        blocker, = live
+        placed(blocker, A)
+        value = request(blocker)[0]
+        if blocker == excess:
+            assert isinstance(first, str) and "no worker has room" in first
+            assert value["counter"] == 0 and value["disk"] == ""
+            results.append("rejected actor occupied slot")
+        else:
+            assert first == value
+            audit(value, [op])
+            results.append("parked request served")
+        log("mixed result", n, results[-1], wait, latency)
+    log("mixed summary", results)
+    return results
+
+
 def main():
     nodes = [json.loads(run("kubectl", "get", "node", x, "-ojson")) for x in (A, B)]
     assert nodes[0]["metadata"]["uid"] != nodes[1]["metadata"]["uid"]
@@ -234,7 +284,10 @@ def main():
     untouched = request("shed")[0]
     assert untouched["counter"] == 0 and untouched["disk"] == ""
     log("PASS rejected requests absent from recovered ledgers")
+    trials = mixed_release()
+    assert request("subject")[0] == result
     assert not failed, "held request failed"
+    assert all(t == "parked request served" for t in trials), "shed request consumed capacity"
 
 
 if __name__ == "__main__":
