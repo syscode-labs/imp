@@ -17,7 +17,7 @@ func TestSandboxGuestRuntimeBinding(t *testing.T) {
 	owner := metav1.NewControllerRef(&sandbox.ImpSandbox{ObjectMeta: metav1.ObjectMeta{Name: "box", Namespace: "team", UID: "box-id"}}, sandbox.GroupVersion.WithKind("ImpSandbox"))
 	vm.OwnerReferences = []metav1.OwnerReference{*owner}
 	d := &FirecrackerDriver{NodeName: "host", procs: map[string]*fcProc{}}
-	proc := &fcProc{uid: vm.UID, pid: int64(os.Getpid()), vsockPath: "guest.vsock", sandboxUID: d.sandboxOwner(vm)}
+	proc := &fcProc{uid: vm.UID, pid: int64(os.Getpid()), vsockPath: "guest.vsock", sandboxUID: sandboxOwner(vm, d.NodeName)}
 	d.procs[vmKey(vm)] = proc
 	path, ok := d.SandboxGuest("box-id", "team", "box", "vm")
 	require.True(t, ok)
@@ -30,9 +30,9 @@ func TestSandboxGuestRuntimeBinding(t *testing.T) {
 	_, ok = d.SandboxGuest("box-id", "team", "box", "vm")
 	require.False(t, ok)
 	vm.Spec.NodeName = "elsewhere"
-	require.Empty(t, d.sandboxOwner(vm))
+	require.Empty(t, sandboxOwner(vm, d.NodeName))
 	vm.Spec.NodeName = "host"
 	vm.OwnerReferences = nil
 	vm.Labels = map[string]string{sandbox.SandboxOwnerLabel: "box"}
-	require.Empty(t, d.sandboxOwner(vm))
+	require.Empty(t, sandboxOwner(vm, d.NodeName))
 }

@@ -293,7 +293,7 @@ func (d *FirecrackerDriver) Start(ctx context.Context, vm *impdevv1alpha1.ImpVM)
 		return 0, fmt.Errorf("get pid: %w", err)
 	}
 
-	proc := &fcProc{uid: vm.UID, sandboxUID: d.sandboxOwner(vm), machine: m, rootfsPath: rootfsPath, pid: int64(pid), socket: sockPath, netInfo: netInfo}
+	proc := &fcProc{uid: vm.UID, sandboxUID: sandboxOwner(vm, d.NodeName), machine: m, rootfsPath: rootfsPath, pid: int64(pid), socket: sockPath, netInfo: netInfo}
 
 	// Capture goroutine args before launch to avoid data race on vm.
 	var probeCtx context.Context
@@ -1092,7 +1092,7 @@ func (d *FirecrackerDriver) Reattach(_ context.Context, vm *impdevv1alpha1.ImpVM
 	// reserved until the agent restarts again and the VM is definitively
 	// dead (PID gone and socket absent).
 	d.procs[vmKey(vm)] = &fcProc{
-		sandboxUID: d.sandboxOwner(vm),
+		sandboxUID: sandboxOwner(vm, d.NodeName),
 		uid:        vm.UID,
 		pid:        vm.Status.RuntimePID,
 		socket:     sock,
@@ -1102,9 +1102,9 @@ func (d *FirecrackerDriver) Reattach(_ context.Context, vm *impdevv1alpha1.ImpVM
 }
 
 // A label alone cannot authorize access to a guest.
-func (d *FirecrackerDriver) sandboxOwner(vm *impdevv1alpha1.ImpVM) types.UID {
+func sandboxOwner(vm *impdevv1alpha1.ImpVM, node string) types.UID {
 	owner := metav1.GetControllerOf(vm)
-	if d.NodeName == "" || vm.Spec.NodeName != d.NodeName || owner == nil ||
+	if node == "" || vm.Spec.NodeName != node || owner == nil ||
 		owner.APIVersion != sandboxv1alpha1.GroupVersion.String() || owner.Kind != "ImpSandbox" || owner.Name != vm.Name {
 		return ""
 	}

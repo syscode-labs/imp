@@ -610,7 +610,7 @@ func verifyRuntimeLoss(ctx context.Context, k8s client.Client, sb *sandbox.ImpSa
 	fmt.Println("Verified runtime loss during 32 pending terminal setups and fresh guest access after restart")
 
 	// Discovery reads Kubernetes status. Check the actual guest separately
-	// before the test sends any event that could refresh that status.
+	// while the agent may already be reporting the lost process.
 	previous, ref, err := sandboxclient.New(probe, k8s, key, opts)
 	discovered := err == nil
 	if discovered {
@@ -631,24 +631,21 @@ func verifyRuntimeLoss(ctx context.Context, k8s client.Client, sb *sandbox.ImpSa
 	Expect(err).NotTo(HaveOccurred())
 	Expect(info.GetIsDir()).To(BeTrue())
 	Expect(probe.Err()).NotTo(HaveOccurred())
-	fmt.Printf("Verified original guest unavailable before watch probe and fresh guest directory, discovered=%t\n", discovered)
+	fmt.Printf("Verified original guest unavailable and fresh guest directory, discovered=%t\n", discovered)
 
-	By("checking failure reporting for the same previously running peer")
-	var marked bool
+	By("waiting for the agent to report the same peer lost without a VM update from the test")
 	Eventually(ctx, func(g Gomega) {
-		marked = checkLostPeer(g, ctx, k8s, sb, &original)
+		checkLostPeer(g, ctx, k8s, sb, &original)
 	}, time.Minute, time.Second).Should(Succeed())
 	denied, _, err := sandboxclient.New(ctx, k8s, key, opts)
 	if denied != nil {
 		_ = denied.Close()
 	}
 	Expect(err).To(MatchError("sandbox has no ready VM and session"))
-	fmt.Printf("Verified original running peer Failed, sandbox VMFailed and discovery refusal, watch probe applied=%t\n", marked)
+	fmt.Println("Verified original running peer Failed, sandbox VMFailed and discovery refusal without a test annotation")
 }
 
-// Check the original VM only after the replacement runtime served a new guest.
-// A metadata event can trigger reconciliation. This does not time automatic detection.
-func checkLostPeer(g Gomega, ctx context.Context, k8s client.Client, sb *sandbox.ImpSandbox, original *imp.ImpVM) bool {
+func checkLostPeer(g Gomega, ctx context.Context, k8s client.Reader, sb *sandbox.ImpSandbox, original *imp.ImpVM) {
 	key := client.ObjectKeyFromObject(sb)
 	var vm imp.ImpVM
 	g.Expect(k8s.Get(ctx, key, &vm)).To(Succeed())
@@ -660,15 +657,6 @@ func checkLostPeer(g Gomega, ctx context.Context, k8s client.Client, sb *sandbox
 	g.Expect(vm.Spec.Lifecycle).To(Equal(imp.VMLifecyclePersistent))
 	g.Expect(vm.Spec.RestartPolicy).To(BeNil())
 
-	const probe = "e2e.imp.dev/runtime-loss-probe"
-	g.Expect(original.Annotations).NotTo(HaveKey(probe))
-	marked := vm.Annotations[probe] == string(original.UID)
-	if vm.Status.Phase == imp.VMPhaseRunning && !marked {
-		g.Expect(vm.Annotations).NotTo(HaveKey(probe))
-		base := vm.DeepCopy()
-		metav1.SetMetaDataAnnotation(&vm.ObjectMeta, probe, string(original.UID))
-		g.Expect(k8s.Patch(ctx, &vm, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))).To(Succeed())
-	}
 	g.Expect(vm.Status.Phase).To(Equal(imp.VMPhaseFailed))
 	var current sandbox.ImpSandbox
 	g.Expect(k8s.Get(ctx, key, &current)).To(Succeed())
@@ -679,7 +667,6 @@ func checkLostPeer(g Gomega, ctx context.Context, k8s client.Client, sb *sandbox
 	g.Expect(ready).NotTo(BeNil())
 	g.Expect(ready.Status).To(Equal(metav1.ConditionFalse))
 	g.Expect(ready.Reason).To(Equal("VMFailed"))
-	return marked
 }
 
 // Check the admitted pod and its live filesystem after the guest echo succeeds.

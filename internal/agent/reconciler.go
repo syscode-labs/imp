@@ -55,7 +55,7 @@ type ImpVMReconciler struct {
 	// transitioned to Failed. Defaults to 5 minutes when zero.
 	StartTimeout time.Duration
 	// RetryInterval is how long the agent waits before retrying high-churn
-	// reconcile paths (Starting and Terminating stop errors). Defaults to 5s.
+	// reconcile paths and checking running sandboxes. Defaults to 5s.
 	RetryInterval time.Duration
 	// Recorder emits lifecycle events for VM completion/failure.
 	Recorder record.EventRecorder
@@ -433,7 +433,7 @@ func (r *ImpVMReconciler) handleRunning(ctx context.Context, vm *impdevv1alpha1.
 	}
 
 	if state.Running {
-		return r.runningResult(vm), nil // watch-driven steady state (ScaleToZero: polled)
+		return r.runningResult(vm), nil
 	}
 
 	// Inspect returned Running=false. Before declaring the VM dead, check whether
@@ -491,7 +491,7 @@ func (r *ImpVMReconciler) handleRunning(ctx context.Context, vm *impdevv1alpha1.
 			}
 			rSpan.End()
 			log.Info("VM reattached after agent restart", "pid", pid)
-			return ctrl.Result{}, nil
+			return r.runningResult(vm), nil
 		}
 	}
 
@@ -503,12 +503,15 @@ func (r *ImpVMReconciler) handleRunning(ctx context.Context, vm *impdevv1alpha1.
 	return r.finishFailed(ctx, vm)
 }
 
-// runningResult is the steady-state reconcile result for a Running VM: empty
-// (watch-driven) normally, or a poll interval for ScaleToZero VMs whose idle
-// detector needs periodic wake-ups.
+// Runtime replacement does not change the VM object. Recheck persistent
+// sandbox guests so a lost process cannot leave discovery waiting for a watch event.
 func (r *ImpVMReconciler) runningResult(vm *impdevv1alpha1.ImpVM) ctrl.Result {
 	if r.SZ != nil && vm.Spec.DesiredState == impdevv1alpha1.VMDesiredStateScaleToZero {
 		return ctrl.Result{RequeueAfter: r.SZ.interval}
+	}
+	if vm.Spec.Lifecycle == impdevv1alpha1.VMLifecyclePersistent && vm.DeletionTimestamp == nil &&
+		vm.Spec.RunnerConfigSecret == "" && sandboxOwner(vm, r.NodeName) != "" {
+		return ctrl.Result{RequeueAfter: r.retryInterval()}
 	}
 	return ctrl.Result{}
 }
@@ -859,7 +862,7 @@ func (r *ImpVMReconciler) finishFailed(ctx context.Context, vm *impdevv1alpha1.I
 	base := vm.DeepCopy()
 	vm.Status.Phase = impdevv1alpha1.VMPhaseFailed
 	vm.Status.StartedAt = nil // clear so a future restart doesn't immediately re-timeout
-	if err := r.Status().Patch(ctx, vm, client.MergeFrom(base)); err != nil {
+	if err := r.Status().Patch(ctx, vm, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
 		return ctrl.Result{}, err
 	}
 	if r.Recorder != nil {
