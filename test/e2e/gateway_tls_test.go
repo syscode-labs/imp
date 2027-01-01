@@ -341,15 +341,12 @@ var _ = Describe("Sandbox gateway on Firecracker", Label("gateway-guest"), func(
 		}
 		fmt.Println("Verified independent broker key rejection and recovery with gateway authentication intact")
 
-		By("interrupting active streams across same-node suspend and restore")
-		verifyGuestSuspend(ctx, k8s, sb, opts)
-
 		By("checking every operation between same-name guests in different namespaces")
-		verifyGuestIsolation(ctx, k8s, sb, opts)
+		peer, path := verifyGuestIsolation(ctx, k8s, sb, opts)
 		fmt.Println("Verified both live guests, 22 cross-namespace denials and unchanged files")
 
-		By("replacing the isolated runtime while terminal setup is pending")
-		verifyRuntimeLoss(ctx, k8s, sb, opts)
+		By("suspending the original guest across replacement of the isolated runtime")
+		verifyGuestSuspend(ctx, k8s, sb, peer, path, opts)
 	}, SpecTimeout(23*time.Minute))
 })
 
@@ -396,7 +393,7 @@ func blockedTerminal(ctx context.Context, c gwpb.SandboxGatewayClient, vm *gwpb.
 	return ts
 }
 
-func verifyGuestSuspend(ctx context.Context, k8s client.Client, sb *sandbox.ImpSandbox, opts sandboxclient.Options) {
+func verifyGuestSuspend(ctx context.Context, k8s client.Client, sb, peer *sandbox.ImpSandbox, path string, opts sandboxclient.Options) {
 	key := client.ObjectKeyFromObject(sb)
 	var original imp.ImpVM
 	Expect(k8s.Get(ctx, key, &original)).To(Succeed())
@@ -404,6 +401,7 @@ func verifyGuestSuspend(ctx context.Context, k8s client.Client, sb *sandbox.ImpS
 	Expect(original.Status.Phase).To(Equal(imp.VMPhaseRunning))
 	Expect(original.Spec.NodeName).To(Equal("imp-e2e-control-plane"))
 
+	var suspended imp.ImpVM
 	// Retry only the conditional state patch and observation. Never replay an active command.
 	request := func(budget context.Context, state imp.VMDesiredState, phase imp.VMPhase) {
 		patched := false
@@ -413,7 +411,12 @@ func verifyGuestSuspend(ctx context.Context, k8s client.Client, sb *sandbox.ImpS
 			g.Expect(current.UID).To(Equal(original.UID))
 			g.Expect(metav1.IsControlledBy(&current, sb)).To(BeTrue())
 			g.Expect(current.Spec.NodeName).To(Equal(original.Spec.NodeName))
+			g.Expect(current.DeletionTimestamp).To(BeNil())
 			if !patched {
+				if state == imp.VMDesiredStateRunning {
+					// Bind the optimistic resume patch to the same snapshot on every retry.
+					verifySuspendedAcrossRestart(&suspended, &current)
+				}
 				base := current.DeepCopy()
 				current.Spec.DesiredState = state
 				g.Expect(k8s.Patch(budget, &current, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))).To(Succeed())
@@ -424,6 +427,12 @@ func verifyGuestSuspend(ctx context.Context, k8s client.Client, sb *sandbox.ImpS
 			if phase == imp.VMPhaseSuspended {
 				g.Expect(current.Status.RuntimePID).To(BeZero())
 				g.Expect(current.Status.SuspendSnapshotPath).NotTo(BeEmpty())
+				g.Expect(current.Status.SuspendedAt).NotTo(BeNil())
+				suspended = current
+			} else {
+				g.Expect(current.Status.RuntimePID).To(BeNumerically(">", 0))
+				g.Expect(current.Status.SuspendSnapshotPath).To(BeEmpty())
+				g.Expect(current.Status.SuspendedAt).To(BeNil())
 			}
 		}, time.Minute, time.Second).Should(Succeed())
 	}
@@ -445,13 +454,34 @@ func verifyGuestSuspend(ctx context.Context, k8s client.Client, sb *sandbox.ImpS
 	Expect(status.Code(err)).To(Equal(codes.Unavailable))
 	Expect(active.Err()).NotTo(HaveOccurred())
 	cancel()
+
+	By("interrupting pending peer terminals and verifying a fresh guest on the replacement runtime")
+	verifyRuntimeLoss(ctx, k8s, peer, opts)
+
+	By("resuming the original suspended VM from the same snapshot")
 	request(ctx, imp.VMDesiredStateRunning, imp.VMPhaseRunning)
 	waitForGuestEcho(ctx, k8s, sb, opts)
 	after, restored, err := sandboxclient.New(ctx, k8s, key, opts)
 	Expect(err).NotTo(HaveOccurred())
 	defer func() { _ = after.Close() }()
-	Expect(guestBootID(ctx, gwpb.NewSandboxGatewayClient(after), restored)).To(Equal(boot))
+	clientAfter := gwpb.NewSandboxGatewayClient(after)
+	Expect(guestBootID(ctx, clientAfter, restored)).To(Equal(boot))
+	read, err := clientAfter.ReadFile(ctx, &gwpb.ReadFileRequest{Vm: restored, Path: path})
+	Expect(err).NotTo(HaveOccurred())
+	Expect(read.GetContent()).To(Equal([]byte(sb.UID)))
+	fmt.Println("Verified the suspended guest kept its boot ID and owner file across runtime replacement")
 	fmt.Println("Verified active command and terminal interruption, suspended denial and same-boot gateway recovery")
+}
+
+// A reused snapshot path alone cannot identify a suspend cycle.
+func verifySuspendedAcrossRestart(before, after *imp.ImpVM) {
+	Expect(after.Generation).To(Equal(before.Generation))
+	Expect(after.Spec.DesiredState).To(Equal(imp.VMDesiredStateSuspended))
+	Expect(after.Status.Phase).To(Equal(imp.VMPhaseSuspended))
+	Expect(after.Status.RuntimePID).To(BeZero())
+	Expect(after.Status.SuspendSnapshotPath).To(Equal(before.Status.SuspendSnapshotPath))
+	Expect(after.Status.SuspendedAt).NotTo(BeNil())
+	Expect(after.Status.SuspendedAt).To(Equal(before.Status.SuspendedAt))
 }
 
 // The one-byte marker confirms dispatch. No writer ever releases the FIFO.
@@ -807,7 +837,7 @@ func waitForGuestEcho(ctx context.Context, k8s client.Client, sb *sandbox.ImpSan
 	}, 4*time.Minute, 3*time.Second).Should(Succeed())
 }
 
-func verifyGuestIsolation(ctx context.Context, k8s client.Client, first *sandbox.ImpSandbox, opts sandboxclient.Options) {
+func verifyGuestIsolation(ctx context.Context, k8s client.Client, first *sandbox.ImpSandbox, opts sandboxclient.Options) (*sandbox.ImpSandbox, string) {
 	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "imp-peer-"}}
 	Expect(k8s.Create(ctx, ns)).To(Succeed())
 	DeferCleanup(func(ctx SpecContext) {
@@ -865,6 +895,7 @@ func verifyGuestIsolation(ctx context.Context, k8s client.Client, first *sandbox
 		})
 	}
 	checkFiles()
+	return second, path
 }
 
 func verifyForeignCalls(ctx context.Context, c gwpb.SandboxGatewayClient, vm *gwpb.VMRef, path, handle string) {
