@@ -13,7 +13,20 @@ for vm in proc/[0-9]*; do
     [ "$(cat "$vm/comm" 2>/dev/null)" = firecracker ] || continue
     tr '\000' '\n' < "$vm/cmdline" | grep -Fxq "$base.sock" || continue
     parent=proc/$(awk '/^PPid:/ {print $2}' "$vm/status")
-    awk '/^(Uid|Gid|Seccomp|Seccomp_filters|NoNewPrivs|CapEff):/ {print}' "$vm/status"
+    awk '/^(Uid|Gid|Threads|Seccomp|Seccomp_filters|NoNewPrivs|CapEff):/ {print}' "$vm/status"
+    # The leader is covered above. Worker names are hints, never log them.
+    for task in "$vm"/task/[0-9]*; do
+        [ "${task##*/}" != "${vm##*/}" ] || continue
+        awk '
+            BEGIN { role="other"; mode=filters=nnp="unknown" }
+            $1=="Name:" && NF==2 && $2=="fc_api" { role="api" }
+            $1=="Name:" && NF==3 && $2=="fc_vcpu" && $3~/^[0-9]+$/ { role="vcpu" }
+            NF==2 && $1=="Seccomp:" && $2~/^[0-2]$/ { mode=$2 }
+            NF==2 && $1=="Seccomp_filters:" && $2~/^[0-9]+$/ { filters=$2 }
+            NF==2 && $1=="NoNewPrivs:" && $2~/^[01]$/ { nnp=$2 }
+            END { print "VMM worker", role, "Seccomp=" mode, "Seccomp_filters=" filters, "NoNewPrivs=" nnp }
+        ' 2>/dev/null < "$task/status" || echo "VMM worker unavailable"
+    done
     echo "Namespaces relative to the VMM parent"
     for ns in mnt pid user net ipc uts cgroup; do
         child_ns=$(readlink "$vm/ns/$ns") || { echo "$ns=unknown"; continue; }
