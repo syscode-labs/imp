@@ -1,15 +1,33 @@
 # Imp TypeScript client preview
 
-This private source module covers the eleven [gateway RPCs](../../docs/sandbox/gateway-api.md).
-It has no published package or supported cluster quickstart. The installed
-gateway still requires verified guest socket access.
+This private preview covers all eleven [gateway RPCs](../../docs/sandbox/gateway-api.md).
+The package and its bundled schema can change without compatibility
+guarantees. No version is published. The client still needs validation
+against an installed guest before a supported cluster quickstart.
 
 ## Run the tests
 
 Use Node.js 24 or newer, npm and OpenSSL with `req -addext` support. From
 this directory run `npm ci --ignore-scripts` and `npm test`. Tests generate
 types from the repository schema, check TypeScript, and use in-memory
-Kubernetes objects and a local TLS server. No kubeconfig is needed.
+Kubernetes objects and a local TLS server. The final check packs the client and loads the
+archive in a separate consumer. No kubeconfig is needed.
+
+## Try the package locally
+
+Run `npm pack` from this directory after installing dependencies. It builds
+ES modules and declarations and includes the gateway schema from the same
+checkout. Use a POSIX shell with `tar` and `cmp` for the package test.
+
+In a separate Node.js project, install the resulting local archive.
+
+```sh
+npm install --ignore-scripts /path/to/syscode-labs-imp-sandbox-0.0.0.tgz
+node --input-type=module -e "import { exec } from '@syscode-labs/imp-sandbox'; console.log(typeof exec)"
+```
+
+The example prints `function` without contacting a cluster. When importing
+the source directly, run `npm run types` first and repeat after schema changes.
 
 ## Client boundary
 

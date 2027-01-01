@@ -3,13 +3,26 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
+  "exports": {
+    "types": "./dist/gateway.d.ts",
+    "import": "./dist/gateway.js"
+  },
+  "files": [
+    "dist/gateway.js",
+    "dist/placement.js",
+    "dist/gateway.d.ts",
+    "dist/placement.d.ts",
+    "dist/.generated/**/*.d.ts",
+    "dist/.generated/gateway.proto"
+  ],
   "engines": {
     "node": ">=24"
   },
   "scripts": {
-    "types": "proto-loader-gen-types --longs=String --defaults --oneofs --grpcLib=@grpc/grpc-js --outDir=.generated ../../internal/proto/sandboxgateway/gateway.proto",
+    "types": "proto-loader-gen-types --importFileExtension=.js --longs=String --defaults --oneofs --grpcLib=@grpc/grpc-js --outDir=.generated ../../internal/proto/sandboxgateway/gateway.proto && cp ../../internal/proto/sandboxgateway/gateway.proto .generated/",
     "check": "npm run types && tsc --noEmit --strict --allowImportingTsExtensions --module preserve --target es2024 --moduleResolution bundler *.ts",
-    "test": "npm run check && node --test *.test.ts"
+    "test": "npm run check && node --test *.test.ts && sh check-package.sh",
+    "prepack": "npm run types && tsc --strict --module nodenext --target es2024 --declaration --rewriteRelativeImportExtensions --outDir dist gateway.ts && cp .generated/gateway.proto dist/.generated/"
   },
   "dependencies": {
     "@grpc/grpc-js": "1.14.7",

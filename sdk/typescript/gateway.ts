@@ -3,14 +3,14 @@ import { createSecureContext } from 'node:tls'
 import { fileURLToPath } from 'node:url'
 import * as grpc from '@grpc/grpc-js'
 import { loadSync } from '@grpc/proto-loader'
-import type { ReadFileResponse__Output as FileData } from './.generated/sandboxgateway/ReadFileResponse'
-import type { WriteFileResponse__Output as Receipt } from './.generated/sandboxgateway/WriteFileResponse'
-import type { ListDirResponse__Output as Directory } from './.generated/sandboxgateway/ListDirResponse'
-import type { StatResponse__Output as FileStat } from './.generated/sandboxgateway/StatResponse'
-import type { ProtoGrpcType } from './.generated/gateway'
+import type { ReadFileResponse__Output as FileData } from './.generated/sandboxgateway/ReadFileResponse.js'
+import type { WriteFileResponse__Output as Receipt } from './.generated/sandboxgateway/WriteFileResponse.js'
+import type { ListDirResponse__Output as Directory } from './.generated/sandboxgateway/ListDirResponse.js'
+import type { StatResponse__Output as FileStat } from './.generated/sandboxgateway/StatResponse.js'
+import type { ProtoGrpcType } from './.generated/gateway.js'
 import { resolvePlacement, type Get, type Sandbox } from './placement.ts'
 
-const schema = fileURLToPath(new URL('../../internal/proto/sandboxgateway/gateway.proto', import.meta.url))
+const schema = fileURLToPath(new URL('./.generated/gateway.proto', import.meta.url))
 const definition = loadSync(schema, { defaults: true, oneofs: true, longs: String })
 const api = grpc.loadPackageDefinition(definition) as unknown as ProtoGrpcType
 export const Gateway = api.sandboxgateway.SandboxGateway

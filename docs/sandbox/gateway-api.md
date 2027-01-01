@@ -8,9 +8,9 @@ gRPC service that proxies requests to the guest agent over the host's VSOCK
 socket.
 
 This page records the current wire contract and its safety requirements.
-The [TypeScript preview](../../sdk/typescript/README.md) is a private,
-source-only module. The installed guest path still needs verification
-before a supported SDK quickstart can be published.
+The [TypeScript preview](../../sdk/typescript/README.md) can be packed locally.
+It stays private until the client has been tested with an installed guest
+and the SDK release contract is ready.
 
 ## Release Status
 
