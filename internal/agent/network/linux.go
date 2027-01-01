@@ -263,24 +263,24 @@ func (m *LinuxNetManager) EnsureEgressDeny(_ context.Context, subnet string, den
 	if len(denyCIDRs) == 0 {
 		return m.RemoveEgressDeny(context.Background(), subnet)
 	}
-	return m.stageEgressDeny(subnet, denyCIDRs, true)
+	return m.stageEgressDeny(context.Background(), subnet, denyCIDRs, true)
 }
 
 // AddEgressDeny tightens a running sandbox's policy. A stale or empty
 // observation must never undo a drop that a newer observation installed.
-func (m *LinuxNetManager) AddEgressDeny(_ context.Context, subnet string, denyCIDRs []string) error {
+func (m *LinuxNetManager) AddEgressDeny(ctx context.Context, subnet string, denyCIDRs []string) error {
 	if len(denyCIDRs) == 0 {
 		return nil
 	}
-	return m.stageEgressDeny(subnet, denyCIDRs, false)
+	return m.stageEgressDeny(ctx, subnet, denyCIDRs, false)
 }
 
-func (m *LinuxNetManager) stageEgressDeny(subnet string, denyCIDRs []string, prune bool) error {
+func (m *LinuxNetManager) stageEgressDeny(ctx context.Context, subnet string, denyCIDRs []string, prune bool) error {
 	denyCIDRs = dedupCIDRs(denyCIDRs)
 	if m.natBackend == "nftables" {
-		return ensureEgressDenyNftables(subnet, denyCIDRs, prune)
+		return ensureEgressDenyNftables(ctx, subnet, denyCIDRs, prune)
 	}
-	return ensureEgressDenyIptables(subnet, denyCIDRs, prune)
+	return ensureEgressDenyIptables(ctx, subnet, denyCIDRs, prune)
 }
 
 // RemoveEgressDeny removes the per-subnet deny chain and both jump rules.
@@ -325,7 +325,7 @@ func egressChainName(backend, subnet string) string {
 }
 
 // Both hooks jump to one per-subnet ruleset. Priority -150 precedes dstnat (-100).
-func ensureEgressDenyNftables(subnet string, denyCIDRs []string, prune bool) error {
+func ensureEgressDenyNftables(ctx context.Context, subnet string, denyCIDRs []string, prune bool) error {
 	chain := egressChainName("nftables", subnet)
 	for _, args := range [][]string{
 		{"add", "table", "ip", nftSandboxTable},
@@ -334,13 +334,13 @@ func ensureEgressDenyNftables(subnet string, denyCIDRs []string, prune bool) err
 		{"add", "chain", "ip", nftSandboxTable, chain},
 	} {
 		// nft add, unlike create, accepts a table or chain that already exists.
-		if out, err := exec.Command("nft", args...).CombinedOutput(); err != nil { //nolint:gosec
+		if out, err := exec.CommandContext(ctx, "nft", args...).CombinedOutput(); err != nil { //nolint:gosec
 			return fmt.Errorf("nft %v: %w: %s", args, err, out)
 		}
 	}
 
 	// Reconcile drop rules inside the per-subnet chain.
-	chainOut, err := exec.Command("nft", "-a", "list", "chain", "ip", nftSandboxTable, chain).Output() //nolint:gosec
+	chainOut, err := exec.CommandContext(ctx, "nft", "-a", "list", "chain", "ip", nftSandboxTable, chain).Output() //nolint:gosec
 	if err != nil {
 		return fmt.Errorf("nft list subnet chain: %w", err)
 	}
@@ -351,13 +351,13 @@ func ensureEgressDenyNftables(subnet string, denyCIDRs []string, prune bool) err
 		if existing[cidr] == "" {
 			rule := fmt.Sprintf("ip daddr %s counter drop", cidr)
 			//nolint:gosec // G204: controlled inputs
-			if out, err := exec.Command("nft", "add", "rule", "ip", nftSandboxTable, chain, rule).CombinedOutput(); err != nil {
+			if out, err := exec.CommandContext(ctx, "nft", "add", "rule", "ip", nftSandboxTable, chain, rule).CombinedOutput(); err != nil {
 				return fmt.Errorf("nft add drop %s: %w: %s", cidr, err, out)
 			}
 		}
 	}
 	for _, hook := range []string{nftPreChain, nftBaseChain} {
-		baseOut, err := exec.Command("nft", "-a", "list", "chain", "ip", nftSandboxTable, hook).Output() //nolint:gosec
+		baseOut, err := exec.CommandContext(ctx, "nft", "-a", "list", "chain", "ip", nftSandboxTable, hook).Output() //nolint:gosec
 		if err != nil {
 			return fmt.Errorf("nft list %s: %w", hook, err)
 		}
@@ -365,7 +365,7 @@ func ensureEgressDenyNftables(subnet string, denyCIDRs []string, prune bool) err
 			continue
 		}
 		jump := fmt.Sprintf("ip saddr %s jump %s", subnet, chain)
-		if out, err := exec.Command("nft", "add", "rule", "ip", nftSandboxTable, hook, jump).CombinedOutput(); err != nil { //nolint:gosec
+		if out, err := exec.CommandContext(ctx, "nft", "add", "rule", "ip", nftSandboxTable, hook, jump).CombinedOutput(); err != nil { //nolint:gosec
 			return fmt.Errorf("nft add jump in %s: %w: %s", hook, err, out)
 		}
 	}
@@ -376,7 +376,7 @@ func ensureEgressDenyNftables(subnet string, denyCIDRs []string, prune bool) err
 	for target, handle := range existing {
 		if !desired[target] {
 			//nolint:gosec // G204: handle parsed from nft output
-			if out, err := exec.Command("nft", "delete", "rule", "ip", nftSandboxTable, chain, "handle", handle).CombinedOutput(); err != nil {
+			if out, err := exec.CommandContext(ctx, "nft", "delete", "rule", "ip", nftSandboxTable, chain, "handle", handle).CombinedOutput(); err != nil {
 				return fmt.Errorf("nft delete stale drop %s: %w: %s", target, err, out)
 			}
 		}
@@ -458,15 +458,15 @@ type denyHook struct{ table, chain string }
 
 var denyHooks = []denyHook{{"mangle", "PREROUTING"}, {"filter", "FORWARD"}}
 
-func (h denyHook) command(args ...string) *exec.Cmd {
-	return exec.Command("iptables", append([]string{"-t", h.table}, args...)...) //nolint:gosec
+func (h denyHook) command(ctx context.Context, args ...string) *exec.Cmd {
+	return exec.CommandContext(ctx, "iptables", append([]string{"-t", h.table}, args...)...) //nolint:gosec
 }
 
-func ensureEgressDenyIptables(subnet string, denyCIDRs []string, prune bool) error {
+func ensureEgressDenyIptables(ctx context.Context, subnet string, denyCIDRs []string, prune bool) error {
 	chain := egressChainName("iptables", subnet)
 	stale := make([]map[string]bool, len(denyHooks))
 	for i, hook := range denyHooks {
-		targets, err := hook.stage(subnet, chain, denyCIDRs)
+		targets, err := hook.stage(ctx, subnet, chain, denyCIDRs)
 		if err != nil {
 			return fmt.Errorf("iptables %s %s: %w", hook.table, hook.chain, err)
 		}
@@ -478,7 +478,7 @@ func ensureEgressDenyIptables(subnet string, denyCIDRs []string, prune bool) err
 	// A failure staging FORWARD must not prune the old PREROUTING drops.
 	for i, hook := range denyHooks {
 		for target := range stale[i] {
-			if out, err := hook.command("-D", chain, "-d", target, "-j", "DROP").CombinedOutput(); err != nil {
+			if out, err := hook.command(ctx, "-D", chain, "-d", target, "-j", "DROP").CombinedOutput(); err != nil {
 				return fmt.Errorf("iptables %s %s: remove drop %s: %w: %s", hook.table, hook.chain, target, err, out)
 			}
 		}
@@ -487,13 +487,13 @@ func ensureEgressDenyIptables(subnet string, denyCIDRs []string, prune bool) err
 }
 
 // stage installs missing drops and the jump, returning only obsolete destinations.
-func (h denyHook) stage(subnet, chain string, denyCIDRs []string) (map[string]bool, error) {
-	if err := h.command("-L", chain, "-n").Run(); err != nil {
-		if out, err := h.command("-N", chain).CombinedOutput(); err != nil {
+func (h denyHook) stage(ctx context.Context, subnet, chain string, denyCIDRs []string) (map[string]bool, error) {
+	if err := h.command(ctx, "-L", chain, "-n").Run(); err != nil {
+		if out, err := h.command(ctx, "-N", chain).CombinedOutput(); err != nil {
 			return nil, fmt.Errorf("create %s: %w: %s", chain, err, out)
 		}
 	}
-	listOut, err := h.command("-S", chain).Output()
+	listOut, err := h.command(ctx, "-S", chain).Output()
 	if err != nil {
 		return nil, fmt.Errorf("list %s: %w", chain, err)
 	}
@@ -503,12 +503,12 @@ func (h denyHook) stage(subnet, chain string, denyCIDRs []string) (map[string]bo
 			delete(existing, cidr)
 			continue
 		}
-		if out, err := h.command("-A", chain, "-d", cidr, "-j", "DROP").CombinedOutput(); err != nil {
+		if out, err := h.command(ctx, "-A", chain, "-d", cidr, "-j", "DROP").CombinedOutput(); err != nil {
 			return nil, fmt.Errorf("add drop %s: %w: %s", cidr, err, out)
 		}
 	}
-	if h.command("-C", h.chain, "-s", subnet, "-j", chain).Run() != nil {
-		if out, err := h.command("-I", h.chain, "1", "-s", subnet, "-j", chain).CombinedOutput(); err != nil {
+	if h.command(ctx, "-C", h.chain, "-s", subnet, "-j", chain).Run() != nil {
+		if out, err := h.command(ctx, "-I", h.chain, "1", "-s", subnet, "-j", chain).CombinedOutput(); err != nil {
 			return nil, fmt.Errorf("install jump: %w: %s", err, out)
 		}
 	}
@@ -545,17 +545,18 @@ func removeEgressDenyIptables(subnet string) error {
 }
 
 func (h denyHook) remove(subnet string) error {
+	ctx := context.Background()
 	chain := egressChainName("iptables", subnet)
-	if err := h.command("-L", chain, "-n").Run(); err != nil {
+	if err := h.command(ctx, "-L", chain, "-n").Run(); err != nil {
 		return nil
 	}
-	if h.command("-C", h.chain, "-s", subnet, "-j", chain).Run() == nil {
-		if out, err := h.command("-D", h.chain, "-s", subnet, "-j", chain).CombinedOutput(); err != nil {
+	if h.command(ctx, "-C", h.chain, "-s", subnet, "-j", chain).Run() == nil {
+		if out, err := h.command(ctx, "-D", h.chain, "-s", subnet, "-j", chain).CombinedOutput(); err != nil {
 			return fmt.Errorf("remove jump: %w: %s", err, out)
 		}
 	}
 	for _, action := range []string{"-F", "-X"} {
-		if out, err := h.command(action, chain).CombinedOutput(); err != nil {
+		if out, err := h.command(ctx, action, chain).CombinedOutput(); err != nil {
 			return fmt.Errorf("%s %s: %w: %s", action, chain, err, out)
 		}
 	}

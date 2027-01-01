@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -15,6 +17,50 @@ import (
 	"github.com/syscode-labs/imp/internal/agent"
 	"github.com/syscode-labs/imp/internal/runtimeapi"
 )
+
+type stalledPolicyDriver struct {
+	fakeDriver
+	expired, release chan struct{}
+}
+
+func (d *stalledPolicyDriver) RefreshSandboxEgress(ctx context.Context, _ *impdevv1alpha1.ImpVM) error {
+	if _, ok := ctx.Deadline(); !ok {
+		return errors.New("no runtime policy deadline")
+	}
+	<-ctx.Done()
+	close(d.expired)
+	<-d.release // simulate waiting for the canceled command to exit
+	return errors.New("command killed")
+}
+
+func TestSandboxEgressDeadlineKeepsClaimUntilExit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		vm, other := testVM(), testVM()
+		other.Name, other.UID = "other", "other-uid"
+		d := &stalledPolicyDriver{expired: make(chan struct{}), release: make(chan struct{})}
+		defer close(d.release)
+		b := &Backend{Driver: d}
+		done := make(chan error, 1)
+		start := time.Now()
+		go func() { done <- b.RefreshSandboxEgress(context.Background(), vm) }()
+		select {
+		case err := <-done:
+			t.Fatalf("refresh returned before command cleanup: %v", err)
+		case <-d.expired:
+		}
+		require.Equal(t, 15*time.Second, time.Since(start))
+		_, _, err := b.lifecycle.claim(vm, true)
+		require.ErrorContains(t, err, "conflicting VM operation")
+		op, _, err := b.lifecycle.claim(other, true)
+		require.NoError(t, err)
+		b.lifecycle.finish(op)
+
+		d.release <- struct{}{}
+		require.ErrorIs(t, <-done, context.DeadlineExceeded)
+		b.Driver = &fakeDriver{}
+		require.NoError(t, b.RefreshSandboxEgress(t.Context(), vm))
+	})
+}
 
 func TestSandboxEgressUsesExclusiveVMClaim(t *testing.T) {
 	vm := testVM()
