@@ -14,6 +14,8 @@ service SandboxControl {
   rpc CloseSession(CloseSessionRequest) returns (CloseSessionResponse);
   // Exec runs a command inside the VM within an open session.
   rpc Exec(ExecRequest) returns (ExecResponse);
+  // Only call after the guest advertises exec_stream during OpenSession.
+  rpc ExecStream(ExecRequest) returns (stream ExecResponse);
   // ReadFile returns up to 1 MiB of a file inside the VM.
   rpc ReadFile(ReadFileRequest) returns (ReadFileResponse);
   // WriteFile writes up to 1 MiB to a file inside the VM.
@@ -24,6 +26,16 @@ service SandboxControl {
   rpc Stat(StatRequest) returns (StatResponse);
   // Remove deletes a file or empty directory inside the VM.
   rpc Remove(RemoveRequest) returns (RemoveResponse);
+  // UploadFile creates one new file after all declared bytes arrive.
+  rpc UploadFile(stream UploadFileRequest) returns (WriteFileResponse);
+  // DownloadFile sends fixed-size chunks with the total size in each response.
+  rpc DownloadFile(ReadFileRequest) returns (stream ReadFileResponse);
+  // Terminal runs one command on a foreground Linux pseudo-terminal.
+  rpc Terminal(stream TerminalRequest) returns (stream TerminalFrame);
+  // RunProcess reports a handle at start and an exit result on completion.
+  rpc RunProcess(ExecRequest) returns (stream ProcessEvent);
+  // CancelProcess requests cancellation of an active handle in this sandbox.
+  rpc CancelProcess(CancelProcessRequest) returns (CancelProcessResponse);
 }
 
 message OpenSessionRequest {
@@ -32,6 +44,7 @@ message OpenSessionRequest {
 
 message OpenSessionResponse {
   string session_id = 1;
+  bool exec_stream = 2;
 }
 
 message CloseSessionRequest {
@@ -50,6 +63,8 @@ message ExecResponse {
   int32 exit_code = 1;
   string stdout = 2;
   string stderr = 3;
+  // Only ExecStream sets final. Earlier messages contain UTF-8 output.
+  bool final = 4;
 }
 
 // MaxPayloadBytes is the hard cap the guest enforces on ReadFile/WriteFile
@@ -112,3 +127,43 @@ message RemoveRequest {
 }
 
 message RemoveResponse {}
+
+// The first frame carries the target, path and total size without content.
+// Subsequent frames carry only content, in order. Half-close to commit.
+message UploadFileRequest {
+  string session_id = 1;
+  string path = 2;
+  int64 size = 3;
+  bytes content = 4;
+}
+
+// Start with a target, command and dimensions. Then send input or a resize.
+message TerminalRequest {
+  string session_id = 1;
+  repeated string command = 2;
+  uint32 rows = 3;
+  uint32 cols = 4;
+  bytes input = 5;
+}
+
+// A terminal combines stdout and stderr. Only the final frame has an exit code.
+message TerminalFrame {
+  bytes output = 1;
+  int32 exit_code = 2;
+  bool final = 3;
+}
+
+// Keep the owning stream open. A final event also reports cancellation.
+message ProcessEvent {
+  string handle = 1;
+  bool final = 2;
+  int32 exit_code = 3;
+  bool canceled = 4;
+}
+
+message CancelProcessRequest {
+  string session_id = 1;
+  string handle = 2;
+}
+
+message CancelProcessResponse {}

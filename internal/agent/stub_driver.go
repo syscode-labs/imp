@@ -116,6 +116,9 @@ func (d *StubDriver) Snapshot(_ context.Context, vm *impdevv1alpha1.ImpVM, destD
 	if err := os.WriteFile(memPath, []byte("stub-mem"), 0o600); err != nil {
 		return SnapshotResult{}, err
 	}
+	if err := os.WriteFile(statePath+".rootfs", []byte("stub-rootfs"), 0o600); err != nil {
+		return SnapshotResult{}, err
+	}
 	return SnapshotResult{StatePath: statePath, MemPath: memPath}, nil
 }
 

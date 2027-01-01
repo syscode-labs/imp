@@ -34,6 +34,7 @@ import (
 
 	"github.com/syscode-labs/imp/internal/agent/network"
 
+	sandboxv1alpha1 "github.com/syscode-labs/imp/api/sandbox/v1alpha1"
 	impdevv1alpha1 "github.com/syscode-labs/imp/api/v1alpha1"
 )
 
@@ -45,6 +46,7 @@ const (
 
 // Denial reasons recorded on the Authorized condition.
 const (
+	DenyReasonSandboxOwned      = "SandboxOwned"
 	DenyReasonDefinitionMissing = "DefinitionMissing"
 	DenyReasonNodeBindingMiss   = "NodeBindingMissing"
 	DenyReasonSubjectNotAllowed = "SubjectNotAllowed"
@@ -86,6 +88,13 @@ func (r *ImpNetworkAttachmentReconciler) Reconcile(ctx context.Context, req ctrl
 			phase:   impdevv1alpha1.AttachmentPhasePending,
 			reason:  "WaitingForVM",
 			message: "Referenced ImpVM does not exist yet",
+		})
+	case sandboxv1alpha1.IsSandboxOwned(vm):
+		// Admission may have run before this VM existed or acquired its owner.
+		return r.decide(ctx, att, decision{
+			phase:   impdevv1alpha1.AttachmentPhaseDenied,
+			reason:  DenyReasonSandboxOwned,
+			message: "Sandbox-owned ImpVMs cannot use LAN attachments",
 		})
 	case vm.Status.NodeName == "":
 		return r.decide(ctx, att, decision{

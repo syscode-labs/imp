@@ -8,6 +8,9 @@ sandbox:
     tag: ""
     pullPolicy: IfNotPresent
   replicaCount: 1
+  # Canonical IPv4 Service ranges for generated sandbox networks.
+  # Set these to match your cluster. No range is inferred by default.
+  serviceCIDRs: []
   resources:
     requests:
       cpu: 50m
@@ -38,8 +41,9 @@ gateway:
     repository: ghcr.io/syscode-labs/imp-sandbox-gateway
     tag: ""
     pullPolicy: IfNotPresent
-  socketDir: /run/imp
-  hostPort: 9600
+  socketDir: /run/imp/sockets # Must match the runtime FC_SOCK_DIR.
+  hostPort: 9443
+  sessionTTL: 15m # 30s to 15m, renewed after two thirds of the lifetime
   resources:
     requests:
       cpu: 50m
@@ -50,7 +54,7 @@ gateway:
     imp/enabled: "true"
   tolerations: []
   tls:
-    enabled: false
+    enabled: true # Required when the gateway is enabled
     secretName: "" # empty → {{ fullname }}-gateway-tls
     certManager:
       enabled: true
@@ -59,6 +63,6 @@ gateway:
       issuerRef:
         group: cert-manager.io
         kind: Issuer
-        name: "" # empty → use the chart's self-signed Issuer
+        name: "" # empty → use a dedicated gateway CA
       dnsNames: []
       ipAddresses: []

@@ -24,12 +24,17 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	SandboxGateway_Exec_FullMethodName      = "/sandboxgateway.SandboxGateway/Exec"
-	SandboxGateway_ReadFile_FullMethodName  = "/sandboxgateway.SandboxGateway/ReadFile"
-	SandboxGateway_WriteFile_FullMethodName = "/sandboxgateway.SandboxGateway/WriteFile"
-	SandboxGateway_ListDir_FullMethodName   = "/sandboxgateway.SandboxGateway/ListDir"
-	SandboxGateway_Stat_FullMethodName      = "/sandboxgateway.SandboxGateway/Stat"
-	SandboxGateway_Remove_FullMethodName    = "/sandboxgateway.SandboxGateway/Remove"
+	SandboxGateway_Exec_FullMethodName          = "/sandboxgateway.SandboxGateway/Exec"
+	SandboxGateway_ReadFile_FullMethodName      = "/sandboxgateway.SandboxGateway/ReadFile"
+	SandboxGateway_WriteFile_FullMethodName     = "/sandboxgateway.SandboxGateway/WriteFile"
+	SandboxGateway_ListDir_FullMethodName       = "/sandboxgateway.SandboxGateway/ListDir"
+	SandboxGateway_Stat_FullMethodName          = "/sandboxgateway.SandboxGateway/Stat"
+	SandboxGateway_Remove_FullMethodName        = "/sandboxgateway.SandboxGateway/Remove"
+	SandboxGateway_UploadFile_FullMethodName    = "/sandboxgateway.SandboxGateway/UploadFile"
+	SandboxGateway_DownloadFile_FullMethodName  = "/sandboxgateway.SandboxGateway/DownloadFile"
+	SandboxGateway_Terminal_FullMethodName      = "/sandboxgateway.SandboxGateway/Terminal"
+	SandboxGateway_RunProcess_FullMethodName    = "/sandboxgateway.SandboxGateway/RunProcess"
+	SandboxGateway_CancelProcess_FullMethodName = "/sandboxgateway.SandboxGateway/CancelProcess"
 )
 
 // SandboxGatewayClient is the client API for SandboxGateway service.
@@ -48,6 +53,16 @@ type SandboxGatewayClient interface {
 	Stat(ctx context.Context, in *StatRequest, opts ...grpc.CallOption) (*StatResponse, error)
 	// Remove deletes a file or empty directory inside the sandbox.
 	Remove(ctx context.Context, in *RemoveRequest, opts ...grpc.CallOption) (*RemoveResponse, error)
+	// UploadFile creates one new file after all declared bytes arrive.
+	UploadFile(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[UploadFileRequest, WriteFileResponse], error)
+	// DownloadFile sends fixed-size chunks with the total size in each response.
+	DownloadFile(ctx context.Context, in *ReadFileRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[ReadFileResponse], error)
+	// Terminal runs one command on a foreground Linux pseudo-terminal.
+	Terminal(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[TerminalRequest, TerminalFrame], error)
+	// RunProcess reports a handle at start and an exit result on completion.
+	RunProcess(ctx context.Context, in *ExecRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[ProcessEvent], error)
+	// CancelProcess requests cancellation of an active handle in this sandbox.
+	CancelProcess(ctx context.Context, in *CancelProcessRequest, opts ...grpc.CallOption) (*CancelProcessResponse, error)
 }
 
 type sandboxGatewayClient struct {
@@ -127,6 +142,80 @@ func (c *sandboxGatewayClient) Remove(ctx context.Context, in *RemoveRequest, op
 	return out, nil
 }
 
+func (c *sandboxGatewayClient) UploadFile(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[UploadFileRequest, WriteFileResponse], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &SandboxGateway_ServiceDesc.Streams[1], SandboxGateway_UploadFile_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[UploadFileRequest, WriteFileResponse]{ClientStream: stream}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type SandboxGateway_UploadFileClient = grpc.ClientStreamingClient[UploadFileRequest, WriteFileResponse]
+
+func (c *sandboxGatewayClient) DownloadFile(ctx context.Context, in *ReadFileRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[ReadFileResponse], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &SandboxGateway_ServiceDesc.Streams[2], SandboxGateway_DownloadFile_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[ReadFileRequest, ReadFileResponse]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type SandboxGateway_DownloadFileClient = grpc.ServerStreamingClient[ReadFileResponse]
+
+func (c *sandboxGatewayClient) Terminal(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[TerminalRequest, TerminalFrame], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &SandboxGateway_ServiceDesc.Streams[3], SandboxGateway_Terminal_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[TerminalRequest, TerminalFrame]{ClientStream: stream}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type SandboxGateway_TerminalClient = grpc.BidiStreamingClient[TerminalRequest, TerminalFrame]
+
+func (c *sandboxGatewayClient) RunProcess(ctx context.Context, in *ExecRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[ProcessEvent], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &SandboxGateway_ServiceDesc.Streams[4], SandboxGateway_RunProcess_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[ExecRequest, ProcessEvent]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type SandboxGateway_RunProcessClient = grpc.ServerStreamingClient[ProcessEvent]
+
+func (c *sandboxGatewayClient) CancelProcess(ctx context.Context, in *CancelProcessRequest, opts ...grpc.CallOption) (*CancelProcessResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(CancelProcessResponse)
+	err := c.cc.Invoke(ctx, SandboxGateway_CancelProcess_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // SandboxGatewayServer is the server API for SandboxGateway service.
 // All implementations must embed UnimplementedSandboxGatewayServer
 // for forward compatibility.
@@ -143,6 +232,16 @@ type SandboxGatewayServer interface {
 	Stat(context.Context, *StatRequest) (*StatResponse, error)
 	// Remove deletes a file or empty directory inside the sandbox.
 	Remove(context.Context, *RemoveRequest) (*RemoveResponse, error)
+	// UploadFile creates one new file after all declared bytes arrive.
+	UploadFile(grpc.ClientStreamingServer[UploadFileRequest, WriteFileResponse]) error
+	// DownloadFile sends fixed-size chunks with the total size in each response.
+	DownloadFile(*ReadFileRequest, grpc.ServerStreamingServer[ReadFileResponse]) error
+	// Terminal runs one command on a foreground Linux pseudo-terminal.
+	Terminal(grpc.BidiStreamingServer[TerminalRequest, TerminalFrame]) error
+	// RunProcess reports a handle at start and an exit result on completion.
+	RunProcess(*ExecRequest, grpc.ServerStreamingServer[ProcessEvent]) error
+	// CancelProcess requests cancellation of an active handle in this sandbox.
+	CancelProcess(context.Context, *CancelProcessRequest) (*CancelProcessResponse, error)
 	mustEmbedUnimplementedSandboxGatewayServer()
 }
 
@@ -170,6 +269,21 @@ func (UnimplementedSandboxGatewayServer) Stat(context.Context, *StatRequest) (*S
 }
 func (UnimplementedSandboxGatewayServer) Remove(context.Context, *RemoveRequest) (*RemoveResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Remove not implemented")
+}
+func (UnimplementedSandboxGatewayServer) UploadFile(grpc.ClientStreamingServer[UploadFileRequest, WriteFileResponse]) error {
+	return status.Error(codes.Unimplemented, "method UploadFile not implemented")
+}
+func (UnimplementedSandboxGatewayServer) DownloadFile(*ReadFileRequest, grpc.ServerStreamingServer[ReadFileResponse]) error {
+	return status.Error(codes.Unimplemented, "method DownloadFile not implemented")
+}
+func (UnimplementedSandboxGatewayServer) Terminal(grpc.BidiStreamingServer[TerminalRequest, TerminalFrame]) error {
+	return status.Error(codes.Unimplemented, "method Terminal not implemented")
+}
+func (UnimplementedSandboxGatewayServer) RunProcess(*ExecRequest, grpc.ServerStreamingServer[ProcessEvent]) error {
+	return status.Error(codes.Unimplemented, "method RunProcess not implemented")
+}
+func (UnimplementedSandboxGatewayServer) CancelProcess(context.Context, *CancelProcessRequest) (*CancelProcessResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method CancelProcess not implemented")
 }
 func (UnimplementedSandboxGatewayServer) mustEmbedUnimplementedSandboxGatewayServer() {}
 func (UnimplementedSandboxGatewayServer) testEmbeddedByValue()                        {}
@@ -293,6 +407,60 @@ func _SandboxGateway_Remove_Handler(srv interface{}, ctx context.Context, dec fu
 	return interceptor(ctx, in, info, handler)
 }
 
+func _SandboxGateway_UploadFile_Handler(srv interface{}, stream grpc.ServerStream) error {
+	return srv.(SandboxGatewayServer).UploadFile(&grpc.GenericServerStream[UploadFileRequest, WriteFileResponse]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type SandboxGateway_UploadFileServer = grpc.ClientStreamingServer[UploadFileRequest, WriteFileResponse]
+
+func _SandboxGateway_DownloadFile_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(ReadFileRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(SandboxGatewayServer).DownloadFile(m, &grpc.GenericServerStream[ReadFileRequest, ReadFileResponse]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type SandboxGateway_DownloadFileServer = grpc.ServerStreamingServer[ReadFileResponse]
+
+func _SandboxGateway_Terminal_Handler(srv interface{}, stream grpc.ServerStream) error {
+	return srv.(SandboxGatewayServer).Terminal(&grpc.GenericServerStream[TerminalRequest, TerminalFrame]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type SandboxGateway_TerminalServer = grpc.BidiStreamingServer[TerminalRequest, TerminalFrame]
+
+func _SandboxGateway_RunProcess_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(ExecRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(SandboxGatewayServer).RunProcess(m, &grpc.GenericServerStream[ExecRequest, ProcessEvent]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type SandboxGateway_RunProcessServer = grpc.ServerStreamingServer[ProcessEvent]
+
+func _SandboxGateway_CancelProcess_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CancelProcessRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SandboxGatewayServer).CancelProcess(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: SandboxGateway_CancelProcess_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SandboxGatewayServer).CancelProcess(ctx, req.(*CancelProcessRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // SandboxGateway_ServiceDesc is the grpc.ServiceDesc for SandboxGateway service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -320,11 +488,36 @@ var SandboxGateway_ServiceDesc = grpc.ServiceDesc{
 			MethodName: "Remove",
 			Handler:    _SandboxGateway_Remove_Handler,
 		},
+		{
+			MethodName: "CancelProcess",
+			Handler:    _SandboxGateway_CancelProcess_Handler,
+		},
 	},
 	Streams: []grpc.StreamDesc{
 		{
 			StreamName:    "Exec",
 			Handler:       _SandboxGateway_Exec_Handler,
+			ServerStreams: true,
+		},
+		{
+			StreamName:    "UploadFile",
+			Handler:       _SandboxGateway_UploadFile_Handler,
+			ClientStreams: true,
+		},
+		{
+			StreamName:    "DownloadFile",
+			Handler:       _SandboxGateway_DownloadFile_Handler,
+			ServerStreams: true,
+		},
+		{
+			StreamName:    "Terminal",
+			Handler:       _SandboxGateway_Terminal_Handler,
+			ServerStreams: true,
+			ClientStreams: true,
+		},
+		{
+			StreamName:    "RunProcess",
+			Handler:       _SandboxGateway_RunProcess_Handler,
 			ServerStreams: true,
 		},
 	},

@@ -10,7 +10,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	impv1alpha1 "github.com/syscode-labs/imp/api/v1alpha1"
 	"github.com/syscode-labs/imp/internal/runner"
@@ -66,7 +65,7 @@ func jitReconciler(t *testing.T, drv *fakeJITDriver, objs ...client.Object) *Imp
 	scheme := runtime.NewScheme()
 	require.NoError(t, impv1alpha1.AddToScheme(scheme))
 	require.NoError(t, corev1.AddToScheme(scheme))
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
+	c := runnerClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
 	return &ImpVMRunnerPoolReconciler{
 		Client: c, Scheme: scheme,
 		DriverFactory: func(_ context.Context, _ client.Client, _ *impv1alpha1.ImpVMRunnerPool) (runnerQueueDepthReader, error) {

@@ -9,14 +9,11 @@ package agent
 // a linkStatsFunc and a PacketSource, faked in tests and implemented for real in
 // scaletozero_linux.go.
 //
-// UNVALIDATED: the real PacketSource (AF_PACKET on the overlay) has NOT been
-// confirmed to observe the first frame destined to a TAP-less (suspended) VM.
-// The first cluster spike (Phase 1 of the wake-on-traffic plan) must validate
-// hook placement. The PacketSource interface exists precisely so the hook can be
-// swapped to tc-BPF later without touching any of the logic below.
+// A captured IPv4 destination is a wake hint. The packet itself is not buffered.
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"time"
 
@@ -26,15 +23,15 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	impdevv1alpha1 "github.com/syscode-labs/imp/api/v1alpha1"
+	"github.com/syscode-labs/imp/internal/agent/network"
 )
 
 // defaultIdleTimeout is used when a ScaleToZero VM leaves spec.idleTimeout unset.
 const defaultIdleTimeout = 5 * time.Minute
 
-// PacketSource delivers the destination IP of each inbound overlay frame to
-// onDstIP until ctx is cancelled. Implementations are host-specific.
+// PacketSource delivers IPv4 destinations and bridge-scoped neighbor requests.
 type PacketSource interface {
-	Run(ctx context.Context, onDstIP func(ip string)) error
+	Run(ctx context.Context, onDstIP func(ip string), onNeighbor func(network.NeighborRequest)) error
 }
 
 // linkStatsFunc returns cumulative rx+tx bytes for a host interface (a VM TAP).
@@ -45,9 +42,9 @@ type linkStatsFunc func(iface string) (bytes uint64, err error)
 // calls onDstIP while the reconcile loop calls register/clear/pending.
 type wakeRegistry struct {
 	mu        sync.Mutex
-	keyByIP   map[string]types.NamespacedName
+	keysByIP  map[string][]types.NamespacedName
 	ipByKey   map[types.NamespacedName]string
-	objByKey  map[types.NamespacedName]client.Object
+	objByKey  map[types.NamespacedName]*impdevv1alpha1.ImpVM
 	signalled map[types.NamespacedName]bool
 	events    chan event.GenericEvent
 }
@@ -57,59 +54,109 @@ func newWakeRegistry(bufSize int) *wakeRegistry {
 		bufSize = 1024
 	}
 	return &wakeRegistry{
-		keyByIP:   map[string]types.NamespacedName{},
+		keysByIP:  map[string][]types.NamespacedName{},
 		ipByKey:   map[types.NamespacedName]string{},
-		objByKey:  map[types.NamespacedName]client.Object{},
+		objByKey:  map[types.NamespacedName]*impdevv1alpha1.ImpVM{},
 		signalled: map[types.NamespacedName]bool{},
 		events:    make(chan event.GenericEvent, bufSize),
 	}
 }
 
-// register marks vm as suspended and awaiting a wake packet at ip.
-func (w *wakeRegistry) register(ip string, vm client.Object) {
-	key := client.ObjectKeyFromObject(vm)
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	// Drop any stale IP mapping for this VM before recording the new one.
-	if old, ok := w.ipByKey[key]; ok {
-		delete(w.keyByIP, old)
-	}
-	w.keyByIP[ip] = key
-	w.ipByKey[key] = ip
-	w.objByKey[key] = vm
-	logf.Log.Info("wake registry: VM registered for wake-on-traffic", "vm", key, "ip", ip)
+func wakeTarget(vm *impdevv1alpha1.ImpVM, node string) bool {
+	return vm.Spec.NodeName == node && vm.DeletionTimestamp.IsZero() &&
+		vm.Spec.DesiredState == impdevv1alpha1.VMDesiredStateScaleToZero && vm.Status.IP != ""
 }
 
-// onDstIP is the PacketSource callback: a frame arrived for ip. If ip belongs to
-// a registered VM not already signalled, enqueue a reconcile for it. The
-// signalled flag is set only when the event is actually enqueued, so a full
-// channel never silently loses a wake — the next packet retries.
-//
-// Diagnostic logging: this is the one hop the AF_PACKET PacketSource is
-// UNVALIDATED to reach (see scaletozero_linux.go), so every branch here is
-// logged at Info to make a validation run's outcome legible from cluster logs
-// without needing a debugger. Not gated behind a verbosity flag because a
-// suspended VM should see near-zero unmatched traffic — only VMs actually
-// awaiting wake generate log volume here.
-func (w *wakeRegistry) onDstIP(ip string) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	key, ok := w.keyByIP[ip]
-	if !ok {
+// syncVM derives wake eligibility from observed state, including after a restart.
+func (w *wakeRegistry) syncVM(vm *impdevv1alpha1.ImpVM, node string) {
+	if !wakeTarget(vm, node) || vm.Status.Phase != impdevv1alpha1.VMPhaseSuspended {
+		w.clear(client.ObjectKeyFromObject(vm))
 		return
 	}
-	if w.signalled[key] {
-		logf.Log.V(1).Info("wake registry: frame matched an already-signalled VM", "vm", key, "ip", ip)
+	w.register(vm.Status.IP, vm)
+}
+
+func (w *wakeRegistry) matchesLocked(key types.NamespacedName, ip string, vm *impdevv1alpha1.ImpVM) bool {
+	old := w.objByKey[key]
+	return old != nil && old.UID == vm.UID && w.ipByKey[key] == ip && wakeBridge(old) == wakeBridge(vm)
+}
+
+// Repeated reconciliation of the same suspension must preserve an observed hit.
+func (w *wakeRegistry) register(ip string, vm *impdevv1alpha1.ImpVM) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.registerLocked(ip, vm)
+}
+
+func (w *wakeRegistry) registerLocked(ip string, vm *impdevv1alpha1.ImpVM) {
+	key := client.ObjectKeyFromObject(vm)
+	if old := w.objByKey[key]; w.matchesLocked(key, ip, vm) &&
+		old.Status.SuspendedAt.Equal(vm.Status.SuspendedAt) && old.Status.SuspendSnapshotPath == vm.Status.SuspendSnapshotPath {
+		return
+	}
+	w.clearLocked(key)
+	w.keysByIP[ip] = append(w.keysByIP[ip], key)
+	w.ipByKey[key] = ip
+	// The reconciler may update its VM in place after registration.
+	w.objByKey[key] = vm.DeepCopy()
+}
+
+func wakeBridge(vm *impdevv1alpha1.ImpVM) string {
+	if vm.Spec.NetworkRef == nil || vm.Spec.NetworkRef.Name == "" {
+		return ""
+	}
+	return network.BridgeName(vm.Namespace + "/" + vm.Spec.NetworkRef.Name)
+}
+
+func (w *wakeRegistry) onNeighbor(ctx context.Context, req network.NeighborRequest) {
+	if req.Bridge != "" {
+		w.signal(ctx, req.Target, req.Bridge)
+	}
+}
+
+func (w *wakeRegistry) onDstIP(ctx context.Context, ip string) {
+	w.signal(ctx, ip, "")
+}
+
+// Leases are scoped to a network. An IPv4 address alone can identify
+// multiple suspended VMs. Only a unique match may trigger a wake.
+func (w *wakeRegistry) targetLocked(ip, bridge string) (types.NamespacedName, bool) {
+	var match types.NamespacedName
+	found := false
+	for _, key := range w.keysByIP[ip] {
+		if bridge != "" && wakeBridge(w.objByKey[key]) != bridge {
+			continue
+		}
+		if found {
+			return types.NamespacedName{}, false
+		}
+		match, found = key, true
+	}
+	return match, found
+}
+
+// The packet source is a single producer. Backpressure it without holding the
+// registry lock, so a one-off hit survives a full channel and shutdown can exit.
+func (w *wakeRegistry) signal(ctx context.Context, ip, bridge string) {
+	w.mu.Lock()
+	key, ok := w.targetLocked(ip, bridge)
+	if !ok || w.signalled[key] {
+		w.mu.Unlock()
 		return
 	}
 	obj := w.objByKey[key]
+	w.signalled[key] = true
+	w.mu.Unlock()
+
 	select {
 	case w.events <- event.GenericEvent{Object: obj}:
-		w.signalled[key] = true
-		logf.Log.Info("wake registry: frame matched, wake reconcile enqueued", "vm", key, "ip", ip)
-	default:
-		// Channel full; leave unsignalled so a later packet retries.
-		logf.Log.Info("wake registry: frame matched but event channel full, will retry", "vm", key, "ip", ip)
+		logf.FromContext(ctx).V(1).Info("Queued wake for suspended VM", "vm", key)
+	case <-ctx.Done():
+		w.mu.Lock()
+		if w.objByKey[key] == obj {
+			delete(w.signalled, key)
+		}
+		w.mu.Unlock()
 	}
 }
 
@@ -124,8 +171,17 @@ func (w *wakeRegistry) pending(key types.NamespacedName) bool {
 func (w *wakeRegistry) clear(key types.NamespacedName) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.clearLocked(key)
+}
+
+func (w *wakeRegistry) clearLocked(key types.NamespacedName) {
 	if ip, ok := w.ipByKey[key]; ok {
-		delete(w.keyByIP, ip)
+		keys := slices.DeleteFunc(w.keysByIP[ip], func(candidate types.NamespacedName) bool { return candidate == key })
+		if len(keys) == 0 {
+			delete(w.keysByIP, ip)
+		} else {
+			w.keysByIP[ip] = keys
+		}
 	}
 	delete(w.ipByKey, key)
 	delete(w.objByKey, key)
@@ -145,8 +201,11 @@ type ScaleToZero struct {
 }
 
 type idleSample struct {
-	bytes uint64
-	since time.Time
+	uid        types.UID
+	pid        int64
+	generation int64
+	bytes      uint64
+	since      time.Time
 }
 
 func newScaleToZero(stats linkStatsFunc, src PacketSource, interval time.Duration, bufSize int) *ScaleToZero {
@@ -171,7 +230,8 @@ func newScaleToZero(stats linkStatsFunc, src PacketSource, interval time.Duratio
 // open connection (long-poll, pooled DB conn), which the resume must transparently
 // re-establish or the connection breaks. Combining with the guest CPU-idle signal
 // is an open design question; not built here.
-func (s *ScaleToZero) observe(key types.NamespacedName, iface string, idleTimeout time.Duration, now time.Time) (idle bool, lastActivity time.Time, err error) {
+func (s *ScaleToZero) observe(vm *impdevv1alpha1.ImpVM, iface string, idleTimeout time.Duration, now time.Time) (idle bool, lastActivity time.Time, err error) {
+	key := client.ObjectKeyFromObject(vm)
 	b, err := s.stats(iface)
 	if err != nil {
 		return false, time.Time{}, err
@@ -179,8 +239,9 @@ func (s *ScaleToZero) observe(key types.NamespacedName, iface string, idleTimeou
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	prev, ok := s.samples[key]
-	if !ok || b != prev.bytes {
-		s.samples[key] = idleSample{bytes: b, since: now}
+	// A name and even a TAP counter can be reused by another process.
+	if !ok || prev.uid != vm.UID || prev.pid != vm.Status.RuntimePID || prev.generation != vm.Generation || b != prev.bytes {
+		s.samples[key] = idleSample{uid: vm.UID, pid: vm.Status.RuntimePID, generation: vm.Generation, bytes: b, since: now}
 		return false, now, nil
 	}
 	return now.Sub(prev.since) >= idleTimeout, prev.since, nil

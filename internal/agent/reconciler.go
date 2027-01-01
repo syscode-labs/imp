@@ -5,6 +5,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -80,7 +81,8 @@ func (r *ImpVMReconciler) suspendBaseDir() string {
 
 // suspendDirFor returns the node-local directory holding vm's suspend snapshot.
 func (r *ImpVMReconciler) suspendDirFor(vm *impdevv1alpha1.ImpVM) string {
-	return filepath.Join(r.suspendBaseDir(), vm.Namespace+"_"+vm.Name)
+	// Names can be reused while a previous stop is still completing.
+	return filepath.Join(r.suspendBaseDir(), fmt.Sprintf("uid-%x", vm.UID))
 }
 
 // +kubebuilder:rbac:groups=imp.dev,resources=impvms,verbs=get;list;watch;update;patch
@@ -95,8 +97,22 @@ func (r *ImpVMReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 	log := logf.FromContext(ctx).WithValues("node", r.NodeName)
 
 	vm := &impdevv1alpha1.ImpVM{}
-	if err = r.Get(ctx, req.NamespacedName, vm); err != nil {
+	err = r.Get(ctx, req.NamespacedName, vm)
+	// The cache can still say Suspending after we registered a wake and
+	// stopped the guest. Confirm before clearing a hit or snapshotting again.
+	if err == nil && vm.Spec.NodeName == r.NodeName && vm.Status.Phase == impdevv1alpha1.VMPhaseSuspending && r.APIReader != nil {
+		vm = &impdevv1alpha1.ImpVM{}
+		err = r.APIReader.Get(ctx, req.NamespacedName, vm)
+	}
+	if err != nil {
+		if r.SZ != nil && apierrors.IsNotFound(err) {
+			r.SZ.reg.clear(req.NamespacedName)
+			r.SZ.resetIdle(req.NamespacedName)
+		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	if r.SZ != nil {
+		r.SZ.reg.syncVM(vm, r.NodeName)
 	}
 
 	// Filter: only reconcile VMs assigned to this node.
@@ -305,49 +321,41 @@ func (r *ImpVMReconciler) maybeLaunchRunner(ctx context.Context, vm *impdevv1alp
 // pool controller can delete it and restore idle capacity. The handoff runs
 // asynchronously, so fetch a fresh object rather than patching a stale copy.
 func (r *ImpVMReconciler) finishRunnerLaunchSucceeded(ctx context.Context, vm *impdevv1alpha1.ImpVM) (ctrl.Result, error) {
-	key := client.ObjectKeyFromObject(vm)
-	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		latest := &impdevv1alpha1.ImpVM{}
-		if err := r.Get(ctx, key, latest); err != nil {
-			return client.IgnoreNotFound(err)
-		}
-		switch latest.Status.Phase {
-		case impdevv1alpha1.VMPhaseFailed,
-			impdevv1alpha1.VMPhaseSucceeded,
-			impdevv1alpha1.VMPhaseTerminating:
-			return nil
-		}
-		base := latest.DeepCopy()
-		latest.Status.Phase = impdevv1alpha1.VMPhaseSucceeded
-		latest.Status.StartedAt = nil
-		latest.Status.IP = ""
-		latest.Status.RuntimePID = 0
-		return r.Status().Patch(ctx, latest, client.MergeFrom(base))
-	})
-	return ctrl.Result{}, err
+	return r.finishRunnerLaunch(ctx, vm, impdevv1alpha1.VMPhaseSucceeded)
 }
 
-// finishRunnerLaunchFailed makes a failed guest handoff terminal. A JIT runner
-// cannot start without its one-time payload, so leaving it Running would keep a
-// VM that can never accept work. The handoff runs asynchronously, so fetch a
-// fresh object rather than patching the reconciler's potentially stale copy.
 func (r *ImpVMReconciler) finishRunnerLaunchFailed(ctx context.Context, vm *impdevv1alpha1.ImpVM) (ctrl.Result, error) {
+	return r.finishRunnerLaunch(ctx, vm, impdevv1alpha1.VMPhaseFailed)
+}
+
+// A runner callback can outlive its VM. Always recheck ownership after
+// a conflict, including when a replacement now occupies the same name.
+func (r *ImpVMReconciler) finishRunnerLaunch(ctx context.Context, vm *impdevv1alpha1.ImpVM, phase impdevv1alpha1.VMPhase) (ctrl.Result, error) {
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
+	}
 	key := client.ObjectKeyFromObject(vm)
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		latest := &impdevv1alpha1.ImpVM{}
-		if err := r.Get(ctx, key, latest); err != nil {
+		if err := reader.Get(ctx, key, latest); err != nil {
 			return client.IgnoreNotFound(err)
 		}
+		if vm.UID == "" || latest.UID != vm.UID || !latest.DeletionTimestamp.IsZero() {
+			return nil
+		}
 		switch latest.Status.Phase {
-		case impdevv1alpha1.VMPhaseFailed,
-			impdevv1alpha1.VMPhaseSucceeded,
-			impdevv1alpha1.VMPhaseTerminating:
+		case impdevv1alpha1.VMPhaseFailed, impdevv1alpha1.VMPhaseSucceeded, impdevv1alpha1.VMPhaseRetryExhausted, impdevv1alpha1.VMPhaseTerminating:
 			return nil
 		}
 		base := latest.DeepCopy()
-		latest.Status.Phase = impdevv1alpha1.VMPhaseFailed
+		latest.Status.Phase = phase
 		latest.Status.StartedAt = nil
-		return r.Status().Patch(ctx, latest, client.MergeFrom(base))
+		if phase == impdevv1alpha1.VMPhaseSucceeded {
+			latest.Status.IP = ""
+			latest.Status.RuntimePID = 0
+		}
+		return r.Status().Patch(ctx, latest, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
 	})
 	return ctrl.Result{}, err
 }
@@ -392,7 +400,7 @@ func (r *ImpVMReconciler) handleRunning(ctx context.Context, vm *impdevv1alpha1.
 	if vm.Spec.DesiredState == impdevv1alpha1.VMDesiredStateSuspended {
 		base := vm.DeepCopy()
 		vm.Status.Phase = impdevv1alpha1.VMPhaseSuspending
-		if err := r.Status().Patch(ctx, vm, client.MergeFrom(base)); err != nil {
+		if err := r.Status().Patch(ctx, vm, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
 			if apierrors.IsConflict(err) {
 				return ctrl.Result{Requeue: true}, nil
 			}
@@ -404,6 +412,10 @@ func (r *ImpVMReconciler) handleRunning(ctx context.Context, vm *impdevv1alpha1.
 	// ScaleToZero: poll TAP traffic and auto-suspend after idleTimeout of silence.
 	if vm.Spec.DesiredState == impdevv1alpha1.VMDesiredStateScaleToZero && r.SZ != nil {
 		suspended, err := r.maybeSuspendIdle(ctx, vm)
+		if apierrors.IsConflict(err) {
+			// Re-evaluate the current VM before probing liveness or changing its phase.
+			return ctrl.Result{Requeue: true}, nil
+		}
 		if err != nil {
 			log.Error(err, "ScaleToZero idle probe failed; will retry")
 			return ctrl.Result{RequeueAfter: r.SZ.interval}, nil
@@ -509,9 +521,8 @@ func (r *ImpVMReconciler) runningResult(vm *impdevv1alpha1.ImpVM) ctrl.Result {
 // density this feature targets). The field records when the VM last had traffic
 // before suspending; live activity is observable via /metrics.
 func (r *ImpVMReconciler) maybeSuspendIdle(ctx context.Context, vm *impdevv1alpha1.ImpVM) (bool, error) {
-	key := client.ObjectKeyFromObject(vm)
 	tap := network.TAPName(vmKey(vm))
-	idle, lastActivity, err := r.SZ.observe(key, tap, idleTimeoutOrDefault(vm), time.Now())
+	idle, lastActivity, err := r.SZ.observe(vm, tap, idleTimeoutOrDefault(vm), time.Now())
 	if err != nil {
 		return false, err
 	}
@@ -522,13 +533,32 @@ func (r *ImpVMReconciler) maybeSuspendIdle(ctx context.Context, vm *impdevv1alph
 	t := metav1.NewTime(lastActivity)
 	vm.Status.LastActivityTime = &t
 	vm.Status.Phase = impdevv1alpha1.VMPhaseSuspending
-	if err := r.Status().Patch(ctx, vm, client.MergeFrom(base)); err != nil {
-		if apierrors.IsConflict(err) {
-			return false, nil // requeue re-evaluates
-		}
+	if err := r.Status().Patch(ctx, vm, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
 		return false, err
 	}
 	return true, nil
+}
+
+// A forced finalizer timeout can release this name before or during Stop.
+// Use a fresh object for each read to avoid retaining fields omitted by the API.
+func (r *ImpVMReconciler) vmInPhase(ctx context.Context, vm *impdevv1alpha1.ImpVM, phase impdevv1alpha1.VMPhase) (*impdevv1alpha1.ImpVM, error) {
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
+	}
+	live := &impdevv1alpha1.ImpVM{}
+	if err := reader.Get(ctx, client.ObjectKeyFromObject(vm), live); err != nil {
+		return nil, client.IgnoreNotFound(err)
+	}
+	if live.UID == "" || live.UID != vm.UID || live.Spec.NodeName != r.NodeName ||
+		live.Status.Phase != phase {
+		return nil, nil
+	}
+	if phase == impdevv1alpha1.VMPhaseSuspending &&
+		(live.DeletionTimestamp != nil || live.Status.RuntimePID != vm.Status.RuntimePID) {
+		return nil, nil
+	}
+	return live, nil
 }
 
 func (r *ImpVMReconciler) handleTerminating(ctx context.Context, vm *impdevv1alpha1.ImpVM) (result ctrl.Result, err error) {
@@ -545,9 +575,18 @@ func (r *ImpVMReconciler) handleTerminating(ctx context.Context, vm *impdevv1alp
 		span.End()
 	}()
 
+	vm, err = r.vmInPhase(ctx, vm, impdevv1alpha1.VMPhaseTerminating)
+	if err != nil || vm == nil {
+		return ctrl.Result{}, err
+	}
 	if err = r.Driver.Stop(ctx, vm); err != nil {
 		log.Error(err, "Driver Stop failed — will retry")
 		return ctrl.Result{RequeueAfter: r.retryInterval()}, err
+	}
+
+	vm, err = r.vmInPhase(ctx, vm, impdevv1alpha1.VMPhaseTerminating)
+	if err != nil || vm == nil {
+		return ctrl.Result{}, err
 	}
 
 	if r.Metrics != nil {
@@ -588,6 +627,9 @@ func (r *ImpVMReconciler) handleSuspending(ctx context.Context, vm *impdevv1alph
 		span.End()
 	}()
 
+	if vm.UID == "" {
+		return ctrl.Result{}, errors.New("suspension requires a VM UID")
+	}
 	destDir := r.suspendDirFor(vm)
 	if err = os.MkdirAll(destDir, 0o750); err != nil {
 		return ctrl.Result{}, err
@@ -597,6 +639,12 @@ func (r *ImpVMReconciler) handleSuspending(ctx context.Context, vm *impdevv1alph
 	if _, err = r.Driver.Snapshot(ctx, vm, destDir); err != nil {
 		log.Error(err, "Snapshot failed during suspend — will retry")
 		return ctrl.Result{RequeueAfter: r.retryInterval()}, err
+	}
+
+	// Capture can outlive the original VM. Check before changing routing or stopping it.
+	vm, err = r.vmInPhase(ctx, vm, impdevv1alpha1.VMPhaseSuspending)
+	if err != nil || vm == nil {
+		return ctrl.Result{}, err
 	}
 
 	// Deregister VTEP so other nodes stop routing to the VM about to be stopped —
@@ -616,16 +664,17 @@ func (r *ImpVMReconciler) handleSuspending(ctx context.Context, vm *impdevv1alph
 		return ctrl.Result{RequeueAfter: r.retryInterval()}, err
 	}
 
-	base := vm.DeepCopy()
-	vm.Status.Phase = impdevv1alpha1.VMPhaseSuspended
-	vm.Status.SuspendSnapshotPath = destDir
-	now := metav1.Now()
-	vm.Status.SuspendedAt = &now
-	vm.Status.RuntimePID = 0
-	if err = r.Status().Patch(ctx, vm, client.MergeFrom(base)); err != nil {
-		if apierrors.IsConflict(err) {
-			return ctrl.Result{Requeue: true}, nil
+	// Retry only the acknowledgement. The process has stopped and cannot be snapshotted again.
+	source := vm
+	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		live, readErr := r.vmInPhase(ctx, source, impdevv1alpha1.VMPhaseSuspending)
+		vm = live
+		if readErr != nil || live == nil {
+			return readErr
 		}
+		return r.markSuspended(ctx, live, destDir)
+	})
+	if err != nil || vm == nil {
 		return ctrl.Result{}, err
 	}
 
@@ -636,7 +685,7 @@ func (r *ImpVMReconciler) handleSuspending(ctx context.Context, vm *impdevv1alph
 	// ScaleToZero: register the VM's IP so the activator wakes it on the first
 	// inbound packet. Reset any idle sample so a fresh window applies on resume.
 	if vm.Spec.DesiredState == impdevv1alpha1.VMDesiredStateScaleToZero && r.SZ != nil && vm.Status.IP != "" {
-		r.SZ.reg.register(vm.Status.IP, vm)
+		r.SZ.reg.syncVM(vm, r.NodeName)
 		r.SZ.resetIdle(client.ObjectKeyFromObject(vm))
 	}
 
@@ -644,29 +693,39 @@ func (r *ImpVMReconciler) handleSuspending(ctx context.Context, vm *impdevv1alph
 	return ctrl.Result{}, nil
 }
 
-// handleSuspended holds the VM in the Suspended state until desiredState flips
-// back to Running, at which point it advances to Resuming.
-func (r *ImpVMReconciler) handleSuspended(ctx context.Context, vm *impdevv1alpha1.ImpVM) (ctrl.Result, error) {
-	switch vm.Spec.DesiredState {
-	case impdevv1alpha1.VMDesiredStateSuspended:
-		return ctrl.Result{}, nil // steady state
-	case impdevv1alpha1.VMDesiredStateScaleToZero:
-		// Stay suspended until the activator observes an inbound packet.
-		if r.SZ == nil || !r.SZ.reg.pending(client.ObjectKeyFromObject(vm)) {
-			return ctrl.Result{}, nil
-		}
-		// Wake packet observed — fall through to resume.
-	}
-	// desiredState=Running (explicit resume) or ScaleToZero with a pending wake.
+func (r *ImpVMReconciler) markSuspended(ctx context.Context, vm *impdevv1alpha1.ImpVM, destDir string) error {
 	base := vm.DeepCopy()
-	vm.Status.Phase = impdevv1alpha1.VMPhaseResuming
-	if err := r.Status().Patch(ctx, vm, client.MergeFrom(base)); err != nil {
-		if apierrors.IsConflict(err) {
-			return ctrl.Result{Requeue: true}, nil
-		}
-		return ctrl.Result{}, err
+	vm.Status.Phase = impdevv1alpha1.VMPhaseSuspended
+	vm.Status.SuspendSnapshotPath = destDir
+	vm.Status.ResumeRequest = nil
+	now := metav1.Now()
+	vm.Status.SuspendedAt = &now
+	vm.Status.RuntimePID = 0
+	return r.Status().Patch(ctx, vm, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
+}
+
+// A wake requests capacity. Only the operator can reserve it by changing
+// the phase to Resuming. Persist the request across agent restarts.
+func (r *ImpVMReconciler) handleSuspended(ctx context.Context, vm *impdevv1alpha1.ImpVM) (ctrl.Result, error) {
+	if vm.Status.ResumeRequest.CurrentFor(vm) || vm.Spec.DesiredState == impdevv1alpha1.VMDesiredStateSuspended {
+		return ctrl.Result{}, nil
 	}
-	return ctrl.Result{}, nil
+	if vm.Spec.DesiredState == impdevv1alpha1.VMDesiredStateScaleToZero &&
+		(r.SZ == nil || !r.SZ.reg.pending(client.ObjectKeyFromObject(vm))) {
+		return ctrl.Result{}, nil
+	}
+	if vm.Status.SuspendedAt == nil || vm.Status.SuspendSnapshotPath == "" {
+		return ctrl.Result{}, errors.New("resume requires a saved suspension")
+	}
+	base := vm.DeepCopy()
+	vm.Status.ResumeRequest = &impdevv1alpha1.ResumeRequest{
+		Generation: vm.Generation, NodeName: r.NodeName, SuspendedAt: *vm.Status.SuspendedAt,
+	}
+	return ctrl.Result{}, patchResume(ctx, r.Client, vm, base)
+}
+
+func patchResume(ctx context.Context, c client.Client, vm, base *impdevv1alpha1.ImpVM) error {
+	return c.Status().Patch(ctx, vm, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
 }
 
 // handleResuming restores the VM from its node-local suspend snapshot and brings
@@ -686,9 +745,50 @@ func (r *ImpVMReconciler) handleResuming(ctx context.Context, vm *impdevv1alpha1
 		span.End()
 	}()
 
+	// A cached reconcile event can outlive its assignment or suspend cycle.
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
+	}
+	live := &impdevv1alpha1.ImpVM{}
+	if err := reader.Get(ctx, client.ObjectKeyFromObject(vm), live); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	if live.UID != vm.UID || live.Spec.NodeName != r.NodeName || live.Status.Phase != impdevv1alpha1.VMPhaseResuming ||
+		live.Status.SuspendSnapshotPath != vm.Status.SuspendSnapshotPath || !live.Status.SuspendedAt.Equal(vm.Status.SuspendedAt) {
+		return ctrl.Result{}, nil
+	}
+	if !live.Status.ResumeRequest.CurrentFor(live) {
+		return ctrl.Result{}, errors.New("restore needs current operator admission")
+	}
+	// Admission can outlive the deadline. Leave the slot and snapshot for
+	// expiry cleanup, even if an earlier Start lost its reply.
+	if ttl := live.Spec.ExpireAfter; ttl != nil && ttl.Duration > 0 && live.Status.RunningAt != nil {
+		deadline := live.Status.RunningAt.Add(ttl.Duration)
+		if expiry := live.Status.ExpiresAt; expiry != nil {
+			deadline = expiry.Time
+		}
+		if !time.Now().Before(deadline) {
+			return ctrl.Result{}, nil
+		}
+	}
+	vm = live
+
 	// Start restores from status.suspendSnapshotPath (set on suspend).
 	pid, err := r.Driver.Start(ctx, vm)
 	if err != nil {
+		// A lost RPC response may hide a live VM. Keep the reservation
+		// until the runtime positively confirms a failed start left no guest.
+		var failure interface{ RestoreStopped() bool }
+		if errors.As(err, &failure) && failure.RestoreStopped() {
+			base := vm.DeepCopy()
+			retry := metav1.NewTime(time.Now().Add(r.retryInterval()))
+			vm.Status.Phase = impdevv1alpha1.VMPhaseSuspended
+			vm.Status.ResumeRequest.RetryAfter = &retry
+			if patchErr := patchResume(ctx, r.Client, vm, base); patchErr != nil {
+				return ctrl.Result{}, errors.Join(err, patchErr)
+			}
+		}
 		log.Error(err, "Driver Start failed during resume")
 		return ctrl.Result{}, err
 	}
@@ -697,6 +797,11 @@ func (r *ImpVMReconciler) handleResuming(ctx context.Context, vm *impdevv1alpha1
 	if err != nil {
 		log.Error(err, "Driver Inspect after resume failed")
 		return ctrl.Result{}, err
+	}
+	// Start and Inspect are separate calls. Keep the grant and snapshot
+	// until the runtime confirms the same live process.
+	if !state.Running || pid <= 0 || state.PID != pid {
+		return ctrl.Result{}, errors.New("restore not confirmed: runtime must report the same live PID returned by Start")
 	}
 
 	base := vm.DeepCopy()
@@ -707,7 +812,8 @@ func (r *ImpVMReconciler) handleResuming(ctx context.Context, vm *impdevv1alpha1
 	// rather than resuming from a now-stale snapshot.
 	vm.Status.SuspendSnapshotPath = ""
 	vm.Status.SuspendedAt = nil
-	if err = r.Status().Patch(ctx, vm, client.MergeFrom(base)); err != nil {
+	vm.Status.ResumeRequest = nil
+	if err = patchResume(ctx, r.Client, vm, base); err != nil {
 		if apierrors.IsConflict(err) {
 			return ctrl.Result{Requeue: true}, nil
 		}
@@ -776,7 +882,7 @@ func (r *ImpVMReconciler) clearOwnership(ctx context.Context, vm *impdevv1alpha1
 	vm.Status.NodeName = ""
 	vm.Status.IP = ""
 	vm.Status.RuntimePID = 0
-	if err := r.Status().Patch(ctx, vm, client.MergeFrom(base)); err != nil {
+	if err := r.Status().Patch(ctx, vm, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{}, nil
@@ -829,7 +935,7 @@ func (r *ImpVMReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.SZ != nil {
 		b = b.WatchesRawSource(source.Channel(r.SZ.reg.events, &handler.EnqueueRequestForObject{}))
 		if r.SZ.src != nil {
-			if err := mgr.Add(&activator{src: r.SZ.src, reg: r.SZ.reg}); err != nil {
+			if err := mgr.Add(&activator{src: r.SZ.src, reg: r.SZ.reg, reader: mgr.GetCache(), node: r.NodeName}); err != nil {
 				return err
 			}
 		}

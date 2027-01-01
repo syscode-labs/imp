@@ -236,3 +236,78 @@ func TestImpNetworkAttachment_PendsUntilVMScheduled(t *testing.T) {
 		t.Errorf("reason = %+v, want WaitingForSchedule", cond)
 	}
 }
+
+func TestImpNetworkAttachment_RechecksSandboxOwnership(t *testing.T) {
+	for _, tt := range []struct {
+		name                string
+		initiallyAuthorized bool
+		unscheduled         bool
+		label               string
+	}{
+		{name: "VM appears after admission", label: "demo"},
+		{name: "empty owner label before scheduling", unscheduled: true},
+		{name: "authorized VM becomes sandbox owned", initiallyAuthorized: true, label: "demo"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			att := attRequest("tiny-vm")
+			vm := scheduledVM(att.Spec.VMRef.Name)
+			scheme := runtime.NewScheme()
+			if err := impdevv1alpha1.AddToScheme(scheme); err != nil {
+				t.Fatal(err)
+			}
+			c := fake.NewClientBuilder().WithScheme(scheme).
+				WithStatusSubresource(att).
+				WithObjects(att, attConfigDef("lab-lan", 100), attNodeProfile("node-a")).Build()
+			r := &ImpNetworkAttachmentReconciler{Client: c, Scheme: scheme}
+			want := impdevv1alpha1.AttachmentPhasePending
+			if tt.initiallyAuthorized {
+				if err := c.Create(ctx, vm); err != nil {
+					t.Fatal(err)
+				}
+				want = impdevv1alpha1.AttachmentPhaseAuthorized
+			}
+			runReconcile(t, r, att)
+			key := client.ObjectKeyFromObject(att)
+			if err := c.Get(ctx, key, att); err != nil {
+				t.Fatal(err)
+			}
+			if att.Status.Phase != want {
+				t.Fatalf("initial phase = %s, want %s", att.Status.Phase, want)
+			}
+
+			if tt.unscheduled {
+				vm.Status.NodeName = ""
+			}
+			vm.Labels = map[string]string{"sandbox.imp.dev/owner": tt.label}
+			if tt.initiallyAuthorized {
+				if err := c.Update(ctx, vm); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := c.Create(ctx, vm); err != nil {
+				t.Fatal(err)
+			}
+			requests := attachmentsForVM(c)(ctx, vm)
+			if len(requests) != 1 || requests[0].NamespacedName != key {
+				t.Fatalf("unexpected requests for VM change: %v", requests)
+			}
+			runReconcile(t, r, att)
+			if err := c.Get(ctx, key, att); err != nil {
+				t.Fatal(err)
+			}
+			cond := authorizedCondition(att)
+			if att.Status.Phase != impdevv1alpha1.AttachmentPhaseDenied || cond == nil ||
+				cond.Status != metav1.ConditionFalse || cond.Reason != "SandboxOwned" {
+				t.Fatalf("expected sandbox denial, got %s, %+v", att.Status.Phase, cond)
+			}
+			version := att.ResourceVersion
+			runReconcile(t, r, att)
+			if err := c.Get(ctx, key, att); err != nil {
+				t.Fatal(err)
+			}
+			if version != att.ResourceVersion {
+				t.Error("duplicate denial rewrote status")
+			}
+		})
+	}
+}

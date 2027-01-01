@@ -12,6 +12,7 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
+	"golang.org/x/sys/unix"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -56,7 +57,7 @@ func (r *ImpVMSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		base := snap.DeepCopy()
 		snap.Status.Phase = "Failed"
 		snap.Status.TerminatedAt = &now
-		return ctrl.Result{}, r.Status().Patch(ctx, snap, client.MergeFrom(base))
+		return ctrl.Result{}, r.Status().Patch(ctx, snap, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
 	}
 	if vm.Spec.NodeName != r.NodeName {
 		return ctrl.Result{}, nil
@@ -77,7 +78,7 @@ func (r *ImpVMSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	if snap.Status.Phase != "Running" {
 		base := snap.DeepCopy()
 		snap.Status.Phase = "Running"
-		if err = r.Status().Patch(ctx, snap, client.MergeFrom(base)); err != nil {
+		if err = r.Status().Patch(ctx, snap, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
@@ -100,7 +101,7 @@ func (r *ImpVMSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			snap.Status.SnapshotPath = execResult.path
 		}
 	}
-	return ctrl.Result{}, r.Status().Patch(ctx, snap, client.MergeFrom(base))
+	return ctrl.Result{}, r.Status().Patch(ctx, snap, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
 }
 
 type snapExecResult struct {
@@ -122,7 +123,7 @@ func (r *ImpVMSnapshotReconciler) executeSnapshot(ctx context.Context, snap *imp
 
 	switch snap.Spec.Storage.Type {
 	case "node-local":
-		return r.storeNodeLocal(snap, sr)
+		return storeNodeLocal(snap, tmpDir)
 	case "oci-registry":
 		return r.pushOCI(ctx, snap, vm, sr)
 	default:
@@ -130,20 +131,29 @@ func (r *ImpVMSnapshotReconciler) executeSnapshot(ctx context.Context, snap *imp
 	}
 }
 
-func (r *ImpVMSnapshotReconciler) storeNodeLocal(snap *impdevv1alpha1.ImpVMSnapshot, sr SnapshotResult) (snapExecResult, error) {
+func storeNodeLocal(snap *impdevv1alpha1.ImpVMSnapshot, staging string) (snapExecResult, error) {
+	// Only publish a complete capture from the private directory we created.
+	for _, name := range []string{"vm.state", "vm.mem", "vm.state.rootfs"} {
+		info, err := os.Lstat(filepath.Join(staging, name))
+		if err != nil {
+			return snapExecResult{}, fmt.Errorf("inspect snapshot file %s: %w", name, err)
+		}
+		if !info.Mode().IsRegular() || info.Size() == 0 {
+			return snapExecResult{}, fmt.Errorf("snapshot file %s must be a non-empty regular file", name)
+		}
+	}
+
 	basePath := "/var/lib/imp/snapshots"
 	if snap.Spec.Storage.NodeLocal != nil && snap.Spec.Storage.NodeLocal.Path != "" {
 		basePath = snap.Spec.Storage.NodeLocal.Path
 	}
 	destDir := filepath.Join(basePath, snap.Namespace, snap.Labels[impdevv1alpha1.LabelSnapshotParent], snap.Name)
-	if err := os.MkdirAll(destDir, 0o750); err != nil {
-		return snapExecResult{}, fmt.Errorf("mkdir %s: %w", destDir, err)
+	if err := os.MkdirAll(filepath.Dir(destDir), 0o750); err != nil {
+		return snapExecResult{}, fmt.Errorf("create snapshot parent: %w", err)
 	}
-	for _, src := range []string{sr.StatePath, sr.MemPath} {
-		dest := filepath.Join(destDir, filepath.Base(src))
-		if err := os.Rename(src, dest); err != nil {
-			return snapExecResult{}, fmt.Errorf("move %s: %w", src, err)
-		}
+	// Never mix generations or overwrite an earlier capture, even on a retry.
+	if err := unix.Renameat2(unix.AT_FDCWD, staging, unix.AT_FDCWD, destDir, unix.RENAME_NOREPLACE); err != nil {
+		return snapExecResult{}, fmt.Errorf("publish node-local snapshot %s: %w", destDir, err)
 	}
 	return snapExecResult{path: destDir}, nil
 }

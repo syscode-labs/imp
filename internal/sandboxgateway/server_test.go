@@ -3,10 +3,13 @@ package sandboxgateway
 import (
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -55,7 +58,21 @@ func TestAuthorize_missingAndBadMetadata(t *testing.T) {
 }
 
 // fakeGuest is a minimal guest SandboxControl server for proxy tests.
+type guestListener struct {
+	net.Listener
+	connections *atomic.Int32
+}
+
+func (l guestListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err == nil {
+		l.connections.Add(1)
+	}
+	return conn, err
+}
+
 type fakeGuest struct {
+	connections atomic.Int32
 	sandboxpb.UnimplementedSandboxControlServer
 	token   string
 	gotPath string
@@ -92,16 +109,22 @@ func startStack(t *testing.T, guest *fakeGuest) gwpb.SandboxGatewayClient {
 	t.Cleanup(func() { _ = os.RemoveAll(socketDir) })
 	vmSocket := VSOCKPath(socketDir, "ns1", "vm1")
 
-	guestLis, err := net.Listen("unix", vmSocket)
+	unixLis, err := net.Listen("unix", vmSocket)
+	guestLis := proxyListener{unixLis}
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = guestLis.Close() })
 	gs := grpc.NewServer()
 	sandboxpb.RegisterSandboxControlServer(gs, guest)
-	go func() { _ = gs.Serve(guestLis) }()
+	go func() { _ = gs.Serve(guestListener{guestLis, &guest.connections}) }()
 
 	srv, err := NewServer(Options{SocketDir: socketDir, HMACKey: []byte(testKey)})
 	require.NoError(t, err)
 
+	return gatewayClient(t, srv)
+}
+
+func gatewayClient(t *testing.T, srv *Server) gwpb.SandboxGatewayClient {
+	t.Helper()
 	bufLis := bufconn.Listen(1 << 20)
 	gw := grpc.NewServer(
 		grpc.ChainUnaryInterceptor(srv.AuthUnary),
@@ -134,7 +157,8 @@ func authed(ctx context.Context, uid, namespace, vmName string) context.Context 
 }
 
 func TestGateway_endToEndExecAndFiles(t *testing.T) {
-	client := startStack(t, &fakeGuest{token: GuestToken([]byte(testKey), "uid1", "ns1", "vm1")})
+	guest := &fakeGuest{token: GuestToken([]byte(testKey), "uid1", "ns1", "vm1")}
+	client := startStack(t, guest)
 	ctx := authed(context.Background(), "uid1", "ns1", "vm1")
 
 	stream, err := client.Exec(ctx, &gwpb.ExecRequest{
@@ -162,6 +186,7 @@ func TestGateway_endToEndExecAndFiles(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Equal(t, int64(3), w.GetBytesWritten())
+	assert.Positive(t, guest.connections.Load())
 }
 
 func TestGateway_unauthenticatedRejectedBeforeGuest(t *testing.T) {
@@ -185,19 +210,38 @@ func TestGateway_unauthenticatedRejectedBeforeGuest(t *testing.T) {
 }
 
 func TestGateway_crossSandboxVMRefRejected(t *testing.T) {
-	client := startStack(t, &fakeGuest{token: "unused"})
-	ctx := authed(context.Background(), "uid-a", "ns-a", "sandbox-a")
-	victim := &gwpb.VMRef{Namespace: "ns-b", VmName: "sandbox-b"}
+	guest := &fakeGuest{token: "unused"}
+	client := startStack(t, guest)
+	// Target the live guest socket, changing only one signed field at a time.
+	victim := &gwpb.VMRef{Namespace: "ns1", VmName: "vm1"}
+	for _, tc := range []struct{ name, namespace, vm string }{
+		{"other namespace", "ns2", "vm1"},
+		{"other VM", "ns1", "vm2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := authed(t.Context(), "uid-a", tc.namespace, tc.vm)
+			denied := func(method string, err error) {
+				t.Helper()
+				assert.Equal(t, codes.PermissionDenied, status.Code(err), method)
+				require.Zero(t, guest.connections.Load(), "%s opened a guest socket", method)
+			}
 
-	// File RPCs share requireVM; a token scoped to sandbox-a must not reach
-	// sandbox-b even if both sockets are hosted by this gateway node.
-	_, err := client.ReadFile(ctx, &gwpb.ReadFileRequest{Vm: victim, Path: "/tmp/x"})
-	assert.Equal(t, codes.PermissionDenied, status.Code(err))
-
-	stream, err := client.Exec(ctx, &gwpb.ExecRequest{Vm: victim, Command: []string{"id"}})
-	require.NoError(t, err)
-	_, err = stream.Recv()
-	assert.Equal(t, codes.PermissionDenied, status.Code(err))
+			stream, err := client.Exec(ctx, &gwpb.ExecRequest{Vm: victim, Command: []string{"id"}})
+			require.NoError(t, err)
+			_, err = stream.Recv()
+			denied("Exec", err)
+			_, err = client.ReadFile(ctx, &gwpb.ReadFileRequest{Vm: victim, Path: "/tmp/x"})
+			denied("ReadFile", err)
+			_, err = client.WriteFile(ctx, &gwpb.WriteFileRequest{Vm: victim, Path: "/tmp/x", Content: []byte("x")})
+			denied("WriteFile", err)
+			_, err = client.ListDir(ctx, &gwpb.ListDirRequest{Vm: victim, Path: "/tmp"})
+			denied("ListDir", err)
+			_, err = client.Stat(ctx, &gwpb.StatRequest{Vm: victim, Path: "/tmp/x"})
+			denied("Stat", err)
+			_, err = client.Remove(ctx, &gwpb.RemoveRequest{Vm: victim, Path: "/tmp/x"})
+			denied("Remove", err)
+		})
+	}
 }
 
 func TestGateway_guestSocketAbsent(t *testing.T) {
@@ -246,4 +290,34 @@ func TestGateway_healthAndReflectionAuthGated(t *testing.T) {
 	hc := grpc_health_v1.NewHealthClient(conn)
 	_, err = hc.Check(context.Background(), &grpc_health_v1.HealthCheckRequest{})
 	assert.Equal(t, codes.Unauthenticated, status.Code(err))
+}
+
+// proxyListener requires the same handshake as the Firecracker host socket
+// before handing the stream to the fake guest service.
+type proxyListener struct{ net.Listener }
+
+func (l proxyListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	if err = conn.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	const req = "CONNECT 10000\n"
+	buf := make([]byte, len(req))
+	if _, err = io.ReadFull(conn, buf); err != nil || string(buf) != req {
+		_ = conn.Close()
+		return nil, fmt.Errorf("expected Firecracker CONNECT on the guest control port")
+	}
+	if _, err = io.WriteString(conn, "OK 40792\n"); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if err = conn.SetDeadline(time.Time{}); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return conn, nil
 }

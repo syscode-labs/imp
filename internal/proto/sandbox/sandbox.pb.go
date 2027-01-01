@@ -72,6 +72,7 @@ func (x *OpenSessionRequest) GetToken() string {
 type OpenSessionResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	SessionId     string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	ExecStream    bool                   `protobuf:"varint,2,opt,name=exec_stream,json=execStream,proto3" json:"exec_stream,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -111,6 +112,13 @@ func (x *OpenSessionResponse) GetSessionId() string {
 		return x.SessionId
 	}
 	return ""
+}
+
+func (x *OpenSessionResponse) GetExecStream() bool {
+	if x != nil {
+		return x.ExecStream
+	}
+	return false
 }
 
 type CloseSessionRequest struct {
@@ -254,10 +262,12 @@ func (x *ExecRequest) GetTimeoutSeconds() int32 {
 }
 
 type ExecResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	ExitCode      int32                  `protobuf:"varint,1,opt,name=exit_code,json=exitCode,proto3" json:"exit_code,omitempty"`
-	Stdout        string                 `protobuf:"bytes,2,opt,name=stdout,proto3" json:"stdout,omitempty"`
-	Stderr        string                 `protobuf:"bytes,3,opt,name=stderr,proto3" json:"stderr,omitempty"`
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	ExitCode int32                  `protobuf:"varint,1,opt,name=exit_code,json=exitCode,proto3" json:"exit_code,omitempty"`
+	Stdout   string                 `protobuf:"bytes,2,opt,name=stdout,proto3" json:"stdout,omitempty"`
+	Stderr   string                 `protobuf:"bytes,3,opt,name=stderr,proto3" json:"stderr,omitempty"`
+	// Only ExecStream sets final. Earlier messages contain UTF-8 output.
+	Final         bool `protobuf:"varint,4,opt,name=final,proto3" json:"final,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -311,6 +321,13 @@ func (x *ExecResponse) GetStderr() string {
 		return x.Stderr
 	}
 	return ""
+}
+
+func (x *ExecResponse) GetFinal() bool {
+	if x != nil {
+		return x.Final
+	}
+	return false
 }
 
 // MaxPayloadBytes is the hard cap the guest enforces on ReadFile/WriteFile
@@ -927,16 +944,383 @@ func (*RemoveResponse) Descriptor() ([]byte, []int) {
 	return file_sandbox_sandbox_proto_rawDescGZIP(), []int{16}
 }
 
+// The first frame carries the target, path and total size without content.
+// Subsequent frames carry only content, in order. Half-close to commit.
+type UploadFileRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	SessionId     string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	Path          string                 `protobuf:"bytes,2,opt,name=path,proto3" json:"path,omitempty"`
+	Size          int64                  `protobuf:"varint,3,opt,name=size,proto3" json:"size,omitempty"`
+	Content       []byte                 `protobuf:"bytes,4,opt,name=content,proto3" json:"content,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *UploadFileRequest) Reset() {
+	*x = UploadFileRequest{}
+	mi := &file_sandbox_sandbox_proto_msgTypes[17]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *UploadFileRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*UploadFileRequest) ProtoMessage() {}
+
+func (x *UploadFileRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_sandbox_sandbox_proto_msgTypes[17]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use UploadFileRequest.ProtoReflect.Descriptor instead.
+func (*UploadFileRequest) Descriptor() ([]byte, []int) {
+	return file_sandbox_sandbox_proto_rawDescGZIP(), []int{17}
+}
+
+func (x *UploadFileRequest) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+func (x *UploadFileRequest) GetPath() string {
+	if x != nil {
+		return x.Path
+	}
+	return ""
+}
+
+func (x *UploadFileRequest) GetSize() int64 {
+	if x != nil {
+		return x.Size
+	}
+	return 0
+}
+
+func (x *UploadFileRequest) GetContent() []byte {
+	if x != nil {
+		return x.Content
+	}
+	return nil
+}
+
+// Start with a target, command and dimensions. Then send input or a resize.
+type TerminalRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	SessionId     string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	Command       []string               `protobuf:"bytes,2,rep,name=command,proto3" json:"command,omitempty"`
+	Rows          uint32                 `protobuf:"varint,3,opt,name=rows,proto3" json:"rows,omitempty"`
+	Cols          uint32                 `protobuf:"varint,4,opt,name=cols,proto3" json:"cols,omitempty"`
+	Input         []byte                 `protobuf:"bytes,5,opt,name=input,proto3" json:"input,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TerminalRequest) Reset() {
+	*x = TerminalRequest{}
+	mi := &file_sandbox_sandbox_proto_msgTypes[18]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TerminalRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TerminalRequest) ProtoMessage() {}
+
+func (x *TerminalRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_sandbox_sandbox_proto_msgTypes[18]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TerminalRequest.ProtoReflect.Descriptor instead.
+func (*TerminalRequest) Descriptor() ([]byte, []int) {
+	return file_sandbox_sandbox_proto_rawDescGZIP(), []int{18}
+}
+
+func (x *TerminalRequest) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+func (x *TerminalRequest) GetCommand() []string {
+	if x != nil {
+		return x.Command
+	}
+	return nil
+}
+
+func (x *TerminalRequest) GetRows() uint32 {
+	if x != nil {
+		return x.Rows
+	}
+	return 0
+}
+
+func (x *TerminalRequest) GetCols() uint32 {
+	if x != nil {
+		return x.Cols
+	}
+	return 0
+}
+
+func (x *TerminalRequest) GetInput() []byte {
+	if x != nil {
+		return x.Input
+	}
+	return nil
+}
+
+// A terminal combines stdout and stderr. Only the final frame has an exit code.
+type TerminalFrame struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Output        []byte                 `protobuf:"bytes,1,opt,name=output,proto3" json:"output,omitempty"`
+	ExitCode      int32                  `protobuf:"varint,2,opt,name=exit_code,json=exitCode,proto3" json:"exit_code,omitempty"`
+	Final         bool                   `protobuf:"varint,3,opt,name=final,proto3" json:"final,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TerminalFrame) Reset() {
+	*x = TerminalFrame{}
+	mi := &file_sandbox_sandbox_proto_msgTypes[19]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TerminalFrame) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TerminalFrame) ProtoMessage() {}
+
+func (x *TerminalFrame) ProtoReflect() protoreflect.Message {
+	mi := &file_sandbox_sandbox_proto_msgTypes[19]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TerminalFrame.ProtoReflect.Descriptor instead.
+func (*TerminalFrame) Descriptor() ([]byte, []int) {
+	return file_sandbox_sandbox_proto_rawDescGZIP(), []int{19}
+}
+
+func (x *TerminalFrame) GetOutput() []byte {
+	if x != nil {
+		return x.Output
+	}
+	return nil
+}
+
+func (x *TerminalFrame) GetExitCode() int32 {
+	if x != nil {
+		return x.ExitCode
+	}
+	return 0
+}
+
+func (x *TerminalFrame) GetFinal() bool {
+	if x != nil {
+		return x.Final
+	}
+	return false
+}
+
+// Keep the owning stream open. A final event also reports cancellation.
+type ProcessEvent struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Handle        string                 `protobuf:"bytes,1,opt,name=handle,proto3" json:"handle,omitempty"`
+	Final         bool                   `protobuf:"varint,2,opt,name=final,proto3" json:"final,omitempty"`
+	ExitCode      int32                  `protobuf:"varint,3,opt,name=exit_code,json=exitCode,proto3" json:"exit_code,omitempty"`
+	Canceled      bool                   `protobuf:"varint,4,opt,name=canceled,proto3" json:"canceled,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ProcessEvent) Reset() {
+	*x = ProcessEvent{}
+	mi := &file_sandbox_sandbox_proto_msgTypes[20]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ProcessEvent) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ProcessEvent) ProtoMessage() {}
+
+func (x *ProcessEvent) ProtoReflect() protoreflect.Message {
+	mi := &file_sandbox_sandbox_proto_msgTypes[20]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ProcessEvent.ProtoReflect.Descriptor instead.
+func (*ProcessEvent) Descriptor() ([]byte, []int) {
+	return file_sandbox_sandbox_proto_rawDescGZIP(), []int{20}
+}
+
+func (x *ProcessEvent) GetHandle() string {
+	if x != nil {
+		return x.Handle
+	}
+	return ""
+}
+
+func (x *ProcessEvent) GetFinal() bool {
+	if x != nil {
+		return x.Final
+	}
+	return false
+}
+
+func (x *ProcessEvent) GetExitCode() int32 {
+	if x != nil {
+		return x.ExitCode
+	}
+	return 0
+}
+
+func (x *ProcessEvent) GetCanceled() bool {
+	if x != nil {
+		return x.Canceled
+	}
+	return false
+}
+
+type CancelProcessRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	SessionId     string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	Handle        string                 `protobuf:"bytes,2,opt,name=handle,proto3" json:"handle,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CancelProcessRequest) Reset() {
+	*x = CancelProcessRequest{}
+	mi := &file_sandbox_sandbox_proto_msgTypes[21]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CancelProcessRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CancelProcessRequest) ProtoMessage() {}
+
+func (x *CancelProcessRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_sandbox_sandbox_proto_msgTypes[21]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CancelProcessRequest.ProtoReflect.Descriptor instead.
+func (*CancelProcessRequest) Descriptor() ([]byte, []int) {
+	return file_sandbox_sandbox_proto_rawDescGZIP(), []int{21}
+}
+
+func (x *CancelProcessRequest) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+func (x *CancelProcessRequest) GetHandle() string {
+	if x != nil {
+		return x.Handle
+	}
+	return ""
+}
+
+type CancelProcessResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CancelProcessResponse) Reset() {
+	*x = CancelProcessResponse{}
+	mi := &file_sandbox_sandbox_proto_msgTypes[22]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CancelProcessResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CancelProcessResponse) ProtoMessage() {}
+
+func (x *CancelProcessResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_sandbox_sandbox_proto_msgTypes[22]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CancelProcessResponse.ProtoReflect.Descriptor instead.
+func (*CancelProcessResponse) Descriptor() ([]byte, []int) {
+	return file_sandbox_sandbox_proto_rawDescGZIP(), []int{22}
+}
+
 var File_sandbox_sandbox_proto protoreflect.FileDescriptor
 
 const file_sandbox_sandbox_proto_rawDesc = "" +
 	"\n" +
 	"\x15sandbox/sandbox.proto\x12\asandbox\"*\n" +
 	"\x12OpenSessionRequest\x12\x14\n" +
-	"\x05token\x18\x01 \x01(\tR\x05token\"4\n" +
+	"\x05token\x18\x01 \x01(\tR\x05token\"U\n" +
 	"\x13OpenSessionResponse\x12\x1d\n" +
 	"\n" +
-	"session_id\x18\x01 \x01(\tR\tsessionId\"4\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1f\n" +
+	"\vexec_stream\x18\x02 \x01(\bR\n" +
+	"execStream\"4\n" +
 	"\x13CloseSessionRequest\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\"\x16\n" +
@@ -945,11 +1329,12 @@ const file_sandbox_sandbox_proto_rawDesc = "" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x18\n" +
 	"\acommand\x18\x02 \x03(\tR\acommand\x12'\n" +
-	"\x0ftimeout_seconds\x18\x03 \x01(\x05R\x0etimeoutSeconds\"[\n" +
+	"\x0ftimeout_seconds\x18\x03 \x01(\x05R\x0etimeoutSeconds\"q\n" +
 	"\fExecResponse\x12\x1b\n" +
 	"\texit_code\x18\x01 \x01(\x05R\bexitCode\x12\x16\n" +
 	"\x06stdout\x18\x02 \x01(\tR\x06stdout\x12\x16\n" +
-	"\x06stderr\x18\x03 \x01(\tR\x06stderr\"D\n" +
+	"\x06stderr\x18\x03 \x01(\tR\x06stderr\x12\x14\n" +
+	"\x05final\x18\x04 \x01(\bR\x05final\"D\n" +
 	"\x0fReadFileRequest\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x12\n" +
@@ -992,16 +1377,52 @@ const file_sandbox_sandbox_proto_rawDesc = "" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12\x1c\n" +
 	"\trecursive\x18\x03 \x01(\bR\trecursive\"\x10\n" +
-	"\x0eRemoveResponse2\x8f\x04\n" +
+	"\x0eRemoveResponse\"t\n" +
+	"\x11UploadFileRequest\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x12\n" +
+	"\x04path\x18\x02 \x01(\tR\x04path\x12\x12\n" +
+	"\x04size\x18\x03 \x01(\x03R\x04size\x12\x18\n" +
+	"\acontent\x18\x04 \x01(\fR\acontent\"\x88\x01\n" +
+	"\x0fTerminalRequest\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x18\n" +
+	"\acommand\x18\x02 \x03(\tR\acommand\x12\x12\n" +
+	"\x04rows\x18\x03 \x01(\rR\x04rows\x12\x12\n" +
+	"\x04cols\x18\x04 \x01(\rR\x04cols\x12\x14\n" +
+	"\x05input\x18\x05 \x01(\fR\x05input\"Z\n" +
+	"\rTerminalFrame\x12\x16\n" +
+	"\x06output\x18\x01 \x01(\fR\x06output\x12\x1b\n" +
+	"\texit_code\x18\x02 \x01(\x05R\bexitCode\x12\x14\n" +
+	"\x05final\x18\x03 \x01(\bR\x05final\"u\n" +
+	"\fProcessEvent\x12\x16\n" +
+	"\x06handle\x18\x01 \x01(\tR\x06handle\x12\x14\n" +
+	"\x05final\x18\x02 \x01(\bR\x05final\x12\x1b\n" +
+	"\texit_code\x18\x03 \x01(\x05R\bexitCode\x12\x1a\n" +
+	"\bcanceled\x18\x04 \x01(\bR\bcanceled\"M\n" +
+	"\x14CancelProcessRequest\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x16\n" +
+	"\x06handle\x18\x02 \x01(\tR\x06handle\"\x17\n" +
+	"\x15CancelProcessResponse2\xaa\a\n" +
 	"\x0eSandboxControl\x12H\n" +
 	"\vOpenSession\x12\x1b.sandbox.OpenSessionRequest\x1a\x1c.sandbox.OpenSessionResponse\x12K\n" +
 	"\fCloseSession\x12\x1c.sandbox.CloseSessionRequest\x1a\x1d.sandbox.CloseSessionResponse\x123\n" +
-	"\x04Exec\x12\x14.sandbox.ExecRequest\x1a\x15.sandbox.ExecResponse\x12?\n" +
+	"\x04Exec\x12\x14.sandbox.ExecRequest\x1a\x15.sandbox.ExecResponse\x12;\n" +
+	"\n" +
+	"ExecStream\x12\x14.sandbox.ExecRequest\x1a\x15.sandbox.ExecResponse0\x01\x12?\n" +
 	"\bReadFile\x12\x18.sandbox.ReadFileRequest\x1a\x19.sandbox.ReadFileResponse\x12B\n" +
 	"\tWriteFile\x12\x19.sandbox.WriteFileRequest\x1a\x1a.sandbox.WriteFileResponse\x12<\n" +
 	"\aListDir\x12\x17.sandbox.ListDirRequest\x1a\x18.sandbox.ListDirResponse\x123\n" +
 	"\x04Stat\x12\x14.sandbox.StatRequest\x1a\x15.sandbox.StatResponse\x129\n" +
-	"\x06Remove\x12\x16.sandbox.RemoveRequest\x1a\x17.sandbox.RemoveResponseB|\n" +
+	"\x06Remove\x12\x16.sandbox.RemoveRequest\x1a\x17.sandbox.RemoveResponse\x12F\n" +
+	"\n" +
+	"UploadFile\x12\x1a.sandbox.UploadFileRequest\x1a\x1a.sandbox.WriteFileResponse(\x01\x12E\n" +
+	"\fDownloadFile\x12\x18.sandbox.ReadFileRequest\x1a\x19.sandbox.ReadFileResponse0\x01\x12@\n" +
+	"\bTerminal\x12\x18.sandbox.TerminalRequest\x1a\x16.sandbox.TerminalFrame(\x010\x01\x12;\n" +
+	"\n" +
+	"RunProcess\x12\x14.sandbox.ExecRequest\x1a\x15.sandbox.ProcessEvent0\x01\x12N\n" +
+	"\rCancelProcess\x12\x1d.sandbox.CancelProcessRequest\x1a\x1e.sandbox.CancelProcessResponseB|\n" +
 	"\vcom.sandboxB\fSandboxProtoP\x01Z#github.com/syscode-labs/imp/sandbox\xa2\x02\x03SXX\xaa\x02\aSandbox\xca\x02\aSandbox\xe2\x02\x13Sandbox\\GPBMetadata\xea\x02\aSandboxb\x06proto3"
 
 var (
@@ -1016,46 +1437,64 @@ func file_sandbox_sandbox_proto_rawDescGZIP() []byte {
 	return file_sandbox_sandbox_proto_rawDescData
 }
 
-var file_sandbox_sandbox_proto_msgTypes = make([]protoimpl.MessageInfo, 17)
+var file_sandbox_sandbox_proto_msgTypes = make([]protoimpl.MessageInfo, 23)
 var file_sandbox_sandbox_proto_goTypes = []any{
-	(*OpenSessionRequest)(nil),   // 0: sandbox.OpenSessionRequest
-	(*OpenSessionResponse)(nil),  // 1: sandbox.OpenSessionResponse
-	(*CloseSessionRequest)(nil),  // 2: sandbox.CloseSessionRequest
-	(*CloseSessionResponse)(nil), // 3: sandbox.CloseSessionResponse
-	(*ExecRequest)(nil),          // 4: sandbox.ExecRequest
-	(*ExecResponse)(nil),         // 5: sandbox.ExecResponse
-	(*ReadFileRequest)(nil),      // 6: sandbox.ReadFileRequest
-	(*ReadFileResponse)(nil),     // 7: sandbox.ReadFileResponse
-	(*WriteFileRequest)(nil),     // 8: sandbox.WriteFileRequest
-	(*WriteFileResponse)(nil),    // 9: sandbox.WriteFileResponse
-	(*ListDirRequest)(nil),       // 10: sandbox.ListDirRequest
-	(*ListDirResponse)(nil),      // 11: sandbox.ListDirResponse
-	(*FileEntry)(nil),            // 12: sandbox.FileEntry
-	(*StatRequest)(nil),          // 13: sandbox.StatRequest
-	(*StatResponse)(nil),         // 14: sandbox.StatResponse
-	(*RemoveRequest)(nil),        // 15: sandbox.RemoveRequest
-	(*RemoveResponse)(nil),       // 16: sandbox.RemoveResponse
+	(*OpenSessionRequest)(nil),    // 0: sandbox.OpenSessionRequest
+	(*OpenSessionResponse)(nil),   // 1: sandbox.OpenSessionResponse
+	(*CloseSessionRequest)(nil),   // 2: sandbox.CloseSessionRequest
+	(*CloseSessionResponse)(nil),  // 3: sandbox.CloseSessionResponse
+	(*ExecRequest)(nil),           // 4: sandbox.ExecRequest
+	(*ExecResponse)(nil),          // 5: sandbox.ExecResponse
+	(*ReadFileRequest)(nil),       // 6: sandbox.ReadFileRequest
+	(*ReadFileResponse)(nil),      // 7: sandbox.ReadFileResponse
+	(*WriteFileRequest)(nil),      // 8: sandbox.WriteFileRequest
+	(*WriteFileResponse)(nil),     // 9: sandbox.WriteFileResponse
+	(*ListDirRequest)(nil),        // 10: sandbox.ListDirRequest
+	(*ListDirResponse)(nil),       // 11: sandbox.ListDirResponse
+	(*FileEntry)(nil),             // 12: sandbox.FileEntry
+	(*StatRequest)(nil),           // 13: sandbox.StatRequest
+	(*StatResponse)(nil),          // 14: sandbox.StatResponse
+	(*RemoveRequest)(nil),         // 15: sandbox.RemoveRequest
+	(*RemoveResponse)(nil),        // 16: sandbox.RemoveResponse
+	(*UploadFileRequest)(nil),     // 17: sandbox.UploadFileRequest
+	(*TerminalRequest)(nil),       // 18: sandbox.TerminalRequest
+	(*TerminalFrame)(nil),         // 19: sandbox.TerminalFrame
+	(*ProcessEvent)(nil),          // 20: sandbox.ProcessEvent
+	(*CancelProcessRequest)(nil),  // 21: sandbox.CancelProcessRequest
+	(*CancelProcessResponse)(nil), // 22: sandbox.CancelProcessResponse
 }
 var file_sandbox_sandbox_proto_depIdxs = []int32{
 	12, // 0: sandbox.ListDirResponse.entries:type_name -> sandbox.FileEntry
 	0,  // 1: sandbox.SandboxControl.OpenSession:input_type -> sandbox.OpenSessionRequest
 	2,  // 2: sandbox.SandboxControl.CloseSession:input_type -> sandbox.CloseSessionRequest
 	4,  // 3: sandbox.SandboxControl.Exec:input_type -> sandbox.ExecRequest
-	6,  // 4: sandbox.SandboxControl.ReadFile:input_type -> sandbox.ReadFileRequest
-	8,  // 5: sandbox.SandboxControl.WriteFile:input_type -> sandbox.WriteFileRequest
-	10, // 6: sandbox.SandboxControl.ListDir:input_type -> sandbox.ListDirRequest
-	13, // 7: sandbox.SandboxControl.Stat:input_type -> sandbox.StatRequest
-	15, // 8: sandbox.SandboxControl.Remove:input_type -> sandbox.RemoveRequest
-	1,  // 9: sandbox.SandboxControl.OpenSession:output_type -> sandbox.OpenSessionResponse
-	3,  // 10: sandbox.SandboxControl.CloseSession:output_type -> sandbox.CloseSessionResponse
-	5,  // 11: sandbox.SandboxControl.Exec:output_type -> sandbox.ExecResponse
-	7,  // 12: sandbox.SandboxControl.ReadFile:output_type -> sandbox.ReadFileResponse
-	9,  // 13: sandbox.SandboxControl.WriteFile:output_type -> sandbox.WriteFileResponse
-	11, // 14: sandbox.SandboxControl.ListDir:output_type -> sandbox.ListDirResponse
-	14, // 15: sandbox.SandboxControl.Stat:output_type -> sandbox.StatResponse
-	16, // 16: sandbox.SandboxControl.Remove:output_type -> sandbox.RemoveResponse
-	9,  // [9:17] is the sub-list for method output_type
-	1,  // [1:9] is the sub-list for method input_type
+	4,  // 4: sandbox.SandboxControl.ExecStream:input_type -> sandbox.ExecRequest
+	6,  // 5: sandbox.SandboxControl.ReadFile:input_type -> sandbox.ReadFileRequest
+	8,  // 6: sandbox.SandboxControl.WriteFile:input_type -> sandbox.WriteFileRequest
+	10, // 7: sandbox.SandboxControl.ListDir:input_type -> sandbox.ListDirRequest
+	13, // 8: sandbox.SandboxControl.Stat:input_type -> sandbox.StatRequest
+	15, // 9: sandbox.SandboxControl.Remove:input_type -> sandbox.RemoveRequest
+	17, // 10: sandbox.SandboxControl.UploadFile:input_type -> sandbox.UploadFileRequest
+	6,  // 11: sandbox.SandboxControl.DownloadFile:input_type -> sandbox.ReadFileRequest
+	18, // 12: sandbox.SandboxControl.Terminal:input_type -> sandbox.TerminalRequest
+	4,  // 13: sandbox.SandboxControl.RunProcess:input_type -> sandbox.ExecRequest
+	21, // 14: sandbox.SandboxControl.CancelProcess:input_type -> sandbox.CancelProcessRequest
+	1,  // 15: sandbox.SandboxControl.OpenSession:output_type -> sandbox.OpenSessionResponse
+	3,  // 16: sandbox.SandboxControl.CloseSession:output_type -> sandbox.CloseSessionResponse
+	5,  // 17: sandbox.SandboxControl.Exec:output_type -> sandbox.ExecResponse
+	5,  // 18: sandbox.SandboxControl.ExecStream:output_type -> sandbox.ExecResponse
+	7,  // 19: sandbox.SandboxControl.ReadFile:output_type -> sandbox.ReadFileResponse
+	9,  // 20: sandbox.SandboxControl.WriteFile:output_type -> sandbox.WriteFileResponse
+	11, // 21: sandbox.SandboxControl.ListDir:output_type -> sandbox.ListDirResponse
+	14, // 22: sandbox.SandboxControl.Stat:output_type -> sandbox.StatResponse
+	16, // 23: sandbox.SandboxControl.Remove:output_type -> sandbox.RemoveResponse
+	9,  // 24: sandbox.SandboxControl.UploadFile:output_type -> sandbox.WriteFileResponse
+	7,  // 25: sandbox.SandboxControl.DownloadFile:output_type -> sandbox.ReadFileResponse
+	19, // 26: sandbox.SandboxControl.Terminal:output_type -> sandbox.TerminalFrame
+	20, // 27: sandbox.SandboxControl.RunProcess:output_type -> sandbox.ProcessEvent
+	22, // 28: sandbox.SandboxControl.CancelProcess:output_type -> sandbox.CancelProcessResponse
+	15, // [15:29] is the sub-list for method output_type
+	1,  // [1:15] is the sub-list for method input_type
 	1,  // [1:1] is the sub-list for extension type_name
 	1,  // [1:1] is the sub-list for extension extendee
 	0,  // [0:1] is the sub-list for field type_name
@@ -1072,7 +1511,7 @@ func file_sandbox_sandbox_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_sandbox_sandbox_proto_rawDesc), len(file_sandbox_sandbox_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   17,
+			NumMessages:   23,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

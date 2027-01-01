@@ -33,7 +33,8 @@ import (
 // ImpWarmPoolReconciler reconciles ImpWarmPool objects.
 type ImpWarmPoolReconciler struct {
 	client.Client
-	Scheme *runtime.Scheme
+	apiReader client.Reader
+	Scheme    *runtime.Scheme
 }
 
 // +kubebuilder:rbac:groups=imp.dev,resources=impwarmpools,verbs=get;list;watch;create;update;patch;delete
@@ -46,67 +47,108 @@ type ImpWarmPoolReconciler struct {
 func (r *ImpWarmPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
+	// The cache can miss a just-created member or retain a deleted input.
+	// Use the API server for the entire refill decision.
+	reader := r.apiReader
+	if reader == nil {
+		reader = r.Client
+	}
+
 	pool := &impv1alpha1.ImpWarmPool{}
-	if err := r.Get(ctx, req.NamespacedName, pool); err != nil {
+	if err := reader.Get(ctx, req.NamespacedName, pool); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+
+	if pool.UID == "" || !pool.DeletionTimestamp.IsZero() {
+		return ctrl.Result{}, nil
 	}
 
 	// Fetch the ImpVMSnapshot named by spec.snapshotRef.
 	snap := &impv1alpha1.ImpVMSnapshot{}
-	if err := r.Get(ctx, client.ObjectKey{
+	if err := reader.Get(ctx, client.ObjectKey{
 		Namespace: pool.Namespace,
 		Name:      pool.Spec.SnapshotRef,
 	}, snap); err != nil {
 		if apierrors.IsNotFound(err) {
 			log.Info("ImpVMSnapshot not found, requeueing", "snapshotRef", pool.Spec.SnapshotRef)
-			return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+			return r.reportReady(ctx, pool, 0)
 		}
 		return ctrl.Result{}, err
 	}
 
-	// Pool stays idle until a base snapshot has been elected.
+	// The parent can retain its last successful election after the spec
+	// changes or the execution disappears. Recheck both before refilling.
 	baseSnapshot := snap.Status.BaseSnapshot
-	if baseSnapshot == "" {
-		log.Info("No base snapshot elected yet, pool idle", "pool", pool.Name, "snapshotRef", pool.Spec.SnapshotRef)
-		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+	if baseSnapshot == "" || baseSnapshot != snap.Spec.BaseSnapshot || !snap.DeletionTimestamp.IsZero() {
+		log.Info("Waiting for snapshot election", "pool", pool.Name, "snapshotRef", pool.Spec.SnapshotRef)
+		return r.reportReady(ctx, pool, 0)
+	}
+	child := &impv1alpha1.ImpVMSnapshot{}
+	if err := reader.Get(ctx, client.ObjectKey{Namespace: pool.Namespace, Name: baseSnapshot}, child); err != nil {
+		if apierrors.IsNotFound(err) {
+			return r.reportReady(ctx, pool, 0)
+		}
+		return ctrl.Result{}, err
+	}
+	if !child.DeletionTimestamp.IsZero() || child.Status.Phase != "Succeeded" || child.Status.TerminatedAt == nil ||
+		child.Labels[impv1alpha1.LabelSnapshotParent] != snap.Name || !metav1.IsControlledBy(child, snap) {
+		log.Info("Elected execution is not ready or no longer belongs to the parent", "pool", pool.Name, "execution", child.Name)
+		return r.reportReady(ctx, pool, 0)
 	}
 
 	// Fetch the ImpVMTemplate to build VM specs.
 	tpl := &impv1alpha1.ImpVMTemplate{}
-	if err := r.Get(ctx, client.ObjectKey{
+	if err := reader.Get(ctx, client.ObjectKey{
 		Namespace: pool.Namespace,
 		Name:      pool.Spec.TemplateName,
 	}, tpl); err != nil {
 		if apierrors.IsNotFound(err) {
 			log.Info("ImpVMTemplate not found, requeueing", "templateName", pool.Spec.TemplateName)
-			return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+			return r.reportReady(ctx, pool, 0)
 		}
 		return ctrl.Result{}, err
 	}
 
+	if !tpl.DeletionTimestamp.IsZero() {
+		return r.reportReady(ctx, pool, 0)
+	}
+
 	// List pool members: ImpVMs labeled with this pool name.
 	vmList := &impv1alpha1.ImpVMList{}
-	if err := r.List(ctx, vmList,
+	if err := reader.List(ctx, vmList,
 		client.InNamespace(pool.Namespace),
 		client.MatchingLabels{impv1alpha1.LabelWarmPool: pool.Name},
 	); err != nil {
 		return ctrl.Result{}, err
 	}
 
-	// Count ready (Running) and active (not Failed/RetryExhausted) members.
+	// A label locates candidates. Only this pool generation owns capacity.
+	// Keep stale or retiring members charged until they actually go away.
+	now := time.Now()
 	var readyCount, activeCount int32
 	for i := range vmList.Items {
-		phase := vmList.Items[i].Status.Phase
-		switch phase {
-		case impv1alpha1.VMPhaseRunning:
-			readyCount++
-			activeCount++
-		case impv1alpha1.VMPhaseFailed, impv1alpha1.VMPhaseRetryExhausted, impv1alpha1.VMPhaseSucceeded:
-			// terminal — do not count as active
-		default:
-			// Pending, Scheduled, Starting, Terminating — count as active
-			activeCount++
+		vm := &vmList.Items[i]
+		if !metav1.IsControlledBy(vm, pool) {
+			continue
 		}
+		switch vm.Status.Phase {
+		case impv1alpha1.VMPhaseSucceeded:
+			continue
+		case impv1alpha1.VMPhaseFailed:
+			// The VM controller can restart this member. Refilling now
+			// would give one slot to both the original and its replacement.
+			policy := vm.Spec.RestartPolicy
+			awaitingReset := policy != nil && (policy.OnExhaustion == "cool-down" || policy.OnExhaustion == "manual-reset")
+			if !awaitingReset && !shouldRestart(policy, vm.Status.RestartCount) {
+				continue
+			}
+		case impv1alpha1.VMPhaseRunning:
+			if currentPoolMember(vm, tpl, baseSnapshot, now) {
+				readyCount++
+			}
+		}
+		// RetryExhausted waits for a manual reset or removal.
+		activeCount++
 	}
 
 	// Create missing VMs to reach spec.size.
@@ -123,14 +165,41 @@ func (r *ImpWarmPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		log.Info("Created pool members", "pool", pool.Name, "count", toCreate, "baseSnapshot", baseSnapshot)
 	}
 
-	// Patch status.readyCount.
-	base := pool.DeepCopy()
-	pool.Status.ReadyCount = readyCount
-	if err := r.Status().Patch(ctx, pool, client.MergeFrom(base)); err != nil {
-		return ctrl.Result{}, err
-	}
+	return r.reportReady(ctx, pool, readyCount)
+}
 
+func (r *ImpWarmPoolReconciler) reportReady(ctx context.Context, pool *impv1alpha1.ImpWarmPool, count int32) (ctrl.Result, error) {
+	if pool.Status.ReadyCount != count {
+		base := pool.DeepCopy()
+		pool.Status.ReadyCount = count
+		if err := r.Status().Patch(ctx, pool, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
 	return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+}
+
+// currentPoolMember checks observable inputs for the Running count. A
+// consumer must independently verify the live guest before any checkout.
+func currentPoolMember(vm *impv1alpha1.ImpVM, tpl *impv1alpha1.ImpVMTemplate, base string, now time.Time) bool {
+	if !vm.DeletionTimestamp.IsZero() || vm.Spec.SnapshotRef != base ||
+		vm.Spec.ClassRef == nil || *vm.Spec.ClassRef != tpl.Spec.ClassRef ||
+		vm.Spec.Image != tpl.Spec.Image || vm.Spec.NetworkGroup != tpl.Spec.NetworkGroup ||
+		vm.Spec.RunnerLayer != tpl.Spec.RunnerLayer || vm.Spec.CiliumLayer != tpl.Spec.CiliumLayer {
+		return false
+	}
+	actual, want := vm.Spec.NetworkRef, tpl.Spec.NetworkRef
+	if (actual == nil) != (want == nil) || (actual != nil && *actual != *want) {
+		return false
+	}
+	if expiry := vm.Status.ExpiresAt; expiry != nil {
+		return now.Before(expiry.Time)
+	}
+	// The expiry controller can still be writing the absolute deadline.
+	if ttl := vm.Spec.ExpireAfter; ttl != nil && ttl.Duration > 0 {
+		return vm.Status.RunningAt != nil && now.Before(vm.Status.RunningAt.Add(ttl.Duration))
+	}
+	return true
 }
 
 // createPoolMember creates a single ImpVM pool member.
@@ -151,6 +220,8 @@ func (r *ImpWarmPoolReconciler) createPoolMember(
 		Spec: impv1alpha1.ImpVMSpec{
 			ClassRef:    &tpl.Spec.ClassRef,
 			Image:       tpl.Spec.Image,
+			RunnerLayer: tpl.Spec.RunnerLayer,
+			CiliumLayer: tpl.Spec.CiliumLayer,
 			SnapshotRef: baseSnapshot,
 		},
 	}
@@ -185,6 +256,7 @@ func (r *ImpWarmPoolReconciler) createPoolMember(
 }
 
 func (r *ImpWarmPoolReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	r.apiReader = mgr.GetAPIReader()
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&impv1alpha1.ImpWarmPool{}).
 		Owns(&impv1alpha1.ImpVM{}).

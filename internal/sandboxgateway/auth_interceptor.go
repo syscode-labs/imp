@@ -3,6 +3,7 @@ package sandboxgateway
 import (
 	"context"
 	"strings"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -22,6 +23,7 @@ type principal struct {
 	uid       string
 	namespace string
 	vmName    string
+	expires   time.Time
 }
 
 type principalContextKey struct{}
@@ -71,7 +73,8 @@ func (s *Server) authorize(ctx context.Context) (context.Context, error) {
 	if auth == "" {
 		return nil, status.Error(codes.Unauthenticated, "missing bearer token")
 	}
-	if !Verify(s.hmacKey, p.uid, p.namespace, p.vmName, auth) {
+	p.expires, ok = SessionExpiry(s.hmacKey, p.uid, p.namespace, p.vmName, auth)
+	if !ok {
 		return nil, status.Error(codes.Unauthenticated, "invalid token")
 	}
 	return context.WithValue(ctx, principalContextKey{}, p), nil

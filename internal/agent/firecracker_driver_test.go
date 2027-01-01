@@ -44,27 +44,21 @@ func newTestMetricsCollector(t *testing.T) *VMMetricsCollector {
 }
 
 type fakeRootfsBuilder struct {
-	buildCalled          bool
-	buildCompositeCalled bool
-	lastBaseImage        string
-	lastExtraLayers      []string
-	returnPath           string
-	returnErr            error
+	buildCalled     bool
+	owner           string
+	lastBaseImage   string
+	lastExtraLayers []string
+	returnPath      string
+	returnErr       error
 }
 
-func (f *fakeRootfsBuilder) Build(_ context.Context, imageRef string, _ ...rootfs.BuildOption) (string, error) {
-	f.buildCalled = true
-	f.lastBaseImage = imageRef
-	if f.returnErr != nil {
-		return "", f.returnErr
-	}
-	return f.returnPath, nil
-}
+func (f *fakeRootfsBuilder) RemoveVM(string) error { return nil }
 
-func (f *fakeRootfsBuilder) BuildComposite(
-	_ context.Context, baseImage string, extraLayers []string, _ ...rootfs.BuildOption,
+func (f *fakeRootfsBuilder) BuildVM(
+	_ context.Context, owner string, baseImage string, extraLayers []string, _ bool, _ ...rootfs.BuildOption,
 ) (string, error) {
-	f.buildCompositeCalled = true
+	f.buildCalled = true
+	f.owner = owner
 	f.lastBaseImage = baseImage
 	f.lastExtraLayers = append([]string(nil), extraLayers...)
 	if f.returnErr != nil {
@@ -156,33 +150,32 @@ func TestFirecrackerDriver_rootfsBuildOptions_ExcludeJITMaterial(t *testing.T) {
 	}
 }
 
-func TestFirecrackerDriver_buildRootfs_UsesBuildWhenNoExtraLayers(t *testing.T) {
+func TestFirecrackerDriver_buildRootfs_UsesOwnedBaseImage(t *testing.T) {
 	b := &fakeRootfsBuilder{returnPath: "/tmp/base.ext4"}
 	d := &FirecrackerDriver{Cache: b}
 
 	vm := &impdevv1alpha1.ImpVM{}
+	vm.UID = "owner"
 	vm.Spec.Image = "ghcr.io/example/base:latest"
 
 	path, err := d.buildRootfs(context.Background(), vm)
 	if err != nil {
 		t.Fatalf("buildRootfs: %v", err)
 	}
-	if !b.buildCalled {
-		t.Fatal("expected Build to be called")
-	}
-	if b.buildCompositeCalled {
-		t.Fatal("did not expect BuildComposite to be called")
+	if !b.buildCalled || b.owner != "owner" || b.lastBaseImage != vm.Spec.Image || len(b.lastExtraLayers) != 0 {
+		t.Fatal("expected the base image and VM UID without extra layers")
 	}
 	if path != "/tmp/base.ext4" {
 		t.Fatalf("path = %q, want %q", path, "/tmp/base.ext4")
 	}
 }
 
-func TestFirecrackerDriver_buildRootfs_UsesBuildCompositeWithLayerOrder(t *testing.T) {
+func TestFirecrackerDriver_buildRootfs_UsesOwnedCompositeWithLayerOrder(t *testing.T) {
 	b := &fakeRootfsBuilder{returnPath: "/tmp/composite.ext4"}
 	d := &FirecrackerDriver{Cache: b}
 
 	vm := &impdevv1alpha1.ImpVM{}
+	vm.UID = "owner"
 	vm.Spec.Image = "ghcr.io/example/base:latest"
 	vm.Spec.RunnerLayer = "ghcr.io/example/runner:v1"
 	vm.Spec.CiliumLayer = "ghcr.io/example/cilium:v1"
@@ -191,11 +184,8 @@ func TestFirecrackerDriver_buildRootfs_UsesBuildCompositeWithLayerOrder(t *testi
 	if err != nil {
 		t.Fatalf("buildRootfs: %v", err)
 	}
-	if !b.buildCompositeCalled {
-		t.Fatal("expected BuildComposite to be called")
-	}
-	if b.buildCalled {
-		t.Fatal("did not expect Build to be called")
+	if !b.buildCalled || b.owner != "owner" || b.lastBaseImage != vm.Spec.Image {
+		t.Fatal("expected the base image and VM UID with layers")
 	}
 	wantLayers := []string{"ghcr.io/example/runner:v1", "ghcr.io/example/cilium:v1"}
 	if fmt.Sprint(b.lastExtraLayers) != fmt.Sprint(wantLayers) {
@@ -429,6 +419,7 @@ func TestFirecrackerDriver_Start_RootfsBuildFails(t *testing.T) {
 	vm.Namespace = "default"
 	vm.Name = "test"
 	vm.Spec.ClassRef = &impdevv1alpha1.ClusterObjectRef{Name: "small"}
+	vm.UID = "owner"
 	vm.Spec.Image = "localhost:9999/nonexistent:latest" // unreachable registry
 
 	_, err := d.Start(context.Background(), vm)
@@ -802,11 +793,8 @@ func TestFirecrackerDriver_applySnapshotBoot_noPath(t *testing.T) {
 	vm.Spec.SnapshotRef = "snap-nopath"
 
 	cfg := firecracker.Config{}
-	if err := d.applySnapshotBoot(context.Background(), vm, &cfg); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if cfg.Snapshot.SnapshotPath != "" {
-		t.Errorf("SnapshotPath = %q, want empty (cold boot)", cfg.Snapshot.SnapshotPath)
+	if err := d.applySnapshotBoot(context.Background(), vm, &cfg); err == nil {
+		t.Fatal("accepted a named snapshot without local state")
 	}
 }
 
@@ -819,6 +807,10 @@ func TestFirecrackerDriver_applySnapshotBoot_withPath(t *testing.T) {
 	snap := &impdevv1alpha1.ImpVMSnapshot{}
 	snap.Namespace = "default"
 	snap.Name = "snap-ready"
+	snap.Labels = map[string]string{impdevv1alpha1.LabelSnapshotParent: "parent"}
+	snap.Spec.Storage.Type = "node-local"
+	snap.Spec.SourceVMName = "vm-withpath"
+	snap.Spec.SourceVMNamespace = "default"
 
 	// Register snap with WithStatusSubresource so that the fake client enforces
 	// the status subresource boundary (mirrors real API server semantics).
@@ -829,7 +821,8 @@ func TestFirecrackerDriver_applySnapshotBoot_withPath(t *testing.T) {
 		Build()
 
 	// Write status through the status subresource, as a real controller would.
-	snap.Status.SnapshotPath = "/mnt/snaps/default/p/c"
+	snap.Status.SnapshotPath = snapshotFiles(t)
+	snap.Status.Phase = "Succeeded"
 	if err := fakeClient.Status().Update(context.Background(), snap); err != nil {
 		t.Fatalf("status update: %v", err)
 	}
@@ -845,11 +838,11 @@ func TestFirecrackerDriver_applySnapshotBoot_withPath(t *testing.T) {
 	if err := d.applySnapshotBoot(context.Background(), vm, &cfg); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	wantState := "/mnt/snaps/default/p/c/vm.state"
+	wantState := filepath.Join(snap.Status.SnapshotPath, "vm.state")
 	if cfg.Snapshot.SnapshotPath != wantState {
 		t.Errorf("SnapshotPath = %q, want %q", cfg.Snapshot.SnapshotPath, wantState)
 	}
-	wantMem := "/mnt/snaps/default/p/c/vm.mem"
+	wantMem := filepath.Join(snap.Status.SnapshotPath, "vm.mem")
 	if cfg.Snapshot.MemFilePath != wantMem {
 		t.Errorf("MemFilePath = %q, want %q", cfg.Snapshot.MemFilePath, wantMem)
 	}
@@ -979,4 +972,51 @@ func (f *fakeGuestAgentClient) Metrics(_ context.Context, _ *pb.MetricsRequest, 
 		f.onMetrics()
 	}
 	return f.metricsResp, nil
+}
+
+func TestAuthorizedAttachmentForVM_IgnoresStaleSandboxGrant(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := impdevv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	vm := &impdevv1alpha1.ImpVM{ObjectMeta: metav1.ObjectMeta{Name: "demo", Namespace: "default"}}
+	att := &impdevv1alpha1.ImpNetworkAttachment{
+		ObjectMeta: metav1.ObjectMeta{Name: "lan", Namespace: vm.Namespace},
+		Spec:       impdevv1alpha1.ImpNetworkAttachmentSpec{VMRef: impdevv1alpha1.LocalObjectRef{Name: vm.Name}},
+	}
+	att.Status.Conditions = []metav1.Condition{{Type: impdevv1alpha1.ConditionAttachmentAuthorized, Status: metav1.ConditionTrue}}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(att).Build()
+	if got := authorizedAttachmentForVM(context.Background(), c, vm); got == nil || got.Name != att.Name {
+		t.Fatal("expected ordinary VM to receive its authorized attachment")
+	}
+	vm.Labels = map[string]string{"sandbox.imp.dev/owner": ""}
+	if got := authorizedAttachmentForVM(context.Background(), c, vm); got != nil {
+		t.Fatal("stale authorization selected for a sandbox VM")
+	}
+}
+
+func TestFirecrackerDriver_Start_NoLANOnSetupFailure(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := impdevv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	class := &impdevv1alpha1.ImpVMClass{ObjectMeta: metav1.ObjectMeta{Name: "small"}}
+	vm := &impdevv1alpha1.ImpVM{ObjectMeta: metav1.ObjectMeta{Name: "demo", Namespace: "default", UID: "demo-uid"}}
+	vm.Spec.ClassRef = &impdevv1alpha1.ClusterObjectRef{Name: class.Name}
+	net := &network.StubNetManager{}
+	// A regular file forces the socket directory setup to fail before starting a VMM.
+	socketDir := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(socketDir, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d := &FirecrackerDriver{
+		Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(class).Build(),
+		Net:    net, Cache: &fakeRootfsBuilder{returnPath: "rootfs"}, SocketDir: socketDir,
+	}
+	if _, err := d.Start(context.Background(), vm); err == nil || !strings.Contains(err.Error(), "socket dir") {
+		t.Fatalf("expected socket setup failure, got %v", err)
+	}
+	if len(net.TeardownVMCalls) != 0 {
+		t.Fatal("unexpected teardown without a LAN attachment")
+	}
 }

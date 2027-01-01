@@ -16,11 +16,14 @@ const defaultStatePath = "/var/lib/imp/runtime"
 var errInventoryNotFound = errors.New("runtime inventory record not found")
 
 type inventoryRecord struct {
-	UID       types.UID `json:"uid"`
-	Namespace string    `json:"namespace"`
-	Name      string    `json:"name"`
-	PID       int64     `json:"pid"`
-	IP        string    `json:"ip"`
+	UID         types.UID `json:"uid"`
+	Namespace   string    `json:"namespace"`
+	Name        string    `json:"name"`
+	PID         int64     `json:"pid"`
+	IP          string    `json:"ip"`
+	NodeName    string    `json:"nodeName,omitempty"`
+	Snapshot    string    `json:"snapshot,omitempty"`
+	SuspendedAt int64     `json:"suspendedAt,omitempty"`
 }
 
 type inventory struct{ path string }

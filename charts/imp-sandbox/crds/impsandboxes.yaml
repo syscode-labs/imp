@@ -184,11 +184,9 @@ spec:
                 type: string
               sessionSecretRef:
                 description: |-
-                  SessionSecretRef points to the Secret holding this sandbox's session
-                  token for data-plane access (gateway gRPC). The token is deterministic
-                  HMAC(clusterKey, sandboxUID): the Secret is the delivery mechanism for
-                  SDKs, not the source of truth — rotating the cluster key invalidates
-                  all sessions at once.
+                  SessionSecretRef identifies the controller-managed Secret containing
+                  the short-lived gateway bearer. Read its current value before use.
+                  An issued bearer remains valid until expiry or signing key rotation.
                 properties:
                   name:
                     type: string

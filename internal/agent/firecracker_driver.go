@@ -30,6 +30,7 @@ import (
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
+	sandboxv1alpha1 "github.com/syscode-labs/imp/api/sandbox/v1alpha1"
 	impdevv1alpha1 "github.com/syscode-labs/imp/api/v1alpha1"
 	"github.com/syscode-labs/imp/internal/agent/network"
 	"github.com/syscode-labs/imp/internal/agent/probe"
@@ -49,7 +50,9 @@ var metricsInterval = 30 * time.Second
 
 // fcProc holds the runtime state of a running Firecracker microVM process.
 type fcProc struct {
+	uid         types.UID
 	machine     *firecracker.Machine
+	rootfsPath  string
 	pid         int64
 	socket      string
 	vsockPath   string               // path to the VSOCK Unix socket proxy; empty when guest agent is disabled
@@ -58,8 +61,8 @@ type fcProc struct {
 }
 
 type rootfsBuilder interface {
-	Build(ctx context.Context, imageRef string, opts ...rootfs.BuildOption) (string, error)
-	BuildComposite(ctx context.Context, baseImage string, extraLayers []string, opts ...rootfs.BuildOption) (string, error)
+	BuildVM(ctx context.Context, uid, image string, layers []string, restore bool, opts ...rootfs.BuildOption) (string, error)
+	RemoveVM(uid string) error
 }
 
 // FirecrackerDriver is a VMDriver that launches real Firecracker microVMs.
@@ -158,6 +161,13 @@ func (d *FirecrackerDriver) Start(ctx context.Context, vm *impdevv1alpha1.ImpVM)
 		return 0, fmt.Errorf("vm %s/%s has no classRef", vm.Namespace, vm.Name)
 	}
 
+	// Check restore inputs before allocating networking, rebuilding a drive or
+	// removing a previous socket. A stateful request cannot become a cold boot.
+	var boot firecracker.Config
+	if err := d.applySnapshotBoot(ctx, vm, &boot); err != nil {
+		return 0, fmt.Errorf("prepare snapshot boot: %w", err)
+	}
+
 	// 1. Fetch compute class.
 	var class impdevv1alpha1.ImpVMClass
 	if err := d.Client.Get(ctx, ctrlclient.ObjectKey{Name: vm.Spec.ClassRef.Name}, &class); err != nil {
@@ -166,7 +176,7 @@ func (d *FirecrackerDriver) Start(ctx context.Context, vm *impdevv1alpha1.ImpVM)
 
 	gaEnabled := d.guestAgentEnabled(vm, &class)
 
-	// 2. Build ext4 rootfs from OCI image (cached by digest).
+	// 2. Select the private writable root disk for this VM UID.
 	buildOpts := d.rootfsBuildOptions(vm, &class, gaEnabled)
 	var rootfsPath string
 	{
@@ -197,7 +207,7 @@ func (d *FirecrackerDriver) Start(ctx context.Context, vm *impdevv1alpha1.ImpVM)
 		netInfo = ni
 		defer func() {
 			if !networkStarted {
-				d.releaseNetworkIP(ctx, netInfo)
+				d.releaseNetworkIP(ctx, vm, netInfo)
 				if err := d.Net.TeardownVM(ctx, netInfo.TAPName); err != nil {
 					logf.FromContext(ctx).Error(err, "TeardownVM failed", "tap", netInfo.TAPName)
 				}
@@ -210,7 +220,7 @@ func (d *FirecrackerDriver) Start(ctx context.Context, vm *impdevv1alpha1.ImpVM)
 		}
 		netInfo = ni
 		defer func() {
-			if !networkStarted && d.Net != nil {
+			if !networkStarted && netInfo != nil {
 				if err := d.Net.TeardownVM(ctx, netInfo.TAPName); err != nil {
 					logf.FromContext(ctx).Error(err, "TeardownVM failed", "tap", netInfo.TAPName)
 				}
@@ -230,16 +240,11 @@ func (d *FirecrackerDriver) Start(ctx context.Context, vm *impdevv1alpha1.ImpVM)
 	// 5. Build Firecracker config.
 	cfg := d.buildConfig(&class, rootfsPath, sockPath, netInfo, gaEnabled)
 
-	// 5a. Apply snapshot-based boot. Resuming from a node-local suspend snapshot
-	// (status.suspendSnapshotPath) takes priority over a cold snapshot boot from
-	// an ImpVMSnapshot object (spec.snapshotRef).
-	switch {
-	case vm.Status.SuspendSnapshotPath != "":
-		configureSnapshotBoot(&cfg, vm.Status.SuspendSnapshotPath)
-		logf.FromContext(ctx).Info("Configured resume from suspend snapshot", "path", vm.Status.SuspendSnapshotPath)
-	case vm.Spec.SnapshotRef != "":
-		if err := d.applySnapshotBoot(ctx, vm, &cfg); err != nil {
-			return 0, fmt.Errorf("apply snapshot boot: %w", err)
+	cfg.Snapshot = boot.Snapshot
+
+	if vm.Status.SuspendSnapshotPath != "" || vm.Spec.SnapshotRef != "" {
+		if err := checkSnapshotDisk(cfg.Snapshot.SnapshotPath, rootfsPath); err != nil {
+			return 0, err
 		}
 	}
 
@@ -259,7 +264,7 @@ func (d *FirecrackerDriver) Start(ctx context.Context, vm *impdevv1alpha1.ImpVM)
 	defer serialLogFile.Close() //nolint:errcheck // child inherits fd; parent closing its copy is safe
 
 	// 7. Create and start the machine.
-	m, err := firecracker.NewMachine(vmmCtx, cfg, firecracker.WithProcessRunner(cmd))
+	m, err := newFirecrackerMachine(vmmCtx, cfg, cmd)
 	if err != nil {
 		return 0, fmt.Errorf("create machine: %w", err)
 	}
@@ -287,7 +292,7 @@ func (d *FirecrackerDriver) Start(ctx context.Context, vm *impdevv1alpha1.ImpVM)
 		return 0, fmt.Errorf("get pid: %w", err)
 	}
 
-	proc := &fcProc{machine: m, pid: int64(pid), socket: sockPath, netInfo: netInfo}
+	proc := &fcProc{uid: vm.UID, machine: m, rootfsPath: rootfsPath, pid: int64(pid), socket: sockPath, netInfo: netInfo}
 
 	// Capture goroutine args before launch to avoid data race on vm.
 	var probeCtx context.Context
@@ -366,26 +371,53 @@ func (d *FirecrackerDriver) buildRootfs(
 	if vm.Spec.CiliumLayer != "" {
 		extraLayers = append(extraLayers, vm.Spec.CiliumLayer)
 	}
-	if len(extraLayers) == 0 {
-		return d.Cache.Build(ctx, vm.Spec.Image, opts...)
+	if vm.UID == "" {
+		return "", fmt.Errorf("writable disk requires a VM UID")
 	}
-	return d.Cache.BuildComposite(ctx, vm.Spec.Image, extraLayers, opts...)
+	restore := vm.Status.SuspendSnapshotPath != "" || vm.Spec.SnapshotRef != ""
+	return d.Cache.BuildVM(ctx, string(vm.UID), vm.Spec.Image, extraLayers, restore, opts...)
 }
 
 // Stop implements VMDriver. Sends a graceful ACPI shutdown signal, waits up to
 // shuttingDownTimeout, then force-terminates the Firecracker process and cleans up
 // the Unix socket. Safe to call on a VM that was never started or already stopped.
 func (d *FirecrackerDriver) Stop(ctx context.Context, vm *impdevv1alpha1.ImpVM) error {
+	if err := d.stopProcess(ctx, vm); err != nil {
+		return err
+	}
+	if vm.Status.Phase != impdevv1alpha1.VMPhaseTerminating || d.Cache == nil {
+		return nil
+	}
+	if pid := vm.Status.RuntimePID; pid > 0 && d.IsAlive(pid) {
+		return fmt.Errorf("waiting for VM process %d to exit before disk cleanup", pid)
+	}
+	return d.Cache.RemoveVM(string(vm.UID))
+}
+
+func (d *FirecrackerDriver) stopProcess(ctx context.Context, vm *impdevv1alpha1.ImpVM) error {
 	key := vmKey(vm)
 
 	d.mu.Lock()
 	proc, ok := d.procs[key]
 	d.mu.Unlock()
 
+	// A suspended VM has no live process. Its lease outlives the TAP and
+	// must still be released on deletion, including after a runtime restart.
+	if !ok && vm.Status.Phase == impdevv1alpha1.VMPhaseTerminating &&
+		vm.Spec.NetworkRef != nil && vm.Status.IP != "" && d.Claims != nil {
+		netKey := vm.Namespace + "/" + vm.Spec.NetworkRef.Name
+		err := d.claimsFor(vm).Release(ctx, netKey, vm.Status.IP, key)
+		if err != nil && !errors.Is(err, network.ErrClaimOwner) {
+			return err
+		}
+	}
 	if !ok {
 		return nil // already stopped or never started
 	}
 
+	if proc.uid != "" && proc.uid != vm.UID {
+		return fmt.Errorf("refusing to stop another VM generation")
+	}
 	if proc.probeCancel != nil {
 		proc.probeCancel()
 	}
@@ -413,7 +445,7 @@ func (d *FirecrackerDriver) Stop(ctx context.Context, vm *impdevv1alpha1.ImpVM) 
 		if proc.netInfo.IsLAN {
 			d.teardownLANAttachment(ctx, proc.netInfo)
 		} else {
-			wasLast := d.releaseNetworkIP(ctx, proc.netInfo)
+			wasLast := d.releaseNetworkIP(ctx, vm, proc.netInfo)
 			if wasLast && proc.netInfo.NATEnabled && d.Net != nil {
 				if err := d.Net.RemoveNAT(ctx, proc.netInfo.Subnet, proc.netInfo.EgressInterface); err != nil {
 					logf.FromContext(ctx).Error(err, "RemoveNAT failed", "subnet", proc.netInfo.Subnet)
@@ -607,7 +639,14 @@ func (d *FirecrackerDriver) setupNetwork(ctx context.Context, vm *impdevv1alpha1
 
 	// Claim the VM IP before creating host networking so separate nodes cannot
 	// configure the same address concurrently.
-	ip, err := d.Claims.Allocate(ctx, netKey, allocSubnet, gateway, vKey)
+	claims := d.claimsFor(vm)
+	var ip string
+	if vm.Status.Phase == impdevv1alpha1.VMPhaseResuming || vm.Status.SuspendSnapshotPath != "" {
+		ip = vm.Status.IP
+		err = claims.Claim(ctx, netKey, allocSubnet, gateway, vKey, ip)
+	} else {
+		ip, err = claims.Allocate(ctx, netKey, allocSubnet, gateway, vKey)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("claim IP: %w", err)
 	}
@@ -617,13 +656,13 @@ func (d *FirecrackerDriver) setupNetwork(ctx context.Context, vm *impdevv1alpha1
 
 	// Ensure bridge exists with gateway IP.
 	if err := d.Net.EnsureNetwork(ctx, bridgeName, gateway, prefixLen); err != nil {
-		d.releaseNetworkIP(ctx, &network.NetworkInfo{NetworkKey: netKey, IP: ip, ClaimHolder: vKey})
+		d.releaseNetworkIP(ctx, vm, &network.NetworkInfo{NetworkKey: netKey, IP: ip, ClaimHolder: vKey})
 		return nil, fmt.Errorf("ensure bridge: %w", err)
 	}
 
 	// Create TAP and attach to bridge.
 	if err := d.Net.SetupVM(ctx, tapName, bridgeName, macAddr); err != nil {
-		d.releaseNetworkIP(ctx, &network.NetworkInfo{NetworkKey: netKey, IP: ip, ClaimHolder: vKey})
+		d.releaseNetworkIP(ctx, vm, &network.NetworkInfo{NetworkKey: netKey, IP: ip, ClaimHolder: vKey})
 		return nil, fmt.Errorf("setup tap: %w", err)
 	}
 
@@ -643,7 +682,7 @@ func (d *FirecrackerDriver) setupNetwork(ctx context.Context, vm *impdevv1alpha1
 	}
 	if len(denyCIDRs) > 0 {
 		if err := d.Net.EnsureEgressDeny(ctx, allocSubnet, denyCIDRs); err != nil {
-			d.releaseNetworkIP(ctx, &network.NetworkInfo{NetworkKey: netKey, IP: ip, ClaimHolder: vKey})
+			d.releaseNetworkIP(ctx, vm, &network.NetworkInfo{NetworkKey: netKey, IP: ip, ClaimHolder: vKey})
 			_ = d.Net.TeardownVM(ctx, tapName)
 			return nil, fmt.Errorf("ensure egress deny policy: %w", err)
 		}
@@ -666,10 +705,23 @@ func (d *FirecrackerDriver) setupNetwork(ctx context.Context, vm *impdevv1alpha1
 	}, nil
 }
 
-// releaseNetworkIP releases the cross-node claim and the node-local NAT tracker.
-func (d *FirecrackerDriver) releaseNetworkIP(ctx context.Context, info *network.NetworkInfo) bool {
-	if d.Claims != nil && info.ClaimHolder != "" {
-		if err := d.Claims.Release(ctx, info.NetworkKey, info.IP, info.ClaimHolder); err != nil {
+func (d *FirecrackerDriver) claimsFor(vm *impdevv1alpha1.ImpVM) *network.LeaseAllocator {
+	if vm.UID == "" {
+		return d.Claims
+	}
+	return d.Claims.WithOwner(metav1.OwnerReference{
+		APIVersion: impdevv1alpha1.GroupVersion.String(), Kind: "ImpVM", Name: vm.Name, UID: vm.UID,
+	})
+}
+
+// Keep the cluster claim while the VM sleeps or retries a failed restore.
+// The node-local counter tracks active TAPs only and is always released.
+func (d *FirecrackerDriver) releaseNetworkIP(ctx context.Context, vm *impdevv1alpha1.ImpVM, info *network.NetworkInfo) bool {
+	keep := vm.Status.Phase == impdevv1alpha1.VMPhaseSuspending ||
+		vm.Status.Phase == impdevv1alpha1.VMPhaseResuming ||
+		(vm.Status.SuspendSnapshotPath != "" && vm.Status.Phase != impdevv1alpha1.VMPhaseTerminating)
+	if !keep && d.Claims != nil && info.ClaimHolder != "" {
+		if err := d.claimsFor(vm).Release(ctx, info.NetworkKey, info.IP, info.ClaimHolder); err != nil {
 			logf.FromContext(ctx).Error(err, "Release IP claim failed", "ip", info.IP)
 		}
 	}
@@ -759,6 +811,10 @@ func (d *FirecrackerDriver) teardownLANAttachment(ctx context.Context, info *net
 // authorizedAttachmentForVM returns an Authorized ImpNetworkAttachment
 // referencing vm (deterministically the first by name), or nil.
 func authorizedAttachmentForVM(ctx context.Context, c ctrlclient.Client, vm *impdevv1alpha1.ImpVM) *impdevv1alpha1.ImpNetworkAttachment {
+	// The controller may not yet have revoked a previously valid grant.
+	if sandboxv1alpha1.IsSandboxOwned(vm) {
+		return nil
+	}
 	list := &impdevv1alpha1.ImpNetworkAttachmentList{}
 	if err := c.List(ctx, list, ctrlclient.InNamespace(vm.Namespace)); err != nil {
 		logf.FromContext(ctx).Error(err, "Failed to list ImpNetworkAttachments")
@@ -890,7 +946,7 @@ func (d *FirecrackerDriver) pollMetrics(ctx context.Context, client pb.GuestAgen
 
 // Snapshot pauses the VM, writes state+memory files to destDir, then resumes it.
 // The VM is always resumed before returning, even on error (enforced via defer).
-// destDir must exist; files are named vm.state and vm.mem.
+// destDir must exist. The capture includes vm.state, vm.mem and vm.state.rootfs.
 func (d *FirecrackerDriver) Snapshot(ctx context.Context, vm *impdevv1alpha1.ImpVM, destDir string) (SnapshotResult, error) {
 	key := vmKey(vm)
 	d.mu.Lock()
@@ -900,6 +956,9 @@ func (d *FirecrackerDriver) Snapshot(ctx context.Context, vm *impdevv1alpha1.Imp
 		return SnapshotResult{}, fmt.Errorf("VM %s is not running on this node", key)
 	}
 
+	if vm.UID == "" || proc.uid != vm.UID {
+		return SnapshotResult{}, fmt.Errorf("cannot snapshot VM %s: missing or mismatched VM UID", key)
+	}
 	if proc.machine == nil {
 		return SnapshotResult{}, fmt.Errorf("cannot snapshot VM %s: no machine handle (started by a previous agent process)", key)
 	}
@@ -928,31 +987,65 @@ func (d *FirecrackerDriver) Snapshot(ctx context.Context, vm *impdevv1alpha1.Imp
 		return SnapshotResult{}, fmt.Errorf("CreateSnapshot: %w", err)
 	}
 
+	if err := saveSnapshotDisk(statePath, proc.rootfsPath); err != nil {
+		return SnapshotResult{}, err
+	}
 	log.Info("snapshot captured", "statePath", statePath, "memPath", memPath)
 	return SnapshotResult{StatePath: statePath, MemPath: memPath}, nil
 }
 
-// applySnapshotBoot looks up the ImpVMSnapshot named by vm.Spec.SnapshotRef,
-// reads its node-local SnapshotPath, and configures cfg.Snapshot for
-// snapshot-based boot. The Firecracker SDK activates LoadSnapshotHandler
-// automatically when cfg.hasSnapshot() returns true (i.e. SnapshotPath != "").
-// If the snapshot has no node-local path yet (e.g. still being created), the
-// function returns nil without modifying cfg — the VM will do a cold boot.
+// The pinned SDK skips InstanceStart for snapshot paths, but only WithSnapshot
+// installs the load handler. Devices are restored from state. Adding a second
+// VSOCK device after resume would issue a configuration call on a running VM.
+func newFirecrackerMachine(ctx context.Context, cfg firecracker.Config, cmd *exec.Cmd) (*firecracker.Machine, error) {
+	opts := []firecracker.Opt{firecracker.WithProcessRunner(cmd)}
+	if cfg.Snapshot.SnapshotPath != "" {
+		cfg.VsockDevices = nil
+		opts = append(opts, firecracker.WithSnapshot(cfg.Snapshot.MemFilePath, cfg.Snapshot.SnapshotPath))
+	}
+	return firecracker.NewMachine(ctx, cfg, opts...)
+}
+
+// applySnapshotBoot prefers a VM's current suspend image over its original
+// base image. An explicit resume must never fall back to that older image.
 func (d *FirecrackerDriver) applySnapshotBoot(ctx context.Context, vm *impdevv1alpha1.ImpVM, cfg *firecracker.Config) error {
-	log := logf.FromContext(ctx)
-	snap := &impdevv1alpha1.ImpVMSnapshot{}
-	if err := d.Client.Get(ctx, ctrlclient.ObjectKey{
-		Namespace: vm.Namespace,
-		Name:      vm.Spec.SnapshotRef,
-	}, snap); err != nil {
-		return fmt.Errorf("get snapshot %q: %w", vm.Spec.SnapshotRef, err)
+	dir := vm.Status.SuspendSnapshotPath
+	if dir == "" {
+		if vm.Status.Phase == impdevv1alpha1.VMPhaseResuming {
+			return errors.New("resume requires a suspend snapshot")
+		}
+		if vm.Spec.SnapshotRef == "" {
+			return nil
+		}
+		snap := &impdevv1alpha1.ImpVMSnapshot{}
+		key := ctrlclient.ObjectKey{Namespace: vm.Namespace, Name: vm.Spec.SnapshotRef}
+		if err := d.Client.Get(ctx, key, snap); err != nil {
+			return fmt.Errorf("get snapshot %q: %w", vm.Spec.SnapshotRef, err)
+		}
+		if snap.Labels[impdevv1alpha1.LabelSnapshotParent] == "" || snap.Status.Phase != "Succeeded" ||
+			snap.Spec.Storage.Type != "node-local" || snap.Status.SnapshotPath == "" {
+			return fmt.Errorf("snapshot %q requires a successful execution with local state", snap.Name)
+		}
+		// This SDK cannot remap the source VM's TAP, VSOCK and backing drives.
+		// Never open a different VM's live devices to fulfill a clone request.
+		if snap.Spec.SourceVMNamespace != vm.Namespace || snap.Spec.SourceVMName != vm.Name {
+			return fmt.Errorf("snapshot %q belongs to a different VM, device remapping is unsupported", snap.Name)
+		}
+		dir = snap.Status.SnapshotPath
 	}
-	if snap.Status.SnapshotPath == "" {
-		log.Info("snapshot has no node-local path, skipping snapshot boot", "snapshot", snap.Name)
-		return nil
+	if !filepath.IsAbs(dir) {
+		return errors.New("snapshot directory must be absolute")
 	}
-	configureSnapshotBoot(cfg, snap.Status.SnapshotPath)
-	log.Info("configured snapshot-based boot", "snapshotPath", cfg.Snapshot.SnapshotPath)
+	for _, name := range []string{"vm.state", "vm.mem"} {
+		fi, err := os.Lstat(filepath.Join(dir, name))
+		if err != nil {
+			return fmt.Errorf("check snapshot %s: %w", name, err)
+		}
+		if !fi.Mode().IsRegular() || fi.Size() == 0 {
+			return fmt.Errorf("snapshot %s must be a nonempty regular file", name)
+		}
+	}
+	configureSnapshotBoot(cfg, dir)
 	return nil
 }
 
@@ -998,6 +1091,7 @@ func (d *FirecrackerDriver) Reattach(_ context.Context, vm *impdevv1alpha1.ImpVM
 	// reserved until the agent restarts again and the VM is definitively
 	// dead (PID gone and socket absent).
 	d.procs[vmKey(vm)] = &fcProc{
+		uid:    vm.UID,
 		pid:    vm.Status.RuntimePID,
 		socket: sock,
 	}

@@ -6,6 +6,13 @@ import (
 	"strconv"
 )
 
+// NeighborRequest is an IPv4 address lookup scoped to the originating Imp bridge.
+// It must never be converted to a bare destination IP.
+type NeighborRequest struct {
+	Bridge string
+	Target string
+}
+
 // FDBEntry is a MAC→VTEP mapping for the VXLAN FDB.
 type FDBEntry struct {
 	MAC   string
