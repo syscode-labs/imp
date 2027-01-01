@@ -278,6 +278,10 @@ var _ = Describe("Sandbox gateway on Firecracker", Label("gateway-guest"), func(
 		verifyBrokerFileStream(ctx, gateway, vm)
 		fmt.Println("Verified 1048577-byte streaming upload, download, removal and NotFound")
 
+		By("receiving stdout and stderr before the guest can exit")
+		verifyBrokerExec(ctx, gateway, vm)
+		fmt.Println("Verified stdout and stderr before guest exit, release, exit 9 and EOF")
+
 		By("checking terminal resize, input and background process ownership")
 		verifyBrokerTerminal(ctx, gateway, vm)
 		verifyBrokerProcess(ctx, gateway, vm)
@@ -457,4 +461,55 @@ func verifyBrokerProcess(ctx context.Context, gateway gwpb.SandboxGatewayClient,
 
 	_, err = gateway.CancelProcess(ctx, request)
 	Expect(status.Code(err)).To(Equal(codes.NotFound))
+}
+
+func verifyBrokerExec(ctx context.Context, gateway gwpb.SandboxGatewayClient, vm *gwpb.VMRef) {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+
+	// The guest cannot finish until the client has received both channels.
+	fifo := "/tmp/imp-exec-" + rand.Text()
+	run := func(script string) gwpb.SandboxGateway_ExecClient {
+		stream, err := gateway.Exec(ctx, &gwpb.ExecRequest{
+			Vm: vm, TimeoutSeconds: 15,
+			Command: []string{"/bin/sh", "-ec", script, "sh", fifo},
+		})
+		Expect(err).NotTo(HaveOccurred())
+		return stream
+	}
+	stream := run(`mkfifo -m 600 "$1"
+trap 'rm -f "$1"' EXIT
+printf before
+printf diagnostic >&2
+read -r answer < "$1"
+printf %s "$answer"
+exit 9`)
+	var stdout, stderr string
+	released := false
+	for {
+		frame, err := stream.Recv()
+		Expect(err).NotTo(HaveOccurred())
+		stdout += frame.GetStdout()
+		stderr += frame.GetStderr()
+		if frame.GetFinal() {
+			Expect(released).To(BeTrue(), "guest exited before both output channels arrived")
+			Expect(frame.GetExitCode()).To(Equal(int32(9)))
+			break
+		}
+		if released || stdout != "before" || stderr != "diagnostic" {
+			continue
+		}
+		released = true
+		release := run(`printf 'after\n' > "$1"`)
+		final, err := release.Recv()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(final.GetFinal()).To(BeTrue())
+		Expect(final.GetExitCode()).To(BeZero())
+		_, err = release.Recv()
+		Expect(err).To(MatchError(io.EOF))
+	}
+	Expect(stdout).To(Equal("beforeafter"))
+	Expect(stderr).To(Equal("diagnostic"))
+	_, err := stream.Recv()
+	Expect(err).To(MatchError(io.EOF))
 }
