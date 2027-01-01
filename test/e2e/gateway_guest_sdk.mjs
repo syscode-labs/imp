@@ -9,11 +9,12 @@ import * as sdk from '@syscode-labs/imp-sandbox'
 
 const [authority, namespace, name] = process.argv.slice(2)
 const kubectl = promisify(execFile)
+const sessionPath = '/api/v1/namespaces/default/secrets/gateway-guest-session'
 const allowed = new Set([
   '/apis/sandbox.imp.dev/v1alpha1/namespaces/default/impsandboxes/gateway-guest',
   '/apis/imp.dev/v1alpha1/namespaces/default/impvms/gateway-guest',
   '/api/v1/nodes/imp-e2e-control-plane',
-  '/api/v1/namespaces/default/secrets/gateway-guest-session',
+  sessionPath,
 ])
 
 // Hand the client only the four named reads from this disposable fixture.
@@ -21,6 +22,13 @@ async function get(path, signal) {
   assert(allowed.has(path))
   const { stdout } = await kubectl('kubectl', ['--context=kind-imp-e2e', 'get', '--raw', path], { signal })
   return JSON.parse(stdout)
+}
+
+// Preserve the owner metadata so discovery reaches the gateway with an invalid bearer.
+async function invalidSession(path, signal) {
+  const obj = await get(path, signal)
+  if (path !== sessionPath) return obj
+  return { ...obj, data: { token: Buffer.from('invalid').toString('base64') } }
 }
 
 async function exercise(base) {
@@ -38,6 +46,7 @@ async function exercise(base) {
   const bytes = Buffer.from('fixture bytes')
   assert.equal(await sdk.writeFile({ ...opts, content: bytes }), bytes.length)
   assert.deepEqual((await sdk.readFile(opts)).content, bytes)
+  await assert.rejects(sdk.stat({ ...opts, get: invalidSession }), { code: status.UNAUTHENTICATED })
   assert.equal((await sdk.stat(opts)).size, String(bytes.length))
   const listing = await sdk.listDir({ ...base, path: '/tmp' })
   assert(listing.some(entry => entry.name === file))
