@@ -28,6 +28,7 @@ import (
 	_ "embed"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -219,43 +220,7 @@ var _ = Describe("Sandbox gateway on Firecracker", Label("gateway-guest"), func(
 		DeferCleanup(inspectGatewayGuest)
 		opts := sandboxclient.Options{Authority: gatewayAuthority, CA: gatewayFixtureCA()}
 		key := client.ObjectKeyFromObject(sb)
-		By("waiting for a ready VM and a guest-confirmed response")
-		// Only this idempotent echo probe is retried during guest-agent startup.
-		Eventually(func(g Gomega) {
-			attempt, cancel := context.WithTimeout(ctx, 10*time.Second)
-			defer cancel()
-			conn, vm, err := sandboxclient.New(attempt, k8s, key, opts)
-			g.Expect(err).NotTo(HaveOccurred())
-			defer func() { _ = conn.Close() }()
-			g.Expect(vm.GetNamespace()).To(Equal(key.Namespace))
-			g.Expect(vm.GetVmName()).To(Equal(key.Name))
-			probe := "imp-gateway-" + string(sb.UID)
-			stream, err := gwpb.NewSandboxGatewayClient(conn).Exec(attempt, &gwpb.ExecRequest{
-				Vm: vm, Command: []string{"/bin/echo", probe}, TimeoutSeconds: 5,
-			})
-			g.Expect(err).NotTo(HaveOccurred())
-			var output strings.Builder
-			var terminal bool
-			for {
-				frame, err := stream.Recv()
-				if err == io.EOF {
-					break
-				}
-				if status.Code(err) == codes.FailedPrecondition {
-					StopTrying("gateway configuration prevents the guest command").Wrap(err).Now()
-				}
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(terminal).To(BeFalse())
-				output.WriteString(frame.GetStdout())
-				g.Expect(frame.GetStderr()).To(BeEmpty())
-				terminal = frame.GetFinal()
-				if terminal {
-					g.Expect(frame.GetExitCode()).To(BeZero())
-				}
-			}
-			g.Expect(terminal).To(BeTrue())
-			g.Expect(output.String()).To(Equal(probe + "\n"))
-		}, 4*time.Minute, 3*time.Second).Should(Succeed())
+		waitForGuestEcho(ctx, k8s, sb, opts)
 		By("round-tripping a file through the runtime and rejecting a foreign target")
 		conn, vm, err := sandboxclient.New(ctx, k8s, key, opts)
 		Expect(err).NotTo(HaveOccurred())
@@ -284,7 +249,7 @@ var _ = Describe("Sandbox gateway on Firecracker", Label("gateway-guest"), func(
 
 		By("checking terminal resize, input and background process ownership")
 		verifyBrokerTerminal(ctx, gateway, vm)
-		verifyBrokerProcess(ctx, gateway, vm)
+		verifyBrokerProcess(ctx, gateway, vm, nil)
 		fmt.Println("Verified PTY resize and input, early guest exit, process cancellation and handle retirement")
 
 		By("checking the packed TypeScript client against the installed guest")
@@ -364,7 +329,11 @@ var _ = Describe("Sandbox gateway on Firecracker", Label("gateway-guest"), func(
 			}, 3*time.Minute, 2*time.Second).Should(Succeed())
 		}
 		fmt.Println("Verified independent broker key rejection and recovery with gateway authentication intact")
-	}, SpecTimeout(16*time.Minute))
+
+		By("checking every operation between same-name guests in different namespaces")
+		verifyGuestIsolation(ctx, k8s, sb, opts)
+		fmt.Println("Verified both live guests, 22 cross-namespace denials and unchanged files")
+	}, SpecTimeout(20*time.Minute))
 })
 
 func verifyBrokerFileStream(ctx context.Context, gateway gwpb.SandboxGatewayClient, vm *gwpb.VMRef) {
@@ -435,7 +404,7 @@ func verifyBrokerTerminal(ctx context.Context, gateway gwpb.SandboxGatewayClient
 	Expect(strings.Contains(out.String(), "24 80")).To(BeTrue(), "guest did not observe the PTY resize")
 }
 
-func verifyBrokerProcess(ctx context.Context, gateway gwpb.SandboxGatewayClient, vm *gwpb.VMRef) {
+func verifyBrokerProcess(ctx context.Context, gateway gwpb.SandboxGatewayClient, vm *gwpb.VMRef, beforeCancel func(string)) {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 
@@ -450,6 +419,10 @@ func verifyBrokerProcess(ctx context.Context, gateway gwpb.SandboxGatewayClient,
 	Expect(err).NotTo(HaveOccurred())
 	handle := first.GetHandle()
 	Expect(handle != "" && !first.GetFinal()).To(BeTrue(), "launch must report a live handle")
+
+	if beforeCancel != nil {
+		beforeCancel(handle)
+	}
 
 	request := &gwpb.CancelProcessRequest{Vm: vm, Handle: handle}
 	_, err = gateway.CancelProcess(ctx, request)
@@ -532,4 +505,174 @@ func verifyPackedClient(ctx context.Context, key client.ObjectKey, opts sandboxc
 	err := cmd.Run()
 	Expect(err).NotTo(HaveOccurred())
 	Expect(result.String() == "ok").To(BeTrue(), "packed gateway client did not finish")
+}
+
+func waitForGuestEcho(ctx context.Context, k8s client.Client, sb *sandbox.ImpSandbox, opts sandboxclient.Options) {
+	key := client.ObjectKeyFromObject(sb)
+	By("waiting for a ready VM and a guest-confirmed response")
+	// Only this idempotent echo probe is retried during guest-agent startup.
+	Eventually(func(g Gomega) {
+		attempt, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		conn, vm, err := sandboxclient.New(attempt, k8s, key, opts)
+		g.Expect(err).NotTo(HaveOccurred())
+		defer func() { _ = conn.Close() }()
+		g.Expect(vm.GetNamespace()).To(Equal(key.Namespace))
+		g.Expect(vm.GetVmName()).To(Equal(key.Name))
+		probe := "imp-gateway-" + string(sb.UID)
+		stream, err := gwpb.NewSandboxGatewayClient(conn).Exec(attempt, &gwpb.ExecRequest{
+			Vm: vm, Command: []string{"/bin/echo", probe}, TimeoutSeconds: 5,
+		})
+		g.Expect(err).NotTo(HaveOccurred())
+		var output strings.Builder
+		var terminal bool
+		for {
+			frame, err := stream.Recv()
+			if err == io.EOF {
+				break
+			}
+			if status.Code(err) == codes.FailedPrecondition {
+				StopTrying("gateway configuration prevents the guest command").Wrap(err).Now()
+			}
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(terminal).To(BeFalse())
+			output.WriteString(frame.GetStdout())
+			g.Expect(frame.GetStderr()).To(BeEmpty())
+			terminal = frame.GetFinal()
+			if terminal {
+				g.Expect(frame.GetExitCode()).To(BeZero())
+			}
+		}
+		g.Expect(terminal).To(BeTrue())
+		g.Expect(output.String()).To(Equal(probe + "\n"))
+	}, 4*time.Minute, 3*time.Second).Should(Succeed())
+}
+
+func verifyGuestIsolation(ctx context.Context, k8s client.Client, first *sandbox.ImpSandbox, opts sandboxclient.Options) {
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "imp-peer-"}}
+	Expect(k8s.Create(ctx, ns)).To(Succeed())
+	DeferCleanup(func(ctx SpecContext) {
+		Expect(client.IgnoreNotFound(k8s.Delete(ctx, ns, client.Preconditions{UID: &ns.UID}))).To(Succeed())
+	})
+	second := &sandbox.ImpSandbox{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns.Name, Name: first.Name},
+		Spec:       first.Spec,
+	}
+	Expect(k8s.Create(ctx, second)).To(Succeed())
+	DeferCleanup(func(ctx SpecContext) {
+		Expect(client.IgnoreNotFound(k8s.Delete(ctx, second, client.Preconditions{UID: &second.UID}))).To(Succeed())
+	})
+	Expect(second.UID).NotTo(Equal(first.UID))
+	waitForGuestEcho(ctx, k8s, second, opts)
+
+	// Resolve both sessions after boot so the second launch cannot age out the first.
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	type target struct {
+		client gwpb.SandboxGatewayClient
+		vm     *gwpb.VMRef
+		marker []byte
+	}
+	path := "/tmp/imp-tenant-" + rand.Text()
+	var guests []target
+	for _, sb := range []*sandbox.ImpSandbox{first, second} {
+		conn, vm, err := sandboxclient.New(ctx, k8s, client.ObjectKeyFromObject(sb), opts)
+		Expect(err).NotTo(HaveOccurred())
+		defer func() { _ = conn.Close() }()
+		Expect(vm.GetNamespace()).To(Equal(sb.Namespace))
+		Expect(vm.GetVmName()).To(Equal(first.Name))
+		gateway := gwpb.NewSandboxGatewayClient(conn)
+		marker := []byte(sb.UID)
+		_, err = gateway.WriteFile(ctx, &gwpb.WriteFileRequest{Vm: vm, Path: path, Content: marker})
+		Expect(err).NotTo(HaveOccurred())
+		guests = append(guests, target{gateway, vm, marker})
+	}
+	checkFiles := func() {
+		for _, guest := range guests {
+			read, err := guest.client.ReadFile(ctx, &gwpb.ReadFileRequest{Vm: guest.vm, Path: path})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(read.GetContent()).To(Equal(guest.marker))
+			_, err = guest.client.Stat(ctx, &gwpb.StatRequest{Vm: guest.vm, Path: path + "-upload"})
+			Expect(status.Code(err)).To(Equal(codes.NotFound))
+		}
+	}
+	checkFiles()
+	// Reject the peer's cancellation while the handle is live. The owner
+	// must still be able to cancel it and drain the final event.
+	for i, owner := range guests {
+		peer := guests[1-i]
+		verifyBrokerProcess(ctx, owner.client, owner.vm, func(handle string) {
+			verifyForeignCalls(ctx, peer.client, owner.vm, path, handle)
+		})
+	}
+	checkFiles()
+}
+
+func verifyForeignCalls(ctx context.Context, c gwpb.SandboxGatewayClient, vm *gwpb.VMRef, path, handle string) {
+	var want, observed []string
+	for _, method := range gwpb.SandboxGateway_ServiceDesc.Methods {
+		want = append(want, method.MethodName)
+	}
+	for _, stream := range gwpb.SandboxGateway_ServiceDesc.Streams {
+		want = append(want, stream.StreamName)
+	}
+	check := func(method string, err error) {
+		Expect(status.Code(err)).To(Equal(codes.PermissionDenied), method)
+		observed = append(observed, method)
+	}
+
+	_, err := c.ReadFile(ctx, &gwpb.ReadFileRequest{Vm: vm, Path: path})
+	check("ReadFile", err)
+
+	_, err = c.WriteFile(ctx, &gwpb.WriteFileRequest{Vm: vm, Path: path, Content: []byte("test")})
+	check("WriteFile", err)
+
+	_, err = c.Stat(ctx, &gwpb.StatRequest{Vm: vm, Path: path})
+	check("Stat", err)
+
+	_, err = c.ListDir(ctx, &gwpb.ListDirRequest{Vm: vm, Path: "/tmp"})
+	check("ListDir", err)
+
+	_, err = c.Remove(ctx, &gwpb.RemoveRequest{Vm: vm, Path: path})
+	check("Remove", err)
+
+	_, err = c.CancelProcess(ctx, &gwpb.CancelProcessRequest{Vm: vm, Handle: handle})
+	check("CancelProcess", err)
+
+	es, err := c.Exec(ctx, &gwpb.ExecRequest{Vm: vm, Command: []string{"/bin/true"}})
+	if err == nil {
+		_, err = es.Recv()
+	}
+	check("Exec", err)
+
+	rs, err := c.RunProcess(ctx, &gwpb.ExecRequest{Vm: vm, Command: []string{"/bin/true"}})
+	if err == nil {
+		_, err = rs.Recv()
+	}
+	check("RunProcess", err)
+
+	ds, err := c.DownloadFile(ctx, &gwpb.ReadFileRequest{Vm: vm, Path: path})
+	if err == nil {
+		_, err = ds.Recv()
+	}
+	check("DownloadFile", err)
+
+	us, err := c.UploadFile(ctx)
+	if err == nil {
+		err = us.Send(&gwpb.UploadFileRequest{Vm: vm, Path: path + "-upload", Size: 0})
+		if err == nil || errors.Is(err, io.EOF) {
+			_, err = us.CloseAndRecv()
+		}
+	}
+	check("UploadFile", err)
+
+	ts, err := c.Terminal(ctx)
+	if err == nil {
+		err = ts.Send(&gwpb.TerminalRequest{Vm: vm, Rows: 24, Cols: 80, Command: []string{"/bin/true"}})
+		if err == nil || errors.Is(err, io.EOF) {
+			_, err = ts.Recv()
+		}
+	}
+	check("Terminal", err)
+	Expect(observed).To(ConsistOf(want))
 }
