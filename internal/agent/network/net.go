@@ -29,6 +29,8 @@ type NetworkInfo struct {
 	Gateway         string   // bridge/gateway IP, e.g. "192.168.100.1"
 	DNS             []string // nameservers injected into VM
 	Subnet          string   // e.g. "192.168.100.0/24"
+	SandboxUID      string   // shared sandbox controller at launch
+	NetworkUID      string   // ImpNetwork identity captured before network setup
 	NetworkKey      string   // e.g. "default/mynet" — used by Allocator.Release
 	ClaimHolder     string   // VM key recorded in the Kubernetes Lease claim
 	NATEnabled      bool     // true when NAT was enabled for this network
@@ -94,6 +96,8 @@ type NetManager interface {
 // StubNetManager is a no-op NetManager for tests.
 // It records calls so tests can verify interactions.
 type StubNetManager struct {
+	AddEgressDenyCalls     []EgressDenyCall
+	AddEgressDenyErr       error
 	EnsureNetworkCalls     []string // bridgeName
 	SetupVMCalls           []string // tapName
 	TeardownVMCalls        []string // tapName
@@ -145,7 +149,18 @@ func (s *StubNetManager) RemoveNAT(_ context.Context, subnet, _ string) error {
 	return s.RemoveNATErr
 }
 
-// EgressDenyCall records one EnsureEgressDeny invocation.
+// HostNetManager can tighten a running VM's policy inside the node runtime.
+type HostNetManager interface {
+	NetManager
+	AddEgressDeny(ctx context.Context, subnet string, denyCIDRs []string) error
+}
+
+func (s *StubNetManager) AddEgressDeny(_ context.Context, subnet string, denyCIDRs []string) error {
+	s.AddEgressDenyCalls = append(s.AddEgressDenyCalls, EgressDenyCall{Subnet: subnet, DenyCIDRs: append([]string(nil), denyCIDRs...)})
+	return s.AddEgressDenyErr
+}
+
+// EgressDenyCall records one policy operation.
 type EgressDenyCall struct {
 	Subnet    string
 	DenyCIDRs []string

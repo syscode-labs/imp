@@ -37,6 +37,7 @@ type Backend interface {
 	Get(context.Context, *impdevv1alpha1.ImpVM) (VMState, error)
 	Snapshot(context.Context, *impdevv1alpha1.ImpVM, string) (SnapshotResult, error)
 	Reattach(context.Context, *impdevv1alpha1.ImpVM) error
+	RefreshSandboxEgress(context.Context, *impdevv1alpha1.ImpVM) error
 	IsAlive(int64) bool
 	GetVSockPath(string) (string, bool)
 	EnsureNetwork(context.Context, string, string, int) error
@@ -54,24 +55,25 @@ type Backend interface {
 
 // BackendFuncs makes protocol behavior testable without Firecracker.
 type BackendFuncs struct {
-	StartFunc            func(context.Context, *impdevv1alpha1.ImpVM) (int64, error)
-	StopFunc             func(context.Context, *impdevv1alpha1.ImpVM) error
-	GetFunc              func(context.Context, *impdevv1alpha1.ImpVM) (VMState, error)
-	SnapshotFunc         func(context.Context, *impdevv1alpha1.ImpVM, string) (SnapshotResult, error)
-	ReattachFunc         func(context.Context, *impdevv1alpha1.ImpVM) error
-	IsAliveFunc          func(int64) bool
-	GetVSockPathFunc     func(string) (string, bool)
-	EnsureNetworkFunc    func(context.Context, string, string, int) error
-	SetupVMFunc          func(context.Context, string, string, string) error
-	TeardownVMFunc       func(context.Context, string) error
-	EnsureNATFunc        func(context.Context, string, string) error
-	RemoveNATFunc        func(context.Context, string, string) error
-	EnsureEgressDenyFunc func(context.Context, string, []string) error
-	RemoveEgressDenyFunc func(context.Context, string) error
-	EnsureVXLANFunc      func(context.Context, uint32, string, string, string) error
-	SyncFDBFunc          func(context.Context, string, []network.FDBEntry) error
-	LinkStatsFunc        func(context.Context, string) (uint64, error)
-	WakeHitsFunc         func(context.Context) ([]string, error)
+	StartFunc                func(context.Context, *impdevv1alpha1.ImpVM) (int64, error)
+	StopFunc                 func(context.Context, *impdevv1alpha1.ImpVM) error
+	GetFunc                  func(context.Context, *impdevv1alpha1.ImpVM) (VMState, error)
+	SnapshotFunc             func(context.Context, *impdevv1alpha1.ImpVM, string) (SnapshotResult, error)
+	ReattachFunc             func(context.Context, *impdevv1alpha1.ImpVM) error
+	RefreshSandboxEgressFunc func(context.Context, *impdevv1alpha1.ImpVM) error
+	IsAliveFunc              func(int64) bool
+	GetVSockPathFunc         func(string) (string, bool)
+	EnsureNetworkFunc        func(context.Context, string, string, int) error
+	SetupVMFunc              func(context.Context, string, string, string) error
+	TeardownVMFunc           func(context.Context, string) error
+	EnsureNATFunc            func(context.Context, string, string) error
+	RemoveNATFunc            func(context.Context, string, string) error
+	EnsureEgressDenyFunc     func(context.Context, string, []string) error
+	RemoveEgressDenyFunc     func(context.Context, string) error
+	EnsureVXLANFunc          func(context.Context, uint32, string, string, string) error
+	SyncFDBFunc              func(context.Context, string, []network.FDBEntry) error
+	LinkStatsFunc            func(context.Context, string) (uint64, error)
+	WakeHitsFunc             func(context.Context) ([]string, error)
 }
 
 func (f BackendFuncs) Start(ctx context.Context, vm *impdevv1alpha1.ImpVM) (int64, error) {
@@ -107,6 +109,12 @@ func (f BackendFuncs) Reattach(ctx context.Context, vm *impdevv1alpha1.ImpVM) er
 		return errors.New("reattach is not supported")
 	}
 	return f.ReattachFunc(ctx, vm)
+}
+func (f BackendFuncs) RefreshSandboxEgress(ctx context.Context, vm *impdevv1alpha1.ImpVM) error {
+	if f.RefreshSandboxEgressFunc == nil {
+		return errors.New("refresh sandbox egress is not supported")
+	}
+	return f.RefreshSandboxEgressFunc(ctx, vm)
 }
 
 func (f BackendFuncs) IsAlive(pid int64) bool {
@@ -364,6 +372,9 @@ func (s *rpcService) Snapshot(args SnapshotArgs, reply *SnapshotReply) error {
 func (s *rpcService) Reattach(args VMArgs, _ *Empty) error {
 	return s.backend.Reattach(context.Background(), args.VM)
 }
+func (s *rpcService) RefreshSandboxEgress(args VMArgs, _ *Empty) error {
+	return s.backend.RefreshSandboxEgress(context.Background(), args.VM)
+}
 
 func (s *rpcService) IsAlive(args PIDArgs, reply *AliveReply) error {
 	reply.Alive = s.backend.IsAlive(args.PID)
@@ -505,6 +516,12 @@ func (c *Client) Snapshot(ctx context.Context, vm *impdevv1alpha1.ImpVM, destDir
 // Reattach asks the runtime to restore VM state after an agent restart.
 func (c *Client) Reattach(ctx context.Context, vm *impdevv1alpha1.ImpVM) error {
 	return c.call(ctx, "Reattach", VMArgs{VM: vm}, &Empty{})
+}
+
+// RefreshSandboxEgress requests a fresh, additive policy check. Older runtimes
+// must reject this method rather than treating a stale list as a replacement.
+func (c *Client) RefreshSandboxEgress(ctx context.Context, vm *impdevv1alpha1.ImpVM) error {
+	return c.call(ctx, "RefreshSandboxEgress", VMArgs{VM: vm}, &Empty{})
 }
 
 // IsAlive checks runtime process liveness by PID.

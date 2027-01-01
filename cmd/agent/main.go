@@ -174,11 +174,12 @@ func main() {
 	}
 
 	if err := (&agent.ImpNetworkReconciler{
-		Client:   mgr.GetClient(),
-		Scheme:   mgr.GetScheme(),
-		NodeName: nodeName,
-		NodeIP:   nodeIP,
-		Net:      prodNet,
+		RefreshSandboxEgress: runtimeapi.NewClient(runtimeSocketEndpoint()).RefreshSandboxEgress,
+		Client:               mgr.GetClient(),
+		Scheme:               mgr.GetScheme(),
+		NodeName:             nodeName,
+		NodeIP:               nodeIP,
+		Net:                  prodNet,
 	}).SetupWithManager(mgr); err != nil {
 		log.Error(err, "unable to create controller", "controller", "ImpNetwork(agent)")
 		os.Exit(1)

@@ -145,14 +145,17 @@ spec:
 			}
 			return table, chain
 		}
-		drops := func(table, chain, target string) uint64 {
+		readDrops := func(table, chain, target string) (uint64, error) {
 			var lines string
 			if firewall == "nftables" {
 				lines = runtimeExec("nft", "-n", "list", "chain", "ip", table, chain)
 			} else {
 				lines = runtimeExec("iptables", "-t", table, "-n", "-v", "-x", "-L", chain)
 			}
-			count, err := destinationDrops(lines, target)
+			return destinationDrops(lines, target)
+		}
+		drops := func(table, chain, target string) uint64 {
+			count, err := readDrops(table, chain, target)
 			Expect(err).NotTo(HaveOccurred(), "%s/%s", table, chain)
 			return count
 		}
@@ -283,6 +286,46 @@ spec:
 
 		checkAllowed(g, sandbox, controlIP)
 		GinkgoWriter.Printf("Sandbox local health control passed before and after denials on %s\n", firewall)
+
+		By("tightening a running sandbox without replacing the guest or dropping earlier rules")
+		identity := func() string {
+			return kubectl("get", "impvm", sandbox, "-n", "default", "-o",
+				"jsonpath={.metadata.uid} {.status.runtimePID} {.status.ip} {.status.phase}")
+		}
+		before := identity()
+		Expect(strings.Fields(before)).To(HaveLen(4))
+		Expect(before).To(HaveSuffix(" " + baselineIP + " Running"))
+		Expect(strings.Fields(before)[1]).NotTo(Equal("0"))
+		checkAllowed(g, name, controlIP)
+		original := strings.Fields(rules)
+		const target = controlIP + "/32"
+		Expect(original).NotTo(ContainElement(target))
+		Expect(original).NotTo(ContainElement(allowed + "/32"))
+		// Change only our extra slot. The test op refuses a concurrent policy change.
+		changeDrop := func(previous []string, op, slot, cidr string) {
+			old, err := json.Marshal(previous)
+			Expect(err).NotTo(HaveOccurred())
+			patch := fmt.Sprintf(`[{"op":"test","path":"/spec/firewall/denyCidrs","value":%s},
+				{"op":%q,"path":"/spec/firewall/denyCidrs/%s","value":%q}]`, old, op, slot, cidr)
+			kubectl("patch", "impnetwork", sandbox+"-net", "-n", "default", "--type=json", "-p", patch)
+			table, rulesChain := denyChain("mangle", chain)
+			Eventually(func() error {
+				_, err := readDrops(table, rulesChain, cidr)
+				return err
+			}, "60s", "2s").Should(Succeed())
+		}
+		changeDrop(original, "add", "-", target)
+		checkDenied(sandbox, controlIP, "mangle", chain, target)
+		checkAllowed(g, name, controlIP)
+		// Seeing the second rule proves the runtime processed a policy omitting
+		// the first. Test the original counter again only after that barrier.
+		changeDrop(append(original, target), "replace", strconv.Itoa(len(original)), allowed+"/32")
+		checkDenied(sandbox, allowed, "mangle", chain, allowed+"/32")
+		checkDenied(sandbox, controlIP, "mangle", chain, target)
+		checkAllowed(g, name, controlIP)
+		checkAllowed(g, name, allowed)
+		Expect(identity()).To(Equal(before))
+		GinkgoWriter.Printf("Running sandbox kept UID, PID, IP and earlier drop after second policy on %s\n", firewall)
 
 		checkNIC("default", sandbox, baselineIP, subnet)
 

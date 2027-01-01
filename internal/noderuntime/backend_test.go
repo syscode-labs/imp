@@ -3,14 +3,40 @@ package noderuntime
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
 	impdevv1alpha1 "github.com/syscode-labs/imp/api/v1alpha1"
 	"github.com/syscode-labs/imp/internal/agent"
+	"github.com/syscode-labs/imp/internal/runtimeapi"
 )
+
+func TestSandboxEgressUsesExclusiveVMClaim(t *testing.T) {
+	vm := testVM()
+	b := &Backend{Driver: &fakeDriver{}}
+	server := runtimeapi.NewServer(b)
+	// macOS temporary test paths can exceed the Unix socket path limit.
+	dir, err := os.MkdirTemp("/tmp", "imp-egress")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	socket := filepath.Join(dir, "runtime.sock")
+	require.NoError(t, server.Start(socket))
+	t.Cleanup(func() { _ = server.Close() })
+	c := runtimeapi.NewClient(socket)
+	// An update must neither join a pending start nor overlap a stop.
+	for _, exclusive := range []bool{false, true} {
+		op, _, err := b.lifecycle.claim(vm, exclusive)
+		require.NoError(t, err)
+		require.ErrorContains(t, c.RefreshSandboxEgress(t.Context(), vm), "conflicting VM operation")
+		b.lifecycle.finish(op)
+		require.NoError(t, c.RefreshSandboxEgress(t.Context(), vm))
+	}
+}
 
 func TestBackendStartPersistsRuntimeInventory(t *testing.T) {
 	t.Parallel()
@@ -142,6 +168,9 @@ func (d *fakeDriver) Start(context.Context, *impdevv1alpha1.ImpVM) (int64, error
 func (d *fakeDriver) Stop(context.Context, *impdevv1alpha1.ImpVM) error { return d.stopErr }
 func (d *fakeDriver) Inspect(context.Context, *impdevv1alpha1.ImpVM) (agent.VMState, error) {
 	return d.state, nil
+}
+func (d *fakeDriver) RefreshSandboxEgress(context.Context, *impdevv1alpha1.ImpVM) error {
+	return nil
 }
 func (d *fakeDriver) Reattach(context.Context, *impdevv1alpha1.ImpVM) error {
 	d.reattachCalls++

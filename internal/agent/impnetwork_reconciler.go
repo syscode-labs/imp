@@ -4,12 +4,20 @@ package agent
 
 import (
 	"context"
+	"errors"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
+	sandbox "github.com/syscode-labs/imp/api/sandbox/v1alpha1"
 	impdevv1alpha1 "github.com/syscode-labs/imp/api/v1alpha1"
 	"github.com/syscode-labs/imp/internal/agent/network"
 )
@@ -18,10 +26,11 @@ import (
 // When VTEPTable changes, it syncs the local VXLAN FDB for running local VMs.
 type ImpNetworkReconciler struct {
 	client.Client
-	Scheme   *runtime.Scheme
-	NodeName string
-	NodeIP   string
-	Net      network.NetManager
+	Scheme               *runtime.Scheme
+	NodeName             string
+	NodeIP               string
+	Net                  network.NetManager
+	RefreshSandboxEgress func(context.Context, *impdevv1alpha1.ImpVM) error
 }
 
 // +kubebuilder:rbac:groups=imp.dev,resources=impnetworks,verbs=get;list;watch
@@ -39,6 +48,7 @@ func (r *ImpNetworkReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		return ctrl.Result{}, err
 	}
 	hasLocalVM := false
+	var policyErr error
 	for i := range vmList.Items {
 		vm := &vmList.Items[i]
 		if vm.Spec.NodeName == r.NodeName &&
@@ -46,7 +56,10 @@ func (r *ImpNetworkReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			vm.Spec.NetworkRef.Name == impNet.Name &&
 			vm.Status.Phase == impdevv1alpha1.VMPhaseRunning {
 			hasLocalVM = true
-			break
+			if r.Net != nil && r.RefreshSandboxEgress != nil && sandboxNetworkOwner(vm, &impNet) != "" {
+				policyErr = r.RefreshSandboxEgress(ctx, vm)
+				break // only the same-name sandbox VM is eligible
+			}
 		}
 	}
 	if !hasLocalVM {
@@ -55,14 +68,46 @@ func (r *ImpNetworkReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 
 	if err := syncNetworkFDB(ctx, &impNet, r.NodeIP, r.Net); err != nil {
 		logf.FromContext(ctx).WithValues("node", r.NodeName).Error(err, "syncNetworkFDB failed")
-		return ctrl.Result{}, err
+		return ctrl.Result{}, errors.Join(policyErr, err)
 	}
-	return ctrl.Result{}, nil
+	return ctrl.Result{}, policyErr
+}
+
+// Labels alone must not opt an attached network into policy updates.
+func sandboxNetworkOwner(vm *impdevv1alpha1.ImpVM, n *impdevv1alpha1.ImpNetwork) types.UID {
+	if vm.DeletionTimestamp != nil || n.DeletionTimestamp != nil || vm.Namespace != n.Namespace ||
+		vm.Spec.NetworkRef == nil || vm.Spec.NetworkRef.Name != n.Name || n.Name != vm.Name+"-net" ||
+		vm.Spec.NetworkGroup != "" || n.Spec.IPAM != nil {
+		return ""
+	}
+	a, b := metav1.GetControllerOf(vm), metav1.GetControllerOf(n)
+	if a == nil || b == nil || a.UID != b.UID || a.Kind != "ImpSandbox" || b.Kind != a.Kind ||
+		a.Name != vm.Name || b.Name != a.Name || a.APIVersion != sandbox.GroupVersion.String() || b.APIVersion != a.APIVersion {
+		return ""
+	}
+	return a.UID
+}
+
+// Cover a network update between setup and the Running status write, even
+// when the network never changes again. Use the existing VM informer.
+func (r *ImpNetworkReconciler) runningSandboxNetwork(_ context.Context, obj client.Object) []ctrl.Request {
+	vm := obj.(*impdevv1alpha1.ImpVM)
+	if vm.Spec.NodeName != r.NodeName || vm.Status.Phase != impdevv1alpha1.VMPhaseRunning ||
+		vm.Spec.NetworkRef == nil || vm.Spec.NetworkRef.Name != vm.Name+"-net" || !sandbox.IsSandboxOwned(vm) {
+		return nil
+	}
+	return []ctrl.Request{{NamespacedName: types.NamespacedName{Namespace: vm.Namespace, Name: vm.Spec.NetworkRef.Name}}}
 }
 
 func (r *ImpNetworkReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&impdevv1alpha1.ImpNetwork{}).
+		Watches(&impdevv1alpha1.ImpVM{}, handler.EnqueueRequestsFromMapFunc(r.runningSandboxNetwork),
+			builder.WithPredicates(predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
+				before := e.ObjectOld.(*impdevv1alpha1.ImpVM).Status
+				after := e.ObjectNew.(*impdevv1alpha1.ImpVM).Status
+				return before.Phase != after.Phase || before.RuntimePID != after.RuntimePID || before.IP != after.IP
+			}})).
 		Named("agent-impnetwork").
 		Complete(r)
 }

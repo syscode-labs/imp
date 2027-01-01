@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	gonet "net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -82,7 +84,7 @@ type FirecrackerDriver struct {
 	Client ctrlclient.Client
 	// Net manages host-level networking (bridge, TAP, NAT).
 	// May be nil for VMs that do not reference an ImpNetwork.
-	Net network.NetManager
+	Net network.HostNetManager
 	// Alloc tracks node-local IP use for NAT rule cleanup.
 	Alloc *network.Allocator
 	// Claims coordinates IP allocation across nodes with Kubernetes Lease objects.
@@ -597,6 +599,41 @@ func cleanupSocketFiles(paths ...string) {
 	}
 }
 
+// RefreshSandboxEgress reads current policy directly from the API. The RPC
+// supplies VM identity, never a source subnet or a replacement firewall.
+func (d *FirecrackerDriver) RefreshSandboxEgress(ctx context.Context, vm *impdevv1alpha1.ImpVM) error {
+	d.mu.Lock()
+	proc := d.procs[vmKey(vm)]
+	d.mu.Unlock()
+	if proc == nil || proc.uid != vm.UID || vm.UID == "" || proc.pid <= 0 || proc.pid != vm.Status.RuntimePID ||
+		vm.Status.Phase != impdevv1alpha1.VMPhaseRunning || vm.Spec.NodeName != d.NodeName {
+		return errors.New("sandbox egress: no matching running VM")
+	}
+	info := proc.netInfo
+	if info == nil || info.SandboxUID == "" || info.NetworkUID == "" || info.IP != vm.Status.IP ||
+		len(info.DenyCIDRs) == 0 || info.NetworkKey != vm.Namespace+"/"+vm.Name+"-net" {
+		return errors.New("sandbox egress: missing launch network identity or baseline")
+	}
+	var n impdevv1alpha1.ImpNetwork
+	key := ctrlclient.ObjectKey{Namespace: vm.Namespace, Name: vm.Name + "-net"}
+	if err := d.Client.Get(ctx, key, &n); err != nil {
+		return fmt.Errorf("get running sandbox network: %w", err)
+	}
+	if string(n.UID) != info.NetworkUID || n.Spec.Subnet != info.Subnet || string(sandboxNetworkOwner(vm, &n)) != info.SandboxUID {
+		return errors.New("sandbox egress: launch network changed")
+	}
+	if n.Spec.Firewall == nil || len(n.Spec.Firewall.DenyCIDRs) == 0 || slices.Equal(info.DenyCIDRs, n.Spec.Firewall.DenyCIDRs) {
+		return nil
+	}
+	for _, target := range n.Spec.Firewall.DenyCIDRs {
+		p, err := netip.ParsePrefix(target)
+		if err != nil || !p.Addr().Is4() || p.Masked().String() != target {
+			return fmt.Errorf("invalid sandbox destination %q", target)
+		}
+	}
+	return d.Net.AddEgressDeny(ctx, info.Subnet, n.Spec.Firewall.DenyCIDRs)
+}
+
 // setupNetwork fetches the ImpNetwork, allocates an IP, creates the bridge+TAP,
 // and optionally installs NAT rules. Returns the NetworkInfo for this VM.
 func (d *FirecrackerDriver) setupNetwork(ctx context.Context, vm *impdevv1alpha1.ImpVM) (*network.NetworkInfo, error) {
@@ -698,6 +735,8 @@ func (d *FirecrackerDriver) setupNetwork(ctx context.Context, vm *impdevv1alpha1
 		DNS:             impNet.Spec.DNS,
 		Subnet:          allocSubnet,
 		NetworkKey:      netKey,
+		NetworkUID:      string(impNet.UID),
+		SandboxUID:      string(sandboxNetworkOwner(vm, &impNet)),
 		ClaimHolder:     vKey,
 		NATEnabled:      impNet.Spec.NAT.Enabled,
 		EgressInterface: impNet.Spec.NAT.EgressInterface,

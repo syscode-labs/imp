@@ -21,12 +21,12 @@ type lifecycle struct {
 }
 
 type operation struct {
-	key      types.NamespacedName
-	target   inventoryRecord
-	stopping bool
-	done     chan struct{}
-	pid      int64
-	err      error
+	key       types.NamespacedName
+	target    inventoryRecord
+	exclusive bool
+	done      chan struct{}
+	pid       int64
+	err       error
 }
 
 // A suspend directory may be reused across successive sleep cycles.
@@ -39,7 +39,7 @@ func recordFor(vm *imp.ImpVM, pid int64, ip string) inventoryRecord {
 	return r
 }
 
-func (l *lifecycle) claim(vm *imp.ImpVM, stop bool) (*operation, bool, error) {
+func (l *lifecycle) claim(vm *imp.ImpVM, exclusive bool) (*operation, bool, error) {
 	if vm == nil || vm.UID == "" || vm.Namespace == "" || vm.Name == "" {
 		return nil, false, errors.New("VM identity required")
 	}
@@ -48,7 +48,7 @@ func (l *lifecycle) claim(vm *imp.ImpVM, stop bool) (*operation, bool, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if op := l.active[key]; op != nil {
-		if stop || op.stopping || op.target != target {
+		if exclusive || op.exclusive || op.target != target {
 			return nil, false, fmt.Errorf("conflicting VM operation for %s", key)
 		}
 		return op, false, nil
@@ -56,7 +56,7 @@ func (l *lifecycle) claim(vm *imp.ImpVM, stop bool) (*operation, bool, error) {
 	if l.active == nil {
 		l.active = make(map[types.NamespacedName]*operation)
 	}
-	op := &operation{key: key, target: target, stopping: stop, done: make(chan struct{})}
+	op := &operation{key: key, target: target, exclusive: exclusive, done: make(chan struct{})}
 	l.active[key] = op
 	return op, true, nil
 }
