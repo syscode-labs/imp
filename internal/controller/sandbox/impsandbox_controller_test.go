@@ -147,6 +147,37 @@ func TestReconcile_preservesSchedulerPlacement(t *testing.T) {
 	require.True(t, apimeta.IsStatusConditionTrue(sb.Status.Conditions, ConditionReady))
 }
 
+func TestReconcile_preservesRequestedRunState(t *testing.T) {
+	ctx := t.Context()
+	sb := newTestSandbox()
+	f := newFixture(t, sb)
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sb)}
+	_, err := f.r.Reconcile(ctx, req)
+	require.NoError(t, err)
+
+	idle := &metav1.Duration{Duration: 90 * time.Second}
+	for _, want := range []impv1alpha1.VMDesiredState{
+		impv1alpha1.VMDesiredStateSuspended,
+		impv1alpha1.VMDesiredStateRunning,
+		impv1alpha1.VMDesiredStateScaleToZero,
+	} {
+		vm := &impv1alpha1.ImpVM{}
+		require.NoError(t, f.r.Get(ctx, req.NamespacedName, vm))
+		vm.Spec.DesiredState = want
+		vm.Spec.IdleTimeout = idle.DeepCopy()
+		vm.Spec.Image = "stale"
+		require.NoError(t, f.r.Update(ctx, vm))
+
+		_, err = f.r.Reconcile(ctx, req)
+		require.NoError(t, err)
+		current := &impv1alpha1.ImpVM{}
+		require.NoError(t, f.r.Get(ctx, req.NamespacedName, current))
+		assert.Equal(t, want, current.Spec.DesiredState)
+		assert.Equal(t, idle, current.Spec.IdleTimeout)
+		assert.Equal(t, sb.Spec.Image, current.Spec.Image)
+	}
+}
+
 func TestReconcile_recreatesDeletedVM(t *testing.T) {
 	f := newFixture(t, newTestSandbox())
 	ctx := context.Background()
