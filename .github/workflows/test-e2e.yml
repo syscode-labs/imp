@@ -249,6 +249,15 @@ jobs:
         run: |
           set -euo pipefail
           make load-test-images KIND_CLUSTER=imp-e2e
+          stage="$RUNNER_TEMP/imp-gateway-probe"
+          mkdir "$stage"
+          CGO_ENABLED=0 go build -o "$stage/gateway-mounts" test/e2e/testdata/gateway_mounts.go
+          docker build -t local/imp-sandbox-gateway:mount-test -f - "$stage" <<'EOF'
+          FROM local/imp-sandbox-gateway:e2e
+          COPY gateway-mounts /gateway-mounts
+          EOF
+          kind load docker-image local/imp-sandbox-gateway:mount-test --name imp-e2e
+          export IMP_E2E_GATEWAY_IMAGE_TAG=mount-test
           IMP_E2E_REAL_AGENT=true go test -count=1 -tags e2e ./test/e2e/... -v -timeout 25m -ginkgo.label-filter="gateway-guest" -ginkgo.fail-on-empty
 
       - name: Remove the gateway guest cluster

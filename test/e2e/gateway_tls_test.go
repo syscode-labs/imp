@@ -221,6 +221,9 @@ var _ = Describe("Sandbox gateway on Firecracker", Label("gateway-guest"), func(
 		opts := sandboxclient.Options{Authority: gatewayAuthority, CA: gatewayFixtureCA()}
 		key := client.ObjectKeyFromObject(sb)
 		waitForGuestEcho(ctx, k8s, sb, opts)
+		By("checking the gateway mount boundary against live node sockets")
+		verifyGatewayMounts(ctx, k8s)
+
 		By("round-tripping a file through the runtime and rejecting a foreign target")
 		conn, vm, err := sandboxclient.New(ctx, k8s, key, opts)
 		Expect(err).NotTo(HaveOccurred())
@@ -335,6 +338,52 @@ var _ = Describe("Sandbox gateway on Firecracker", Label("gateway-guest"), func(
 		fmt.Println("Verified both live guests, 22 cross-namespace denials and unchanged files")
 	}, SpecTimeout(20*time.Minute))
 })
+
+// Check the admitted pod and its live filesystem after the guest echo succeeds.
+// Never dial the management endpoints. Their presence on the same node is the control.
+func verifyGatewayMounts(ctx context.Context, k8s client.Client) {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	const node = "imp-e2e-control-plane"
+	const broker = "/run/imp/sandbox-broker"
+	var pods corev1.PodList
+	Expect(k8s.List(ctx, &pods, client.InNamespace(namespace), client.MatchingLabels{"app.kubernetes.io/component": "gateway"})).To(Succeed())
+	Expect(len(pods.Items)).To(Equal(1))
+	pod := &pods.Items[0]
+	owner := metav1.GetControllerOf(pod)
+	Expect(owner).NotTo(BeNil())
+	Expect(owner.Kind).To(Equal("DaemonSet"))
+	Expect(owner.Name).To(Equal("imp-sandbox-gateway"))
+	Expect(pod.Spec.NodeName).To(Equal(node))
+	Expect(pod.Spec.AutomountServiceAccountToken).To(HaveValue(BeFalse()))
+	Expect(len(pod.Spec.Containers)).To(Equal(1))
+	gateway := pod.Spec.Containers[0]
+	Expect(gateway.Name).To(Equal("gateway"))
+	var hostPaths, mounts []string
+	for _, v := range pod.Spec.Volumes {
+		if v.HostPath == nil {
+			continue
+		}
+		hostPaths = append(hostPaths, v.HostPath.Path)
+		for _, m := range gateway.VolumeMounts {
+			if m.Name == v.Name {
+				Expect(m.ReadOnly).To(BeTrue())
+				mounts = append(mounts, m.MountPath)
+			}
+		}
+	}
+	Expect(hostPaths).To(ConsistOf(broker))
+	Expect(mounts).To(ConsistOf(broker))
+
+	const vm = "/run/imp/sockets/default-gateway-guest"
+	for _, path := range []string{broker + "/guest.sock", "/run/imp/runtime.sock", vm + ".sock", vm + ".vsock"} {
+		Expect(exec.CommandContext(ctx, "docker", "exec", node, "test", "-S", path).Run()).To(Succeed(), "missing socket on Kind node: %s", path)
+	}
+	out, err := exec.CommandContext(ctx, "kubectl", "--context", "kind-imp-e2e", "-n", namespace, "exec", pod.Name, "-c", "gateway", "--", "/gateway-mounts").Output()
+	Expect(err).NotTo(HaveOccurred())
+	Expect(string(out)).To(Equal("gateway mounts verified\n"))
+	fmt.Println("Verified read-only broker mount and absence of runtime, Firecracker and VSOCK paths inside the gateway")
+}
 
 func verifyBrokerFileStream(ctx context.Context, gateway gwpb.SandboxGatewayClient, vm *gwpb.VMRef) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
