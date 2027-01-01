@@ -89,6 +89,19 @@ object alone does not prove that running guests have picked up the change.
 | `standard` (default) | generated network policy above | no | baseline only |
 | `hard` | generated network policy above | requires separate verification | requires Cilium |
 
+For a generated `hard` network, the controller also denies IPv4 destinations
+in the entire sandbox allocation block, `10.214.0.0/16`. This covers future
+peers and any other address in that block, including the network gateway.
+Reserve that range for sandbox networks. Check for overlapping routes before
+upgrading. The rule applies to destination addresses, so an off-block
+destination routed via the gateway retains its original destination IP.
+
+Check the generated network and verify guest traffic after rollout. The
+runtime installs the rules during network setup. An existing VM can still
+have older rules. This change leaves `standard` policy and operator-supplied
+`networkRef` networks alone. It does not establish ingress isolation,
+hostname filtering or enforcement on other interfaces.
+
 Set a cluster-wide minimum via `ClusterImpConfig.spec.sandbox.floorTenancy`.
 
 ## Gateway TLS (Opt-In, Minimal Slice)

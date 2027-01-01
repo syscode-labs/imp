@@ -349,7 +349,7 @@ func (r *ImpSandboxReconciler) ensureNetwork(ctx context.Context, sb *sandboxv1a
 		return fmt.Errorf("generated network %s is not owned by this sandbox", name)
 	}
 	// Never create or replace a firewall from a partial view of the cluster.
-	desired, err := r.baselineDenyCIDRs(ctx)
+	desired, err := r.baselineDenyCIDRs(ctx, sb.Spec.Tenancy)
 	if err != nil {
 		return err
 	}
@@ -464,9 +464,15 @@ const metadataCIDR = "169.254.169.254/32"
 
 // baselineDenyCIDRs combines configured Service ranges with metadata, node
 // Pod CIDRs and the API Service IP. Never infer a range from a single IP.
-func (r *ImpSandboxReconciler) baselineDenyCIDRs(ctx context.Context) ([]string, error) {
+func (r *ImpSandboxReconciler) baselineDenyCIDRs(ctx context.Context, tenancy sandboxv1alpha1.TenancyMode) ([]string, error) {
 	deny := []string{metadataCIDR}
 	seen := map[string]bool{metadataCIDR: true}
+	if tenancy == sandboxv1alpha1.TenancyHard {
+		// Cover future peers too, without watching every sandbox network.
+		peers := baseBlock.String()
+		seen[peers] = true
+		deny = append(deny, peers)
+	}
 	for _, service := range r.ServiceCIDRs {
 		if cidr := service.String(); !seen[cidr] {
 			seen[cidr] = true
