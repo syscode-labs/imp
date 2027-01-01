@@ -603,10 +603,35 @@ func verifyRuntimeLoss(ctx context.Context, k8s client.Client, sb *sandbox.ImpSa
 	defer func() { _ = after.Close() }()
 	Expect(target.GetNamespace()).To(Equal(fresh.Namespace))
 	Expect(target.GetVmName()).To(Equal(fresh.Name))
-	_, err = gwpb.NewSandboxGatewayClient(after).ReadFile(probe, &gwpb.ReadFileRequest{Vm: target, Path: path})
+	recovered := gwpb.NewSandboxGatewayClient(after)
+	_, err = recovered.ReadFile(probe, &gwpb.ReadFileRequest{Vm: target, Path: path})
 	Expect(status.Code(err)).To(Equal(codes.NotFound))
 	fmt.Println("Verified active command and terminal loss on runtime replacement and absent peer marker in the new guest")
 	fmt.Println("Verified runtime loss during 32 pending terminal setups and fresh guest access after restart")
+
+	// Discovery reads Kubernetes status. Check the actual guest separately
+	// before the test sends any event that could refresh that status.
+	previous, ref, err := sandboxclient.New(probe, k8s, key, opts)
+	discovered := err == nil
+	if discovered {
+		defer func() { _ = previous.Close() }()
+		Expect(ref.GetNamespace()).To(Equal(vm.GetNamespace()))
+		Expect(ref.GetVmName()).To(Equal(vm.GetVmName()))
+		_, err = gwpb.NewSandboxGatewayClient(previous).ReadFile(probe, &gwpb.ReadFileRequest{Vm: ref, Path: path})
+		Expect(status.Code(err)).To(Equal(codes.Unavailable))
+	} else {
+		// Independent reconciliation may already have withdrawn the target.
+		Expect(err.Error()).To(BeElementOf("sandbox has no ready VM and session", "backing VM ownership or placement is not current"))
+		var failed imp.ImpVM
+		Expect(k8s.Get(probe, key, &failed)).To(Succeed())
+		Expect(failed.UID).To(Equal(original.UID))
+		Expect(failed.Status.Phase).To(Equal(imp.VMPhaseFailed))
+	}
+	info, err := recovered.Stat(probe, &gwpb.StatRequest{Vm: target, Path: "/tmp"})
+	Expect(err).NotTo(HaveOccurred())
+	Expect(info.GetIsDir()).To(BeTrue())
+	Expect(probe.Err()).NotTo(HaveOccurred())
+	fmt.Printf("Verified original guest unavailable before watch probe and fresh guest directory, discovered=%t\n", discovered)
 
 	By("checking failure reporting for the same previously running peer")
 	var marked bool
