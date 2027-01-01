@@ -72,6 +72,15 @@ func configureEventuallyDefaults() {
 var _ = BeforeSuite(func() {
 	configureEventuallyDefaults()
 
+	if os.Getenv("IMP_E2E_INSPECT_KIND_GUEST") == "true" {
+		current, err := exec.Command("kubectl", "config", "current-context").Output()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(strings.TrimSpace(string(current))).To(Equal("kind-imp-e2e"))
+		nodes, err := exec.Command("kubectl", "get", "nodes", "-o", "name").Output()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(strings.TrimSpace(string(nodes))).To(Equal("node/imp-e2e-control-plane"))
+	}
+
 	By("creating namespace")
 	nsCmd := exec.Command("kubectl", "create", "ns", namespace)
 	_, _ = utils.Run(nsCmd) // ignore if already exists
@@ -142,7 +151,7 @@ var _ = BeforeSuite(func() {
 		impArgs = append(impArgs, "--set-string", "agent.nodeSelector.imp\\.dev/no-agent=true")
 	}
 	if os.Getenv("IMP_E2E_INSPECT_KIND_GUEST") == "true" {
-		impArgs = append(impArgs, "--set", "runtime.sandboxBrokerSecret=imp-sandbox-gateway-hmac")
+		impArgs = append(impArgs, "--set", "runtime.sandboxBrokerSecret="+brokerProjectionName)
 	}
 	impArgs = append(impArgs, "--wait", "--timeout", "10m")
 
