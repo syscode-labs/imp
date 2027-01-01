@@ -56,12 +56,24 @@ tests:
           path: metadata.annotations["cert-manager.io/inject-ca-from"]
           value: NAMESPACE/RELEASE-NAME-imp-webhook-tls
 
-  - it: ValidatingWebhookConfiguration has three webhooks
+  - it: ValidatingWebhookConfiguration routes each resource to its handler
     template: templates/webhook/validatingwebhook.yaml
     asserts:
       - lengthEqual:
           path: webhooks
-          count: 3
+          count: 4
+      - equal:
+          path: webhooks[?(@.name == "vimpvm.kb.io")].clientConfig.service.path
+          value: /validate-imp-dev-v1alpha1-impvm
+      - equal:
+          path: webhooks[?(@.name == "vimpvmclass.kb.io")].clientConfig.service.path
+          value: /validate-imp-dev-v1alpha1-impvmclass
+      - equal:
+          path: webhooks[?(@.name == "vimpvmtemplate.kb.io")].clientConfig.service.path
+          value: /validate-imp-dev-v1alpha1-impvmtemplate
+      - equal:
+          path: webhooks[?(@.name == "vimpnetworkattachment.kb.io")].clientConfig.service.path
+          value: /validate-imp-dev-v1alpha1-impnetworkattachment
 
   - it: Certificate uses custom issuerRef when provided
     template: templates/webhook/certificate.yaml
@@ -77,14 +89,17 @@ tests:
           path: spec.issuerRef.kind
           value: ClusterIssuer
 
-  - it: MutatingWebhookConfiguration has one webhook with correct path
+  - it: MutatingWebhookConfiguration routes each resource to its handler
     template: templates/webhook/mutatingwebhook.yaml
     asserts:
       - isKind:
           of: MutatingWebhookConfiguration
       - lengthEqual:
           path: webhooks
-          count: 1
+          count: 2
       - equal:
-          path: webhooks[0].clientConfig.service.path
+          path: webhooks[?(@.name == "mimpvm.kb.io")].clientConfig.service.path
           value: /mutate-imp-dev-v1alpha1-impvm
+      - equal:
+          path: webhooks[?(@.name == "mimpnetworkattachment.kb.io")].clientConfig.service.path
+          value: /mutate-imp-dev-v1alpha1-impnetworkattachment

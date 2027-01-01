@@ -2,7 +2,9 @@ suite: agent DaemonSet
 templates:
   - templates/agent/daemonset.yaml
 tests:
-  - it: renders DaemonSet with correct image
+  - it: defaults the DaemonSet image tag to the chart appVersion
+    chart:
+      appVersion: "0.1.0"
     template: templates/agent/daemonset.yaml
     set:
       agent.env.kernelPath: /usr/local/bin/firecracker

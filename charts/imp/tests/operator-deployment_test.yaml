@@ -3,7 +3,9 @@ templates:
   - templates/operator/deployment.yaml
   - templates/operator/service.yaml
 tests:
-  - it: renders Deployment with correct image
+  - it: defaults the Deployment image tag to the chart appVersion
+    chart:
+      appVersion: "0.1.0"
     template: templates/operator/deployment.yaml
     set:
       agent.env.kernelPath: /usr/local/bin/firecracker
