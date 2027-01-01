@@ -2,8 +2,8 @@
 
 This private preview covers all eleven [gateway RPCs](../../docs/sandbox/gateway-api.md).
 The package and its bundled schema can change without compatibility
-guarantees. No version is published. The client still needs validation
-against an installed guest before a supported cluster quickstart.
+guarantees. No version is published. The isolated guest workflow runs the
+preview example and all eleven methods with the installed broker.
 
 ## Run the tests
 
@@ -28,6 +28,33 @@ node --input-type=module -e "import { exec } from '@syscode-labs/imp-sandbox'; c
 
 The example prints `function` without contacting a cluster. When importing
 the source directly, run `npm run types` first and repeat after schema changes.
+
+## Run the preview quickstart
+
+Use a disposable installation with the broker enabled, a ready sandbox
+with a guest agent and `/bin/echo`, and a trusted kubeconfig. The machine
+running Node must reach the assigned node’s InternalIP on port 9443.
+Use a trusted gateway CA and the DNS name on the gateway certificate.
+The reader needs GET access to four named objects. It does not list Secrets.
+
+After installing the local archive as above, copy both files from
+[`examples/`](examples/) into that consumer directory. Set the seven values
+below to the intended context, gateway DNS name, sandbox namespace
+and name, backing VM, assigned node and session Secret **name**. Use the VM
+and session names from the sandbox status and the node from VM placement.
+Provide the CA certificate on standard input. Never pass a token or private key.
+
+```sh
+node quickstart.mjs "$CONTEXT" "$GATEWAY_DNS" "$NAMESPACE" "$SANDBOX" \
+  "$VM" "$NODE" "$SESSION_SECRET_NAME" < "$GATEWAY_CA_FILE"
+```
+
+The example executes `/bin/echo imp-ready` once. It prints `imp-ready`
+only after matching the guest’s output, empty stderr and exit zero. The
+reader pins the four names and uses the explicit kubectl context. If the
+sandbox moves or is replaced, verify placement and refresh the arguments.
+Failures omit API responses, guest output and credentials. This example
+creates no Kubernetes resources and does not change permissions.
 
 ## Client boundary
 

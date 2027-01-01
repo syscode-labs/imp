@@ -208,7 +208,7 @@ jobs:
           set -euo pipefail
           stage="$RUNNER_TEMP/imp-guest-sdk"
           mkdir "$stage"
-          cp test/e2e/gateway_guest_sdk.mjs "$stage/"
+          cp test/e2e/gateway_guest_sdk.mjs sdk/typescript/examples/{kubectl,quickstart}.mjs "$stage/"
           cd sdk/typescript
           npm ci --ignore-scripts --no-fund --no-audit
           npm pack --pack-destination "$stage"

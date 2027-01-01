@@ -1,27 +1,23 @@
 // Install the packed SDK next to this test, outside the source checkout.
 import assert from 'node:assert/strict'
-import { execFile } from 'node:child_process'
+import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
-import { promisify } from 'node:util'
+import { fileURLToPath } from 'node:url'
+import { guestOptions } from './kubectl.mjs'
 import { status } from '@grpc/grpc-js'
 import * as sdk from '@syscode-labs/imp-sandbox'
 
 const [authority, namespace, name] = process.argv.slice(2)
-const kubectl = promisify(execFile)
-const allowed = new Set([
-  '/apis/sandbox.imp.dev/v1alpha1/namespaces/default/impsandboxes/gateway-guest',
-  '/apis/imp.dev/v1alpha1/namespaces/default/impvms/gateway-guest',
-  '/api/v1/nodes/imp-e2e-control-plane',
-  '/api/v1/namespaces/default/secrets/gateway-guest-session',
-])
-
-// Hand the client only the four named reads from this disposable fixture.
-async function get(path, signal) {
-  assert(allowed.has(path))
-  const { stdout } = await kubectl('kubectl', ['--context=kind-imp-e2e', 'get', '--raw', path], { signal })
-  return JSON.parse(stdout)
-}
+assert.equal(namespace, 'default')
+assert.equal(name, 'gateway-guest')
+const args = ['kind-imp-e2e', authority, namespace, name, name, 'imp-e2e-control-plane', name + '-session']
+const ca = readFileSync(0)
+const quickstart = fileURLToPath(new URL('./quickstart.mjs', import.meta.url))
+const marker = execFileSync(process.execPath, [quickstart, ...args], {
+  input: ca, encoding: 'utf8', stdio: 'pipe', timeout: 35_000,
+})
+assert.equal(marker, 'imp-ready\n')
 
 async function exercise(base) {
   const out = { stdout: '', stderr: '' }
@@ -73,5 +69,5 @@ async function exercise(base) {
   await assert.rejects(sdk.cancelProcess({ ...base, handle }), { code: status.NOT_FOUND })
 }
 
-await exercise({ get, namespace, name, authority, ca: readFileSync(0), timeoutSeconds: 30 })
+await exercise(guestOptions(args, ca))
 process.stdout.write('ok')

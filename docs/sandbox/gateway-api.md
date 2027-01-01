@@ -10,7 +10,8 @@ Only the runtime connects to the guest agent over VSOCK.
 This page records the current wire contract and its safety requirements.
 The [TypeScript preview](../../sdk/typescript/README.md) can be packed locally.
 The isolated guest workflow tests the archive with the installed broker.
-The client remains private and has no supported cluster quickstart.
+The [executable example](../../sdk/typescript/README.md#run-the-preview-quickstart)
+uses that same private archive and a named kubectl context.
 
 ## Release Status
 
@@ -22,9 +23,9 @@ The internal Go and TypeScript clients resolve placement. The TypeScript
 preview covers all eleven RPCs. It takes an authenticated Kubernetes reader
 and checks placement and session ownership on each call, including process
 cancellation. It requires a trusted CA and DNS authority. File streams use
-bounded in-memory Buffers in this client. A supported release still requires
-execution against a chart-installed gateway and a real guest, plus a versioned
-TypeScript SDK with a tested quickstart. The guestless Kind smoke test covers
+bounded in-memory Buffers in this client. The guest workflow runs the
+example against a chart-installed gateway and a real guest. The SDK still
+needs a versioned release and a supported contract. The guestless Kind smoke test covers
 transport, authorization and the handover between expiring credentials.
 
 ## Contract Source
