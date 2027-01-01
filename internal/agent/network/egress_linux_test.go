@@ -148,3 +148,36 @@ func TestEgressFailsClosedWithoutPrerouting(t *testing.T) {
 		})
 	}
 }
+
+func TestAddEgressDenyAdditiveOnly(t *testing.T) {
+	for _, backend := range []string{"nftables", "iptables"} {
+		t.Run(backend, func(t *testing.T) {
+			trace := recordFirewall(t, backend)
+			m := NewLinuxNetManager()
+			const subnet = "192.0.2.0/24"
+			t.Setenv("PRESENT", "yes") // includes a newer drop missing from the request
+			const missing = "203.0.113.0/24"
+			if err := m.AddEgressDeny(t.Context(), subnet, []string{"192.0.2.1/32", missing, missing}); err != nil {
+				t.Fatal(err)
+			}
+			warm := trace()
+			want := 1 // one shared nft chain, two independent iptables chains
+			if backend == "iptables" {
+				want = 2
+			}
+			if strings.Count(warm, missing) != want || strings.Contains(warm, "192.0.2.1/32") {
+				t.Fatalf("expected only the missing drop in each chain: %s", warm)
+			}
+			if err := m.AddEgressDeny(t.Context(), subnet, nil); err != nil || trace() != warm {
+				t.Fatalf("empty input changed the firewall: %v", err)
+			}
+			t.Setenv("FAIL_HOOK", missing)
+			if err := m.AddEgressDeny(t.Context(), subnet, []string{missing}); err == nil {
+				t.Fatal("missing add failure")
+			}
+			if got := trace(); strings.Contains(got, " -D ") || strings.Contains(got, "delete ") {
+				t.Fatalf("additive update pruned a drop: %s", got)
+			}
+		})
+	}
+}

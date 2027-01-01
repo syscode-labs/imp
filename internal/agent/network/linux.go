@@ -263,10 +263,24 @@ func (m *LinuxNetManager) EnsureEgressDeny(_ context.Context, subnet string, den
 	if len(denyCIDRs) == 0 {
 		return m.RemoveEgressDeny(context.Background(), subnet)
 	}
-	if m.natBackend == "nftables" {
-		return ensureEgressDenyNftables(subnet, dedupCIDRs(denyCIDRs))
+	return m.stageEgressDeny(subnet, denyCIDRs, true)
+}
+
+// AddEgressDeny tightens a running sandbox's policy. A stale or empty
+// observation must never undo a drop that a newer observation installed.
+func (m *LinuxNetManager) AddEgressDeny(_ context.Context, subnet string, denyCIDRs []string) error {
+	if len(denyCIDRs) == 0 {
+		return nil
 	}
-	return ensureEgressDenyIptables(subnet, dedupCIDRs(denyCIDRs))
+	return m.stageEgressDeny(subnet, denyCIDRs, false)
+}
+
+func (m *LinuxNetManager) stageEgressDeny(subnet string, denyCIDRs []string, prune bool) error {
+	denyCIDRs = dedupCIDRs(denyCIDRs)
+	if m.natBackend == "nftables" {
+		return ensureEgressDenyNftables(subnet, denyCIDRs, prune)
+	}
+	return ensureEgressDenyIptables(subnet, denyCIDRs, prune)
 }
 
 // RemoveEgressDeny removes the per-subnet deny chain and both jump rules.
@@ -311,7 +325,7 @@ func egressChainName(backend, subnet string) string {
 }
 
 // Both hooks jump to one per-subnet ruleset. Priority -150 precedes dstnat (-100).
-func ensureEgressDenyNftables(subnet string, denyCIDRs []string) error {
+func ensureEgressDenyNftables(subnet string, denyCIDRs []string, prune bool) error {
 	chain := egressChainName("nftables", subnet)
 	for _, args := range [][]string{
 		{"add", "table", "ip", nftSandboxTable},
@@ -354,6 +368,9 @@ func ensureEgressDenyNftables(subnet string, denyCIDRs []string) error {
 		if out, err := exec.Command("nft", "add", "rule", "ip", nftSandboxTable, hook, jump).CombinedOutput(); err != nil { //nolint:gosec
 			return fmt.Errorf("nft add jump in %s: %w: %s", hook, err, out)
 		}
+	}
+	if !prune {
+		return nil
 	}
 	// Keep the previous drops until both hooks reach the updated chain.
 	for target, handle := range existing {
@@ -445,7 +462,7 @@ func (h denyHook) command(args ...string) *exec.Cmd {
 	return exec.Command("iptables", append([]string{"-t", h.table}, args...)...) //nolint:gosec
 }
 
-func ensureEgressDenyIptables(subnet string, denyCIDRs []string) error {
+func ensureEgressDenyIptables(subnet string, denyCIDRs []string, prune bool) error {
 	chain := egressChainName("iptables", subnet)
 	stale := make([]map[string]bool, len(denyHooks))
 	for i, hook := range denyHooks {
@@ -454,6 +471,9 @@ func ensureEgressDenyIptables(subnet string, denyCIDRs []string) error {
 			return fmt.Errorf("iptables %s %s: %w", hook.table, hook.chain, err)
 		}
 		stale[i] = targets
+	}
+	if !prune {
+		return nil
 	}
 	// A failure staging FORWARD must not prune the old PREROUTING drops.
 	for i, hook := range denyHooks {

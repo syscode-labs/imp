@@ -20,6 +20,7 @@ type driver interface {
 	Inspect(context.Context, *impdevv1alpha1.ImpVM) (agent.VMState, error)
 	Snapshot(context.Context, *impdevv1alpha1.ImpVM, string) (agent.SnapshotResult, error)
 	Reattach(context.Context, *impdevv1alpha1.ImpVM) error
+	RefreshSandboxEgress(context.Context, *impdevv1alpha1.ImpVM) error
 	IsAlive(int64) bool
 	GetVSockPath(string) (string, bool)
 }
@@ -43,6 +44,17 @@ type Backend struct {
 }
 
 var _ runtimeapi.Backend = (*Backend)(nil)
+
+// Serialize policy updates with start and teardown for this VM name. A
+// delayed update must not recreate rules after the subnet has been freed.
+func (b *Backend) RefreshSandboxEgress(ctx context.Context, vm *impdevv1alpha1.ImpVM) error {
+	op, _, err := b.lifecycle.claim(vm, true)
+	if err != nil {
+		return err
+	}
+	defer b.lifecycle.finish(op)
+	return b.Driver.RefreshSandboxEgress(ctx, vm)
+}
 
 func (b *Backend) Stop(ctx context.Context, vm *impdevv1alpha1.ImpVM) error {
 	op, _, err := b.lifecycle.claim(vm, true)
