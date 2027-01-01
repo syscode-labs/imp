@@ -146,6 +146,7 @@ lint-fix: golangci-lint ## Run golangci-lint linter and perform fixes
 .PHONY: lint-config
 lint-config: golangci-lint ## Verify golangci-lint linter configuration
 	"$(GOLANGCI_LINT)" config verify
+	PATH="$(LOCALBIN):$$PATH" python3 hack/test-lint-go.py
 
 ##@ Build
 

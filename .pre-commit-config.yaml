@@ -19,10 +19,10 @@ repos:
     hooks:
       - id: golangci-lint
         name: golangci-lint
-        entry: golangci-lint run --fix
+        entry: nice -n 10 python3 hack/lint-go.py
         language: system
         types: [go]
-        pass_filenames: false
+        require_serial: true
 
   - repo: https://github.com/commitizen-tools/commitizen
     rev: v4.13.9
