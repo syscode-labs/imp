@@ -341,6 +341,9 @@ var _ = Describe("Sandbox gateway on Firecracker", Label("gateway-guest"), func(
 		}
 		fmt.Println("Verified independent broker key rejection and recovery with gateway authentication intact")
 
+		By("interrupting active streams across same-node suspend and restore")
+		verifyGuestSuspend(ctx, k8s, sb, opts)
+
 		By("checking every operation between same-name guests in different namespaces")
 		verifyGuestIsolation(ctx, k8s, sb, opts)
 		fmt.Println("Verified both live guests, 22 cross-namespace denials and unchanged files")
@@ -349,6 +352,107 @@ var _ = Describe("Sandbox gateway on Firecracker", Label("gateway-guest"), func(
 		verifyRuntimeLoss(ctx, k8s, sb, opts)
 	}, SpecTimeout(23*time.Minute))
 })
+
+func guestBootID(ctx context.Context, c gwpb.SandboxGatewayClient, vm *gwpb.VMRef) string {
+	es, err := c.Exec(ctx, &gwpb.ExecRequest{
+		Vm: vm, Command: []string{"/bin/cat", "/proc/sys/kernel/random/boot_id"}, TimeoutSeconds: 5,
+	})
+	Expect(err).NotTo(HaveOccurred())
+	var out strings.Builder
+	for {
+		frame, err := es.Recv()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(frame.GetStderr()).To(BeEmpty())
+		out.WriteString(frame.GetStdout())
+		if frame.GetFinal() {
+			Expect(frame.GetExitCode()).To(BeZero())
+			break
+		}
+	}
+	_, err = es.Recv()
+	Expect(err).To(MatchError(io.EOF))
+	id := strings.TrimSuffix(out.String(), "\n")
+	Expect(id).To(MatchRegexp("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"))
+	return id
+}
+
+// No input is sent. Only the guest shell can produce this marker.
+func blockedTerminal(ctx context.Context, c gwpb.SandboxGatewayClient, vm *gwpb.VMRef) gwpb.SandboxGateway_TerminalClient {
+	ts, err := c.Terminal(ctx)
+	Expect(err).NotTo(HaveOccurred())
+	marker := rand.Text()
+	Expect(ts.Send(&gwpb.TerminalRequest{
+		Vm: vm, Rows: 24, Cols: 80,
+		Command: []string{"/bin/sh", "-ec", `printf %s "$1"; read -r value`, "sh", marker},
+	})).To(Succeed())
+	var seen strings.Builder
+	for seen.Len() < len(marker) {
+		frame, err := ts.Recv()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(frame.GetFinal()).To(BeFalse())
+		seen.Write(frame.GetOutput())
+	}
+	Expect(seen.String()).To(Equal(marker))
+	return ts
+}
+
+func verifyGuestSuspend(ctx context.Context, k8s client.Client, sb *sandbox.ImpSandbox, opts sandboxclient.Options) {
+	key := client.ObjectKeyFromObject(sb)
+	var original imp.ImpVM
+	Expect(k8s.Get(ctx, key, &original)).To(Succeed())
+	Expect(metav1.IsControlledBy(&original, sb)).To(BeTrue())
+	Expect(original.Status.Phase).To(Equal(imp.VMPhaseRunning))
+	Expect(original.Spec.NodeName).To(Equal("imp-e2e-control-plane"))
+
+	// Retry only the conditional state patch and observation. Never replay an active command.
+	request := func(budget context.Context, state imp.VMDesiredState, phase imp.VMPhase) {
+		patched := false
+		Eventually(budget, func(g Gomega) {
+			var current imp.ImpVM
+			g.Expect(k8s.Get(budget, key, &current)).To(Succeed())
+			g.Expect(current.UID).To(Equal(original.UID))
+			g.Expect(metav1.IsControlledBy(&current, sb)).To(BeTrue())
+			g.Expect(current.Spec.NodeName).To(Equal(original.Spec.NodeName))
+			if !patched {
+				base := current.DeepCopy()
+				current.Spec.DesiredState = state
+				g.Expect(k8s.Patch(budget, &current, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))).To(Succeed())
+				patched = true
+			}
+			g.Expect(current.Spec.DesiredState).To(Equal(state))
+			g.Expect(current.Status.Phase).To(Equal(phase))
+			if phase == imp.VMPhaseSuspended {
+				g.Expect(current.Status.RuntimePID).To(BeZero())
+				g.Expect(current.Status.SuspendSnapshotPath).NotTo(BeEmpty())
+			}
+		}, time.Minute, time.Second).Should(Succeed())
+	}
+	active, cancel := context.WithTimeout(ctx, 40*time.Second)
+	defer cancel()
+	conn, target, err := sandboxclient.New(active, k8s, key, opts)
+	Expect(err).NotTo(HaveOccurred())
+	defer func() { _ = conn.Close() }()
+	before := gwpb.NewSandboxGatewayClient(conn)
+	boot := guestBootID(active, before, target)
+	command := blockedGuestExec(active, before, target)
+	terminal := blockedTerminal(active, before, target)
+	request(active, imp.VMDesiredStateSuspended, imp.VMPhaseSuspended)
+	_, err = command.Recv()
+	Expect(status.Code(err)).To(Equal(codes.Unavailable))
+	_, err = terminal.Recv()
+	Expect(status.Code(err)).To(Equal(codes.Unavailable))
+	_, err = before.Stat(active, &gwpb.StatRequest{Vm: target, Path: "/tmp"})
+	Expect(status.Code(err)).To(Equal(codes.Unavailable))
+	Expect(active.Err()).NotTo(HaveOccurred())
+	cancel()
+	request(ctx, imp.VMDesiredStateRunning, imp.VMPhaseRunning)
+	waitForGuestEcho(ctx, k8s, sb, opts)
+	after, restored, err := sandboxclient.New(ctx, k8s, key, opts)
+	Expect(err).NotTo(HaveOccurred())
+	defer func() { _ = after.Close() }()
+	Expect(guestBootID(ctx, gwpb.NewSandboxGatewayClient(after), restored)).To(Equal(boot))
+	fmt.Println("Verified active command and terminal interruption, suspended denial and same-boot gateway recovery")
+}
 
 // The one-byte marker confirms dispatch. No writer ever releases the FIFO.
 func blockedGuestExec(ctx context.Context, c gwpb.SandboxGatewayClient, vm *gwpb.VMRef) gwpb.SandboxGateway_ExecClient {
