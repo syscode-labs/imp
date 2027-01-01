@@ -3,6 +3,7 @@
 package agent
 
 import (
+	"context"
 	"errors"
 	"testing"
 
@@ -105,4 +106,60 @@ func TestRunningSandboxEgress(t *testing.T) {
 	require.NoError(t, d.Stop(ctx, vm))
 	require.Equal(t, []string{info.Subnet}, net.RemoveEgressDenyCalls)
 	require.Error(t, d.RefreshSandboxEgress(ctx, vm))
+}
+
+type listCountingClient struct {
+	client.Client
+	lists int
+}
+
+func (c *listCountingClient) List(ctx context.Context, list client.ObjectList,
+	opts ...client.ListOption) error {
+	c.lists++
+	return c.Client.List(ctx, list, opts...)
+}
+
+func TestNetworkReconcileAvoidsVMListForGeneratedSandbox(t *testing.T) {
+	ctx := t.Context()
+	d, vm, net := suspendNetwork(t)
+	d.NodeName, vm.Spec.NodeName = "worker", "worker"
+	sb := &sandbox.ImpSandbox{ObjectMeta: metav1.ObjectMeta{
+		Name: vm.Name, Namespace: vm.Namespace, UID: "sandbox-uid"}}
+	vm.OwnerReferences = []metav1.OwnerReference{
+		*metav1.NewControllerRef(sb, sandbox.GroupVersion.WithKind("ImpSandbox"))}
+	vm.Spec.NetworkRef.Name = vm.Name + "-net"
+	n := &imp.ImpNetwork{}
+	n.Name, n.Namespace, n.UID = vm.Spec.NetworkRef.Name, vm.Namespace, "network-uid"
+	n.OwnerReferences = vm.DeepCopy().OwnerReferences
+	require.NoError(t, d.Client.Create(ctx, n))
+	vm.Status.Phase = imp.VMPhaseRunning
+	require.NoError(t, d.Client.Create(ctx, vm))
+
+	refreshes := 0
+	counting := &listCountingClient{Client: d.Client}
+	r := ImpNetworkReconciler{Client: counting, NodeName: d.NodeName,
+		NodeIP: "192.0.2.10", Net: net,
+		RefreshSandboxEgress: func(context.Context, *imp.ImpVM) error {
+			refreshes++
+			return nil
+		}}
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(n)}
+
+	_, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, 1, refreshes)
+	require.Zero(t, counting.lists)
+	require.Len(t, net.SyncFDBCalls, 1)
+
+	// The owner is gone but a different local VM still needs forwarding.
+	require.NoError(t, d.Client.Delete(ctx, vm))
+	foreign := vm.DeepCopy()
+	foreign.Name, foreign.UID, foreign.ResourceVersion = "other", "other-uid", ""
+	foreign.OwnerReferences = nil
+	require.NoError(t, d.Client.Create(ctx, foreign))
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, 1, refreshes)
+	require.Equal(t, 1, counting.lists)
+	require.Len(t, net.SyncFDBCalls, 2)
 }

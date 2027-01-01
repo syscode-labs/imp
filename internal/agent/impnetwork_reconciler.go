@@ -42,35 +42,49 @@ func (r *ImpNetworkReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
-	// Only sync FDB if this node has at least one running VM on this network.
-	var vmList impdevv1alpha1.ImpVMList
-	if err := r.List(ctx, &vmList, client.InNamespace(req.Namespace)); err != nil {
+	vm, err := r.localNetworkVM(ctx, &impNet)
+	if err != nil || vm == nil {
 		return ctrl.Result{}, err
 	}
-	hasLocalVM := false
 	var policyErr error
-	for i := range vmList.Items {
-		vm := &vmList.Items[i]
-		if vm.Spec.NodeName == r.NodeName &&
-			vm.Spec.NetworkRef != nil &&
-			vm.Spec.NetworkRef.Name == impNet.Name &&
-			vm.Status.Phase == impdevv1alpha1.VMPhaseRunning {
-			hasLocalVM = true
-			if r.Net != nil && r.RefreshSandboxEgress != nil && sandboxNetworkOwner(vm, &impNet) != "" {
-				policyErr = r.RefreshSandboxEgress(ctx, vm)
-				break // only the same-name sandbox VM is eligible
-			}
-		}
+	if r.Net != nil && r.RefreshSandboxEgress != nil && sandboxNetworkOwner(vm, &impNet) != "" {
+		policyErr = r.RefreshSandboxEgress(ctx, vm)
 	}
-	if !hasLocalVM {
-		return ctrl.Result{}, nil
-	}
-
 	if err := syncNetworkFDB(ctx, &impNet, r.NodeIP, r.Net); err != nil {
 		logf.FromContext(ctx).WithValues("node", r.NodeName).Error(err, "syncNetworkFDB failed")
 		return ctrl.Result{}, errors.Join(policyErr, err)
 	}
 	return ctrl.Result{}, policyErr
+}
+
+// A dedicated network normally has one same-name sandbox VM. Look it up
+// in the cache before copying every VM in the namespace. Other local users
+// still need FDB sync even if that sandbox is absent or on another node.
+func (r *ImpNetworkReconciler) localNetworkVM(ctx context.Context, n *impdevv1alpha1.ImpNetwork) (*impdevv1alpha1.ImpVM, error) {
+	local := func(vm *impdevv1alpha1.ImpVM) bool {
+		return vm.Spec.NodeName == r.NodeName && vm.Status.Phase == impdevv1alpha1.VMPhaseRunning &&
+			vm.Spec.NetworkRef != nil && vm.Spec.NetworkRef.Name == n.Name
+	}
+	if owner := metav1.GetControllerOf(n); owner != nil && owner.Kind == "ImpSandbox" && n.Name == owner.Name+"-net" {
+		var vm impdevv1alpha1.ImpVM
+		err := r.Get(ctx, client.ObjectKey{Namespace: n.Namespace, Name: owner.Name}, &vm)
+		if client.IgnoreNotFound(err) != nil {
+			return nil, err
+		}
+		if err == nil && local(&vm) {
+			return &vm, nil
+		}
+	}
+	var list impdevv1alpha1.ImpVMList
+	if err := r.List(ctx, &list, client.InNamespace(n.Namespace)); err != nil {
+		return nil, err
+	}
+	for i := range list.Items {
+		if local(&list.Items[i]) {
+			return &list.Items[i], nil
+		}
+	}
+	return nil, nil
 }
 
 // Labels alone must not opt an attached network into policy updates.
