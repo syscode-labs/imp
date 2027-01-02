@@ -60,15 +60,24 @@ func TestRunningSandboxEgress(t *testing.T) {
 	require.Len(t, net.AddEgressDenyCalls, 2)
 	require.Equal(t, network.EgressDenyCall{Subnet: n.Spec.Subnet, DenyCIDRs: []string{metadata, peer}}, net.AddEgressDenyCalls[1])
 
-	// A smaller list still goes through the additive path. Empty policy
-	// and a return to the boot list must not prune the peer rule.
-	for _, targets := range [][]string{{peer}, nil, {metadata}} {
+	// A smaller list stays additive. Empty policy must not prune the peer.
+	for _, targets := range [][]string{{peer}, nil} {
 		n.Spec.Firewall.DenyCIDRs = targets
 		require.NoError(t, d.Client.Update(ctx, n))
 		require.NoError(t, reconcile())
 	}
 	require.Len(t, net.AddEgressDenyCalls, 3)
 	require.Equal(t, []string{peer}, net.AddEgressDenyCalls[2].DenyCIDRs)
+
+	// Returning to the launch list must still check for a missing drop.
+	n.Spec.Firewall.DenyCIDRs = []string{metadata}
+	require.NoError(t, d.Client.Update(ctx, n))
+	net.AddEgressDenyErr = errors.New("failed to restore launch rule")
+	require.ErrorIs(t, reconcile(), net.AddEgressDenyErr)
+	net.AddEgressDenyErr = nil
+	require.NoError(t, reconcile())
+	launch := network.EgressDenyCall{Subnet: info.Subnet, DenyCIDRs: []string{metadata}}
+	require.Equal(t, []network.EgressDenyCall{launch, launch}, net.AddEgressDenyCalls[3:])
 	require.Len(t, net.EnsureEgressDenyCalls, 1)
 	require.Empty(t, net.RemoveEgressDenyCalls)
 
@@ -102,7 +111,7 @@ func TestRunningSandboxEgress(t *testing.T) {
 	n.ResourceVersion, n.UID = "", "replacement"
 	require.NoError(t, d.Client.Create(ctx, n))
 	require.ErrorContains(t, reconcile(), "launch network changed")
-	require.Len(t, net.AddEgressDenyCalls, 3)
+	require.Len(t, net.AddEgressDenyCalls, 5)
 	require.NoError(t, d.Stop(ctx, vm))
 	require.Equal(t, []string{info.Subnet}, net.RemoveEgressDenyCalls)
 	require.Error(t, d.RefreshSandboxEgress(ctx, vm))
@@ -110,13 +119,17 @@ func TestRunningSandboxEgress(t *testing.T) {
 
 type listCountingClient struct {
 	client.Client
-	lists int
+	lists, rows int
 }
 
 func (c *listCountingClient) List(ctx context.Context, list client.ObjectList,
 	opts ...client.ListOption) error {
-	c.lists++
-	return c.Client.List(ctx, list, opts...)
+	err := c.Client.List(ctx, list, opts...)
+	if vms, ok := list.(*imp.ImpVMList); ok {
+		c.lists++
+		c.rows += len(vms.Items)
+	}
+	return err
 }
 
 func TestNetworkReconcileAvoidsVMListForGeneratedSandbox(t *testing.T) {
@@ -151,15 +164,38 @@ func TestNetworkReconcileAvoidsVMListForGeneratedSandbox(t *testing.T) {
 	require.Zero(t, counting.lists)
 	require.Len(t, net.SyncFDBCalls, 1)
 
-	// The owner is gone but a different local VM still needs forwarding.
-	require.NoError(t, d.Client.Delete(ctx, vm))
-	foreign := vm.DeepCopy()
-	foreign.Name, foreign.UID, foreign.ResourceVersion = "other", "other-uid", ""
-	foreign.OwnerReferences = nil
-	require.NoError(t, d.Client.Create(ctx, foreign))
+	// No local users. Do not copy the remote owner or unrelated VMs.
+	vm.Spec.NodeName = "remote"
+	require.NoError(t, d.Client.Update(ctx, vm))
+	local := func(name string) *imp.ImpVM {
+		v := vm.DeepCopy()
+		v.Name, v.UID, v.ResourceVersion = name, "", ""
+		v.OwnerReferences = nil
+		v.Spec.NodeName = d.NodeName
+		return v
+	}
+	pending := local("pending")
+	pending.Status.Phase = imp.VMPhasePending
+	wrongNetwork := local("different-network")
+	wrongNetwork.Spec.NetworkRef.Name = "other-net"
+	elsewhere := local("other-namespace")
+	elsewhere.Namespace = "elsewhere"
+	for _, v := range []*imp.ImpVM{pending, wrongNetwork, elsewhere} {
+		require.NoError(t, d.Client.Create(ctx, v))
+	}
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, 1, counting.lists)
+	require.Zero(t, counting.rows)
+	require.Equal(t, 1, refreshes)
+	require.Len(t, net.SyncFDBCalls, 1)
+
+	// A different local VM still needs forwarding but cannot refresh policy.
+	require.NoError(t, d.Client.Create(ctx, local("other")))
 	_, err = r.Reconcile(ctx, req)
 	require.NoError(t, err)
 	require.Equal(t, 1, refreshes)
-	require.Equal(t, 1, counting.lists)
+	require.Equal(t, 2, counting.lists)
+	require.Equal(t, 1, counting.rows)
 	require.Len(t, net.SyncFDBCalls, 2)
 }

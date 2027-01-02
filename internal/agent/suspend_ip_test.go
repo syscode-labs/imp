@@ -26,7 +26,8 @@ func suspendNetwork(t *testing.T) (*FirecrackerDriver, *imp.ImpVM, *network.Stub
 	overlay := &imp.ImpNetwork{}
 	overlay.Namespace, overlay.Name = "default", "overlay"
 	overlay.Spec.Subnet = leaseTestSubnet
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(overlay).Build()
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(overlay).
+		WithIndex(&imp.ImpVM{}, runningVMNetworkIndex, runningVMNetwork("worker")).Build()
 	net := &network.StubNetManager{}
 	d := &FirecrackerDriver{Client: c, Claims: network.NewLeaseAllocator(c), Net: net, Alloc: network.NewAllocator(), procs: make(map[string]*fcProc)}
 	vm := &imp.ImpVM{}

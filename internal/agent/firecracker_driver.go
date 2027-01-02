@@ -12,7 +12,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -622,7 +621,9 @@ func (d *FirecrackerDriver) RefreshSandboxEgress(ctx context.Context, vm *impdev
 	if string(n.UID) != info.NetworkUID || n.Spec.Subnet != info.Subnet || string(sandboxNetworkOwner(vm, &n)) != info.SandboxUID {
 		return errors.New("sandbox egress: launch network changed")
 	}
-	if n.Spec.Firewall == nil || len(n.Spec.Firewall.DenyCIDRs) == 0 || slices.Equal(info.DenyCIDRs, n.Spec.Firewall.DenyCIDRs) {
+	// Even the launch list needs a live check. A rule can disappear
+	// without a policy change. The additive path keeps earlier drops.
+	if n.Spec.Firewall == nil || len(n.Spec.Firewall.DenyCIDRs) == 0 {
 		return nil
 	}
 	for _, target := range n.Spec.Firewall.DenyCIDRs {

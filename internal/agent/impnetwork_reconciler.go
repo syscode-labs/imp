@@ -57,30 +57,46 @@ func (r *ImpNetworkReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	return ctrl.Result{}, policyErr
 }
 
-// A dedicated network normally has one same-name sandbox VM. Look it up
-// in the cache before copying every VM in the namespace. Other local users
-// still need FDB sync even if that sandbox is absent or on another node.
-func (r *ImpNetworkReconciler) localNetworkVM(ctx context.Context, n *impdevv1alpha1.ImpNetwork) (*impdevv1alpha1.ImpVM, error) {
-	local := func(vm *impdevv1alpha1.ImpVM) bool {
-		return vm.Spec.NodeName == r.NodeName && vm.Status.Phase == impdevv1alpha1.VMPhaseRunning &&
-			vm.Spec.NetworkRef != nil && vm.Spec.NetworkRef.Name == n.Name
+// Index only running VMs on this node. The cache scopes
+// index lookups by namespace, just like the direct owner lookup.
+const runningVMNetworkIndex = "imp.dev/localRunningNetwork"
+
+func localRunningNetwork(vm *impdevv1alpha1.ImpVM, node string) string {
+	if vm.Spec.NodeName != node || vm.Status.Phase != impdevv1alpha1.VMPhaseRunning || vm.Spec.NetworkRef == nil {
+		return ""
 	}
+	return vm.Spec.NetworkRef.Name
+}
+
+func runningVMNetwork(node string) client.IndexerFunc {
+	return func(obj client.Object) []string {
+		name := localRunningNetwork(obj.(*impdevv1alpha1.ImpVM), node)
+		if name == "" {
+			return nil
+		}
+		return []string{name}
+	}
+}
+
+// Prefer the dedicated sandbox owner for policy. Other local users
+// still need FDB sync if that sandbox is absent or on another node.
+func (r *ImpNetworkReconciler) localNetworkVM(ctx context.Context, n *impdevv1alpha1.ImpNetwork) (*impdevv1alpha1.ImpVM, error) {
 	if owner := metav1.GetControllerOf(n); owner != nil && owner.Kind == "ImpSandbox" && n.Name == owner.Name+"-net" {
 		var vm impdevv1alpha1.ImpVM
 		err := r.Get(ctx, client.ObjectKey{Namespace: n.Namespace, Name: owner.Name}, &vm)
 		if client.IgnoreNotFound(err) != nil {
 			return nil, err
 		}
-		if err == nil && local(&vm) {
+		if err == nil && localRunningNetwork(&vm, r.NodeName) == n.Name {
 			return &vm, nil
 		}
 	}
 	var list impdevv1alpha1.ImpVMList
-	if err := r.List(ctx, &list, client.InNamespace(n.Namespace)); err != nil {
+	if err := r.List(ctx, &list, client.InNamespace(n.Namespace), client.MatchingFields{runningVMNetworkIndex: n.Name}); err != nil {
 		return nil, err
 	}
 	for i := range list.Items {
-		if local(&list.Items[i]) {
+		if localRunningNetwork(&list.Items[i], r.NodeName) == n.Name {
 			return &list.Items[i], nil
 		}
 	}
@@ -114,6 +130,9 @@ func (r *ImpNetworkReconciler) runningSandboxNetwork(_ context.Context, obj clie
 }
 
 func (r *ImpNetworkReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &impdevv1alpha1.ImpVM{}, runningVMNetworkIndex, runningVMNetwork(r.NodeName)); err != nil {
+		return err
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&impdevv1alpha1.ImpNetwork{}).
 		Watches(&impdevv1alpha1.ImpVM{}, handler.EnqueueRequestsFromMapFunc(r.runningSandboxNetwork),
