@@ -1,6 +1,6 @@
 //go:build linux
 
-package agent_test
+package agent
 
 import (
 	"context"
@@ -13,7 +13,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	impdevv1alpha1 "github.com/syscode-labs/imp/api/v1alpha1"
-	"github.com/syscode-labs/imp/internal/agent"
 	"github.com/syscode-labs/imp/internal/agent/network"
 )
 
@@ -38,12 +37,13 @@ func TestImpNetworkReconciler_noLocalVMs(t *testing.T) {
 
 	fakeClient := fake.NewClientBuilder().
 		WithScheme(newImpNetworkScheme()).
+		WithIndex(&impdevv1alpha1.ImpVM{}, runningVMNetworkIndex, runningVMNetwork("node-a")).
 		WithObjects(impNet).
 		WithStatusSubresource(impNet).
 		Build()
 
 	stub := &network.StubNetManager{}
-	r := &agent.ImpNetworkReconciler{
+	r := &ImpNetworkReconciler{
 		Client:   fakeClient,
 		NodeName: "node-a",
 		NodeIP:   "192.168.1.1",
@@ -86,12 +86,13 @@ func TestImpNetworkReconciler_withLocalVM(t *testing.T) {
 
 	fakeClient := fake.NewClientBuilder().
 		WithScheme(newImpNetworkScheme()).
+		WithIndex(&impdevv1alpha1.ImpVM{}, runningVMNetworkIndex, runningVMNetwork("node-a")).
 		WithObjects(impNet, localVM).
 		WithStatusSubresource(impNet, localVM).
 		Build()
 
 	stub := &network.StubNetManager{}
-	r := &agent.ImpNetworkReconciler{
+	r := &ImpNetworkReconciler{
 		Client:   fakeClient,
 		NodeName: "node-a",
 		NodeIP:   "192.168.1.1",
